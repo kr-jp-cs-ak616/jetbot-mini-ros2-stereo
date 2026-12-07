@@ -25,6 +25,12 @@ Visualization Manager:
       Topic:
         Value: /partition/wall_scan
         Reliability Policy: Best Effort
+    - Class: rviz_default_plugins/PoseWithCovariance
+      Name: Marker fix carried by visual odometry
+      Enabled: true
+      Topic:
+        Value: /marker_odom/pose
+        Reliability Policy: Reliable
     - Class: rviz_default_plugins/MarkerArray
       Name: Measured vs estimated points
       Enabled: true

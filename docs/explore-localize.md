@@ -16,6 +16,25 @@
 
 AMCL은 `/partition/wall_scan`과 그와 함께 나가는 `partition_odom` TF가 있어야 위치를 냅니다. 마커만 보이고 흰 벽이 화면에 충분히 들어오지 않으면 벽 스캔이 0 Hz가 되고, 마커 위치를 `/initialpose`로 보내도 AMCL이 "Failed to transform initial pose"를 냅니다. 이때 로그의 `aruco_fix`는 마커만으로 구한 위치로 그대로 쓸 수 있지만 `amcl_before`와 `correction_cm`은 비어 있습니다. 시작할 때 흰 벽이 정면에 보이게 놓으세요.
 
+## 마커 사이 위치 잇기 (`marker_odom_pose.py`)
+
+벽 스캔이 없으면 AMCL은 갱신되지 않아서, 마커로 위치를 잡은 뒤 로봇이 움직여도 AMCL 위치가 그 자리에 멈춰 있습니다(2026-12-07 시험에서 회전 중 방향이 21° 어긋남). `scripts/marker_odom_pose.py`는 마지막 마커 위치에 스테레오 영상 오도메트리(`/partition/odom`)로 잰 이동량을 더해 `/marker_odom/pose`로 냅니다.
+
+- 기준점은 `/initialpose`가 올 때마다 새로 잡습니다. 탐색 스크립트의 마커 보정과 RViz **2D Pose Estimate** 모두 해당합니다.
+- TF는 내보내지 않으므로 AMCL과 충돌하지 않습니다. RViz에는 **Marker fix carried by visual odometry**로 표시됩니다.
+- 영상 오도메트리가 끊기거나(공분산 큼) 한 번에 15 cm 넘게 튀면 위치를 멈추고 다음 마커를 기다립니다. 오도메트리 좌표계가 초기화됐을 수 있기 때문입니다.
+- 불확실성은 마커 위치 오차에 이동 거리 1 m당 10 cm를 더한 값으로 표시합니다. 실측 전 임시 가정입니다.
+
+탐색 스크립트는 마커로 다시 위치를 잡을 때마다 직전 `/marker_odom/pose`와의 차이를 `carried_correction_cm`, `carried_yaw_error_deg`로 기록합니다. 이 값이 마커 사이에서 영상 오도메트리가 얼마나 밀렸는지 보여 줍니다. 실측 비교는 `compare_map_pose.py sample ... --extra-topic /marker_odom/pose`로 같이 기록할 수 있습니다.
+
+위치 추정을 켠 뒤 별도 터미널에서 실행합니다.
+
+```bash
+source install/setup.bash
+export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+python3 scripts/marker_odom_pose.py
+```
+
 ## 안전장치
 
 - `--execute`를 붙이지 않으면 모터를 켜지 않습니다. 판단과 보정만 출력합니다.

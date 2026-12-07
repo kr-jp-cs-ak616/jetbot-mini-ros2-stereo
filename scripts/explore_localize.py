@@ -167,7 +167,7 @@ class Explorer:
         self.rng = random.Random(args.seed)
         self.detect = marker_detector()
         self.node = rclpy.create_node('jetbot_explore_localize')
-        self.scan = self.info = self.grid = self.amcl = self.motor_status = None
+        self.scan = self.info = self.grid = self.amcl = self.carried = self.motor_status = None
         self.scan_received = self.frame_received = self.status_received = -math.inf
         self.last_image_stamp = 0
         self.seen = {}          # marker id -> list of observations in the current look window
@@ -183,6 +183,7 @@ class Explorer:
         node.create_subscription(Image, '/stereo/left/image_raw', self.on_image, sensor)
         node.create_subscription(String, '/jetbot/status', self.on_status, 10)
         node.create_subscription(PoseWithCovarianceStamped, '/amcl_pose', self.on_amcl, 10)
+        node.create_subscription(PoseWithCovarianceStamped, '/marker_odom/pose', self.on_carried, 10)
         node.create_subscription(OccupancyGrid, '/map', self.on_map,
                                  QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.initialpose = node.create_publisher(PoseWithCovarianceStamped, '/initialpose', 10)
@@ -203,11 +204,18 @@ class Explorer:
         if message.header.frame_id == 'map' and message.info.resolution > 0:
             self.grid = message
 
-    def on_amcl(self, message):
+    @staticmethod
+    def planar(message):
         p = message.pose.pose
         q = p.orientation
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y ** 2 + q.z ** 2))
-        self.amcl = (p.position.x, p.position.y, yaw)
+        return (p.position.x, p.position.y, yaw)
+
+    def on_amcl(self, message):
+        self.amcl = self.planar(message)
+
+    def on_carried(self, message):
+        self.carried = self.planar(message)
 
     def on_status(self, message):
         try:
@@ -305,6 +313,8 @@ class Explorer:
                      event=event, **fields)
         if self.amcl is not None and 'amcl' not in fields:
             entry['amcl'] = [round(v, 3) for v in self.amcl]
+        if self.carried is not None and 'carried' not in fields:
+            entry['carried'] = [round(v, 3) for v in self.carried]
         line = json.dumps(entry, ensure_ascii=False)
         print(line, flush=True)
         if self.log:
@@ -337,13 +347,20 @@ class Explorer:
             return False
         before = self.amcl
         jump = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
+        carried = self.carried
+        carried_jump = None if carried is None else math.hypot(fix['x'] - carried[0], fix['y'] - carried[1])
+        carried_yaw = None if carried is None else math.degrees(
+            math.atan2(math.sin(fix['yaw'] - carried[2]), math.cos(fix['yaw'] - carried[2])))
         self.publish_initialpose(fix)
         self.last_fix_at = monotonic()
         self.record('aruco_fix', marker_id=marker_id,
                     fix=[round(fix['x'], 3), round(fix['y'], 3), round(math.degrees(fix['yaw']), 1)],
                     range_m=round(fix['range_m'], 3), samples=fix['samples'],
                     amcl_before=None if before is None else [round(v, 3) for v in before],
-                    correction_cm=None if jump is None else round(jump * 100, 1))
+                    correction_cm=None if jump is None else round(jump * 100, 1),
+                    carried_before=None if carried is None else [round(v, 3) for v in carried],
+                    carried_correction_cm=None if carried_jump is None else round(carried_jump * 100, 1),
+                    carried_yaw_error_deg=None if carried_yaw is None else round(carried_yaw, 1))
         return True
 
     def publish_initialpose(self, fix):
