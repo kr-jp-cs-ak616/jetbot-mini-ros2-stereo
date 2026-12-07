@@ -25,6 +25,7 @@ RViz에서 **2D Pose Estimate**로 출발 위치를 지정합니다. ArUco가 �
 
 ```bash
 source install/setup.bash
+export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 python3 scripts/compare_map_pose.py show
 ```
 
@@ -40,6 +41,7 @@ RViz를 보면서 `W/S/A/D`로 몰아 첫 번째 테이프 점에 왼쪽 렌즈�
 
 ```bash
 source install/setup.bash
+export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 python3 scripts/compare_map_pose.py sample --label P1 --x 0.50 --y 0.10 --yaw-deg 0
 ```
 
@@ -76,3 +78,5 @@ python3 scripts/compare_map_pose.py --csv captures/pose-comparison/run-02.csv sa
 | `spread_*` | 측정하는 동안 추정값이 흔들린 정도 |
 
 여러 점의 `error_xy_cm`가 모이면 RTAB-Map 캡처의 임시 20 cm 원 대신 실제로 잰 오차(예: 최대값 또는 95% 값)를 쓸 수 있습니다.
+
+마커가 보일 때마다 자동으로 위치를 다시 잡으면서 스스로 돌아다니게 하려면 [자율 탐색과 ArUco 위치 보정](explore-localize.md)을 보세요.
