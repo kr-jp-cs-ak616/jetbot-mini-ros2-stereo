@@ -25,6 +25,13 @@ Visualization Manager:
       Topic:
         Value: /partition/wall_scan
         Reliability Policy: Best Effort
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Measured vs estimated points
+      Enabled: true
+      Topic:
+        Value: /pose_comparison/markers
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
   Tools:
     - Class: rviz_default_plugins/Interact
     - Class: rviz_default_plugins/MoveCamera
