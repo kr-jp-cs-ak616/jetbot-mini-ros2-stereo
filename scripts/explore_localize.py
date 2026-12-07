@@ -401,8 +401,10 @@ class Explorer:
                     markers=sorted(self.markers))
         previous_turn = 0
         while monotonic() - start < self.args.duration:
-            fixed = self.look()
-            direction = self.step(0 if fixed else previous_turn)
+            self.look()
+            # Keep turning the same way until a forward step succeeds, so the
+            # robot sweeps the room instead of wiggling in place in front of one marker.
+            direction = self.step(previous_turn)
             previous_turn = direction
         self.record('finished', reason='duration')
 
