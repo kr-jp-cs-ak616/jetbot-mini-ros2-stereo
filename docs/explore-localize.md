@@ -160,3 +160,13 @@ python3 scripts/command_odometry.py --gate /partition/odom --gate-output /gated_
 - 전진·후진: 옆 미끄러짐과 반대 방향 이동을 버립니다.
 - 영상 오도메트리를 놓친 동안(공분산 9999)은 명령×시간으로 이어 갑니다.
 RTAB-Map에는 `odom_topic`/TF를 `/gated_odom`으로 바꿔 연결합니다.
+
+## 판정된 벽을 중복 없이 확정·고정 (`scripts/wall_consolidator.py`)
+
+RTAB-Map의 파란 벽 점은 노드마다 붙은 스캔이라 같은 벽이 겹겹이 쌓이고, 그래프가 보정될 때마다 같이 움직입니다.
+이 노드는 벽을 `map` 좌표(마커로 보정된 기준 지도)의 2 cm 칸으로 한 번만 확정합니다.
+
+- 마커 재설정(`marker_relocalize.py`) 뒤 60초 안의 스캔만 셉니다(`--marker-window`).
+- 한 칸이 스캔 5번(`--min-hits`)에 보이면 확정되고, 이후로는 움직이지도 지워지지도 않습니다.
+- 확정된 벽에서 6 cm(`--merge-radius`) 안의 새 감지는 같은 벽으로 보고 무시합니다.
+- 결과는 `/confirmed_walls`(PointCloud2, 판 높이, latched)와 `maps/confirmed-walls-*.json`에 남고, `--load`로 다음에 이어 씁니다.
