@@ -190,6 +190,9 @@ class Relocalizer:
         cov[35] = math.radians(5) ** 2
         msg.pose.covariance = cov
         self.publisher.publish(msg)
+        # AMCL publishes /amcl_pose only after the robot moves; until then the
+        # pose just sent is the best estimate, so a still robot is not reset again.
+        self.amcl = (fix['x'], fix['y'], fix['yaw'])
 
     def record(self, event, **fields):
         line = json.dumps(dict(time_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
