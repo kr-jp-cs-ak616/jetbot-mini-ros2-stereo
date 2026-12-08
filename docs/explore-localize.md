@@ -170,3 +170,17 @@ RTAB-Map의 파란 벽 점은 노드마다 붙은 스캔이라 같은 벽이 겹
 - 한 칸이 스캔 5번(`--min-hits`)에 보이면 확정되고, 이후로는 움직이지도 지워지지도 않습니다.
 - 확정된 벽에서 6 cm(`--merge-radius`) 안의 새 감지는 같은 벽으로 보고 무시합니다.
 - 결과는 `/confirmed_walls`(PointCloud2, 판 높이, latched)와 `maps/confirmed-walls-*.json`에 남고, `--load`로 다음에 이어 씁니다.
+
+## nano가 직접 자기 위치를 계산해 PC에 통보 (`scripts/nano_localizer.py`)
+
+nano 컨테이너 안에서 실행합니다. 영상이 Wi-Fi를 거치지 않고, PC 연결이 끊겨도 위치 계산은 계속됩니다.
+- 왼쪽 카메라(`/stereo/left/image_raw/compressed`)에서 측량된 마커가 1초 동안 흔들림 없이 보이면 위치 확정.
+- 마커 사이는 `/jetbot/status`의 PWM 상태(정지·회전·직진)와 보정 속도로 이어 감. 불확실성은 움직인 시간에 비례해 커짐.
+- PC로: `/nano/pose`(PoseWithCovarianceStamped, map), `/nano/pose_json`(x, y, 방향, 출처 marker/motor, 마지막 마커 후 경과 시간). nano에는 `~/nano_pose_logs/*.jsonl`.
+
+```bash
+# nano: 이 파일과 docs/markers/map2-markers.json을 같은 폴더에 두고
+python3 nano_localizer.py --markers map2-markers.json
+# PC
+ros2 topic echo /nano/pose_json
+```
