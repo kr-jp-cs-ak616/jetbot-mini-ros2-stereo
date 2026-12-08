@@ -124,3 +124,10 @@ rviz2   # Fixed Frame: map, Add → /fixed_walls (PointCloud2), /rtabmap/cloud_m
 
 RTAB-Map 점구름이 고정 벽에서 벗어나는 곳이 지도가 틀어진 곳입니다. 마커를 하나도 보기 전에는 고정 벽이 표시되지 않습니다.
 `--save-ply walls.ply`로 고정 벽만 PLY 파일로 저장할 수도 있습니다.
+
+## 판정된 벽을 3D 판으로 쌓기 (`scripts/wall_scan_panels.py`)
+
+`/partition/wall_scan`의 유효한 빔마다 바닥 0.005 m부터 0.2045 m까지 세운 점 기둥을 만들어
+`/partition/wall_panels`(PointCloud2, 스캔과 같은 시각·frame)로 내보냅니다. 흰 칸막이는 스테레오 깊이가 안 나오므로,
+RTAB-Map에 이 점구름을 scan cloud로 넣으면(`subscribe_scan_cloud:=true`, `scan_cloud_topic:=/partition/wall_panels`)
+3D 지도에 판정된 벽이 판 모양으로 쌓입니다.
