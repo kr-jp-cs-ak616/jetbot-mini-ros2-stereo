@@ -1,0 +1,24 @@
+{
+  "corner_b_map_xy_m": [
+    1.3545000000000003,
+    1.4020000000000001
+  ],
+  "far_end_map_xy_m": [
+    -0.43849999999999967,
+    1.4020000000000001
+  ],
+  "modeled_length_m": 1.793,
+  "previous_model_length_m": 0.46072463989257817,
+  "length_independently_measured": true,
+  "registration": "surveyed B corner and tape-measured span to the end observed in both live cameras",
+  "photo_stages": [
+    "corner-b-capture",
+    "corner-b-pivot-01",
+    "left-end-pivot-01",
+    "left-end-pivot-02"
+  ],
+  "reliable_aruco_pose_obtained": false,
+  "motor_stops_verified": true,
+  "previous_reference_length_m": 1.8545000000000003,
+  "previous_reference_difference_m": 0.06150000000000033
+}

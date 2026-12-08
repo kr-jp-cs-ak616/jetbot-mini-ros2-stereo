@@ -9,12 +9,12 @@ from jetbot_stereo.calibration import load_calibration, validate_pair
 
 
 class RouteVision:
-    def __init__(self, calibration, pitch_deg=3.5, guard_scale=1.):
+    def __init__(self, calibration, pitch_deg=2.0, guard_scale=1.):
         cameras = [load_calibration(calibration / f'{side}.yaml', 640, 480)
                    for side in ('left', 'right')]
         validate_pair(*cameras)
         self.pitch_deg = pitch_deg
-        self.height = .099
+        self.height = .094
         self.maps = []
         for camera in cameras:
             k = np.asarray(camera['camera_matrix']['data']).reshape(3, 3)

@@ -6,18 +6,23 @@ viz=true
 start_cameras=true
 database=''
 queue_size=5
-rtabmap_cfg=''
+floor_roi=''
+wall_scan=false
+queue_given=false
 for arg in "$@"; do
     case "$arg" in
         --help|-h)
-            echo '사용법: bash start_mapping.sh [지도DB경로] [--no-viz] [--no-camera-start] [--queue-size=5] [--ignore-floor]'
-            echo '--ignore-floor: 영상 아래 35%(주로 바닥)의 특징점을 쓰지 않습니다.'
+            echo '사용법: bash start_mapping.sh [지도DB경로] [--no-viz] [--no-camera-start] [--queue-size=5] [--ignore-floor[=0.35]] [--wall-scan]'
+            echo '--wall-scan: 흰 벽판 경계로 구한 벽 거리(/mapping/wall_scan)를 RTAB-Map 레이저 스캔으로 넣습니다.'
+            echo '--ignore-floor: 영상 아래쪽 비율(기본 0.35)의 특징점을 오도메트리·루프 폐쇄에 쓰지 않습니다.'
             echo '카메라 연결 후 RTAB-Map을 실행합니다. Ctrl+C로 지도 저장 후 종료합니다.'
             exit 0;;
         --no-viz) viz=false;;
         --no-camera-start) start_cameras=false;;
-        --queue-size=*) queue_size="${arg#*=}";;
-        --ignore-floor) rtabmap_cfg="$project_dir/assets/rtabmap-ignore-floor.ini";;
+        --queue-size=*) queue_size="${arg#*=}"; queue_given=true;;
+        --wall-scan) wall_scan=true;;
+        --ignore-floor) floor_roi=0.35;;
+        --ignore-floor=*) floor_roi="${arg#*=}";;
         --*) echo "알 수 없는 옵션: $arg" >&2; exit 2;;
         *) if [[ -n "$database" ]]; then echo 'DB 경로는 하나만 지정하세요.' >&2; exit 2; fi
            database="$arg";;
@@ -27,6 +32,24 @@ if [[ ! "$queue_size" =~ ^[0-9]+$ ]] || (( 10#$queue_size < 1 || 10#$queue_size 
     echo 'queue-size는 1~100 사이 정수여야 합니다.' >&2; exit 2
 fi
 queue_size=$((10#$queue_size))
+# The wall scan arrives up to ~0.4 s after its images; keep enough frames to pair them.
+if [[ "$wall_scan" == true && "$queue_given" == false ]]; then queue_size=10; fi
+# RTAB-Map splits command-line args on spaces, so parameters go through an INI file.
+cfg_lines=''
+if [[ -n "$floor_roi" ]]; then
+    if [[ ! "$floor_roi" =~ ^0?\.[0-9]+$ ]]; then echo 'ignore-floor는 0과 1 사이 비율이어야 합니다(예: 0.35).' >&2; exit 2; fi
+    cfg_lines+="Vis/RoiRatios = 0 0 0 $floor_roi"$'\n'"Kp/RoiRatios = 0 0 0 $floor_roi"$'\n'
+fi
+if [[ "$wall_scan" == true ]]; then
+    # Walls from the scan go into the occupancy grid together with stereo points;
+    # registration stays visual (the scan is sparse and often empty).
+    cfg_lines+="Grid/Sensor = 2"$'\n'"Reg/Strategy = 0"$'\n'
+fi
+rtabmap_cfg=''
+if [[ -n "$cfg_lines" ]]; then
+    rtabmap_cfg="/tmp/jetbot-rtabmap-$$.ini"
+    printf '[Core]\n%s' "$cfg_lines" > "$rtabmap_cfg"
+fi
 if [[ ! -f "$project_dir/install/setup.bash" ]]; then
     echo '먼저 프로젝트에서 colcon build --symlink-install을 실행해주세요.' >&2; exit 1
 fi
@@ -84,10 +107,11 @@ if [[ -z "$database" ]]; then
 fi
 echo "지도 저장 경로: $database"
 echo "수신/동기화 대기열: $queue_size/$queue_size"
+if [[ -n "$floor_roi" ]]; then echo "바닥 제외: 영상 아래 ${floor_roi} 비율의 특징점 미사용 ($rtabmap_cfg)"; fi
+if [[ "$wall_scan" == true ]]; then echo "벽 스캔 연결: /mapping/wall_scan_sync → RTAB-Map ($rtabmap_cfg)"; fi
 echo '모터 명령은 보내지 않습니다. 카메라 두 대의 상대 장착 관계를 유지하세요.'
-[[ -n "$rtabmap_cfg" ]] && echo "바닥 제외 설정: $rtabmap_cfg"
 exec ros2 launch jetbot_stereo stereo.launch.py \
     mapping:=true start_capture:=false start_rectification:=false \
     calibration_dir:="$project_dir/calibration" \
     topic_queue_size:="$queue_size" sync_queue_size:="$queue_size" \
-    database_path:="$database" viz:="$viz" rtabmap_cfg:="$rtabmap_cfg"
+    database_path:="$database" viz:="$viz" rtabmap_cfg:="$rtabmap_cfg" wall_scan:="$wall_scan"

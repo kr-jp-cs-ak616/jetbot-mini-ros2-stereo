@@ -41,6 +41,8 @@ class BoundaryWalls(Node):
         if not 0.<=self.partition_pitch_tolerance<=4.:
             raise ValueError('Invalid partition pitch tolerance')
         self.min_panel_luma=float(self.declare_parameter('min_panel_luma',75.).value)
+        # Accept a wall from its floor line alone (top out of view), using partition_height_m.
+        self.floor_only=bool(self.declare_parameter('floor_only_walls',False).value)
         if not 0.<=self.min_panel_luma<=255.:
             raise ValueError('Invalid minimum panel brightness')
         self.mask_tracking=bool(self.declare_parameter('tracking_masked_only',False).value)
@@ -134,7 +136,7 @@ class BoundaryWalls(Node):
             model=model_partitions(self.pixels(m),c['projection_matrix']['data'],c['rectification_matrix']['data'],
                                    self.height,self.pitch,partition_height_m=self.partition_height,
                                    partition_pitch_tolerance_deg=self.partition_pitch_tolerance,
-                                   min_panel_luma=self.min_panel_luma,mask_markers=self.mask_markers)
+                                   min_panel_luma=self.min_panel_luma,mask_markers=self.mask_markers,floor_only=self.floor_only)
             models.append(model)
             if self.localization_only:
                 break

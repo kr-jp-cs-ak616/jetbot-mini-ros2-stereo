@@ -119,3 +119,33 @@ def test_scene_without_markers_is_unchanged():
  image=np.full((480,640,3),55,np.uint8)
  out,quads=fill_markers(image)
  assert out is image and quads==[]
+
+@pytest.mark.parametrize('tape_bgr',[(60,60,190),(170,80,40)])
+def test_edge_of_colored_floor_tape_is_not_a_floor_contact(tape_bgr):
+ # Line-tracing tape in front of a panel: its upper border looks like a panel foot.
+ image=np.full((480,640,3),55,np.uint8);image[350:]=100
+ cv2.rectangle(image,(20,250),(620,349),(180,180,180),-1)
+ image[350:364]=tape_bgr
+ assert model_partitions(image,P,np.eye(3),.1)['walls']==[]
+ image[350:364]=100
+ assert len(model_partitions(image,P,np.eye(3),.1)['walls'])==1
+
+def _near_panel(top_y):
+ image=np.full((480,640,3),55,np.uint8);image[350:]=100
+ cv2.rectangle(image,(20,top_y),(620,349),(180,180,180),-1)
+ return image
+
+def test_floor_line_alone_gives_a_wall_when_the_top_is_out_of_view():
+ image=_near_panel(0)
+ assert not model_partitions(image,P,np.eye(3),.1,partition_height_m=.2)['walls']
+ wall,=model_partitions(image,P,np.eye(3),.1,partition_height_m=.2,floor_only=True)['walls']
+ assert wall['floor_only'] and wall['metric_source']=='floor_line_and_known_partition_height'
+ assert wall['distance_m']==pytest.approx(400*.1/(350-240),abs=.01)
+ assert wall['top']['b']==pytest.approx(240-400*.1/wall['distance_m'],abs=3)
+
+def test_floor_line_alone_needs_panel_up_to_the_known_height():
+ # Light only 50 px above the line: a low strip (or a desk front), not a 0.2 m panel at that range.
+ assert not model_partitions(_near_panel(300),P,np.eye(3),.1,partition_height_m=.2,floor_only=True)['walls']
+
+def test_floor_only_needs_the_partition_height():
+ assert not model_partitions(_near_panel(0),P,np.eye(3),.1,floor_only=True)['walls']
