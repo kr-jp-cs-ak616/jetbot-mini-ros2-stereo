@@ -11,7 +11,7 @@ for arg in "$@"; do
     case "$arg" in
         --help|-h)
             echo '사용법: bash start_mapping.sh [지도DB경로] [--no-viz] [--no-camera-start] [--queue-size=5] [--ignore-floor]'
-            echo '--ignore-floor: 영상 아래 40%(주로 바닥)의 특징점을 쓰지 않습니다.'
+            echo '--ignore-floor: 영상 아래 35%(주로 바닥)의 특징점을 쓰지 않습니다.'
             echo '카메라 연결 후 RTAB-Map을 실행합니다. Ctrl+C로 지도 저장 후 종료합니다.'
             exit 0;;
         --no-viz) viz=false;;
