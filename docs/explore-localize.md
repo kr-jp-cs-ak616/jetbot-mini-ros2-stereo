@@ -185,3 +185,11 @@ python3 nano_localizer.py --markers map2-markers.json
 # PC
 ros2 topic echo /nano/pose_json
 ```
+
+## 회전 속도 보정 (`scripts/calibrate_turn_rate.py`)
+
+nano_localizer는 A/D 동안 고정 회전 속도(기본 90°/s)로 방향을 이어 갑니다. 마커를 본 뒤 제자리에서 돌고 다시 마커를 보면, 두 마커 방향의 차이(한 바퀴 단위는 현재 속도로 맞춤)와 로그의 왼쪽/오른쪽 회전 시간으로 속도를 최소제곱으로 맞춥니다. 전진/후진이 섞인 구간은 버립니다.
+
+    python3 scripts/calibrate_turn_rate.py ~/nano_pose_logs/nano-pose-*.jsonl
+
+출력된 `--turn-left-rate`, `--turn-right-rate`를 nano의 run.sh에 넣고 다시 시작합니다. marker_fix 기록에는 이제 보정 전 예측 방향(`predicted_yaw_deg`)과 상태별 시간(`motion_s`)도 남습니다.

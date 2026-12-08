@@ -174,6 +174,7 @@ class PoseTracker:
         self.fix_time = None
         self.moving_time = 0.
         self.motion = 'stop'
+        self.motion_seconds = {}   # time spent in each motor state since the last fix
 
     def set_motion(self, motion):
         self.motion = motion
@@ -185,11 +186,13 @@ class PoseTracker:
         v, w = velocity(self.motion, self.rates)
         self.pose = integrate(self.pose, v, w, dt)
         self.moving_time += dt
+        self.motion_seconds[self.motion] = self.motion_seconds.get(self.motion, 0.) + dt
         self.source = 'motor'
 
     def fix(self, marker_id, fix, now):
         self.pose = (fix['x'], fix['y'], fix['yaw'])
         self.marker_id, self.fix_time, self.moving_time, self.source = marker_id, now, 0., 'marker'
+        self.motion_seconds = {}
 
     def std(self):
         return self.base_std + self.growth * self.moving_time
@@ -339,12 +342,15 @@ def main():
         if best is not None:
             marker_id, fix = best
             before = tracker.pose
+            motion_seconds = {k: round(v, 2) for k, v in tracker.motion_seconds.items()}
             tracker.fix(marker_id, fix, now)
             state['windows'].pop(marker_id, None)
             correction = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
             record('marker_fix', marker_id=marker_id, x_m=round(fix['x'], 3), y_m=round(fix['y'], 3),
                    yaw_deg=round(math.degrees(fix['yaw']), 1), range_m=round(fix['range_m'], 3),
-                   correction_cm=None if correction is None else round(correction * 100, 1))
+                   correction_cm=None if correction is None else round(correction * 100, 1),
+                   predicted_yaw_deg=None if before is None else round(math.degrees(before[2]), 1),
+                   motion_s=motion_seconds)
 
     def on_status(message):
         now = monotonic()
