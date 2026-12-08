@@ -165,6 +165,10 @@ def main():
                 print(pair.check(args.distance), flush=True)
     except KeyboardInterrupt:
         pass
+    except Exception as error:      # SIGTERM (e.g. `timeout`) invalidates the context mid-spin
+        if rclpy.ok():
+            raise
+        del error
     node.destroy_node()
     rclpy.try_shutdown()
 
