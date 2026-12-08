@@ -1,164 +1,120 @@
-// JetBot Mini (Yahboom) rigid stereo camera mount for two IMX219-77 boards.
-// Replaces the two green pitch brackets with ONE printed part, so the two
-// cameras can no longer move relative to each other.
+// JetBot Mini (Yahboom) one-piece stereo camera mount, v2
+// Fixed ONLY by the two existing screws in the floor of the black U-channel
+// (spacing 15 mm). Green brackets and knurled nuts are removed.
 //
-// Fixing to the robot (4 points, none of them a lone pivot):
-//   * the two side studs of the black U-channel (existing knurled nuts)
-//   * the two screws in the bottom of the black U-channel (same holes,
-//     screws ~4 mm longer because the printed base plate sits on top)
-// Each camera: 4x M2 screws + a close-fitting frame around the PCB.
+// Coordinates (mm): origin = midpoint between the two channel-floor screws,
+// on the top surface of the channel floor. X = robot right, Y = forward, Z = up.
 //
-// Units mm. X = robot right(+)/left(-), Y = forward, Z = up.
-// Origin: centre of the black channel, on its inner bottom face, at the
-// front edge of its side flanges.
-// Print as exported: base down, PETG/ASA (PLA softens in a warm car),
-// 0.2 mm layers, 4 walls, 40 % infill, no supports.
+// Camera geometry (round numbers, by design):
+//   left  camera hole-pattern centre = (-50, 20, 30)
+//   right camera hole-pattern centre = (+50, 20, 30)
+//   baseline 100.0 mm, boards vertical (perpendicular to the floor), looking
+//   straight ahead (pitch 0, yaw 0). PCB front face at y = 20.
+//   The lens sits at the hole-pattern centre in X; in Z it is offset by the
+//   board's own lens position (same for both cameras). Exact values come from
+//   the checkerboard calibration afterwards.
+//
+// Print: upright as exported (base on the bed), PETG, 0.2 mm, 4 walls,
+// 40 % infill, supports ON (tree/auto) only under the camera wall's bottom edge.
 
 /* [Export] */
-part = "mount";          // [mount, saddle_test, camera_test]
+part = "mount";            // [mount, camera_test]
 
-/* [Stereo geometry] */
-baseline     = 107.16;   // lens-to-lens (current calibration)
-pitch_down   = 2.0;      // cameras look down by this much (deg)
-lens_z       = 24.0;     // MEASURE (A): lens centre above channel inner bottom
-cam_ahead    = 3.0;      // gap between flange front edge and the back of the camera wall
+/* [Camera placement] */
+baseline   = 100.0;
+cam_y      = 20.0;         // PCB front face
+cam_z      = 30.0;         // hole-pattern centre above channel floor
 
-/* [Camera board: Yahboom/Waveshare IMX219-77, 25 x 24 mm] */
-cam_w        = 25.0;
-cam_h        = 24.0;
-hole_dx      = 21.0;     // MEASURE (F): across
-hole_dz      = 12.5;     // MEASURE (F): vertical
-hole_u1      = 2.0;      // first hole row, from the board edge AWAY from the connector
-lens_u       = 9.5;      // MEASURE (G): lens centre, from that same edge
-cam_screw_d  = 1.8;      // M2 self-tapping into plastic
-standoff_h   = 2.0;      // gap behind PCB for back-side parts
-lip_h        = 2.0;
-lip_w        = 1.6;
-fit_clear    = 0.25;
-connector_up = true;     // FPC connector on the top edge, as on the robot now
+/* [IMX219 board] */
+cam_w      = 25.0;
+hole_dx    = 21.0;
+hole_dz    = 14.0;
+pcb_t      = 1.0;
+standoff_h = 2.0;
+m2_d       = 1.8;          // M2 self-tapping into plastic
+rail_clear = 0.3;
+rail_w     = 2.0;
 
-/* [Black U-channel on the chassis] */
-ch_inner_w   = 27.0;     // MEASURE (B): between the inner faces of the two side flanges
-flange_t     = 2.0;      // MEASURE: flange sheet thickness
-ch_len       = 14.0;     // MEASURE (C): flange length front-to-back
-stud_z       = 11.0;     // MEASURE (D): stud centre above inner bottom
-stud_y       = -6.0;     // MEASURE (D): stud centre behind the flange front edge
-stud_d       = 3.4;      // M3 stud clearance (4.4 if M4)
-screw_dx     = 14.0;     // MEASURE (E): spacing of the two bottom screws (left-right)
-screw_y      = -7.0;     // MEASURE (E): their distance behind the flange front edge
-screw_d      = 3.4;
-screw_head_d = 6.2;
+/* [Channel screws] */
+screw_dx   = 15.0;
+screw_d    = 3.4;          // M3 clearance
+head_d     = 6.5;
+under_head = 4.0;          // plastic under the screw head -> screws ~4 mm longer
+block_w    = 23.0;         // must fit between the channel side walls
+block_back = -8.0;
+block_top  = 26.0;
 
 /* [Structure] */
-wall_t   = 4.0;
-base_t   = 3.0;
-cheek_t  = 4.0;
-rib      = 6.0;
+wall_t     = 5.0;
+wall_bot   = 12.0;
+wall_top   = 48.0;
+rib        = 6.0;
 $fn = 48;
 eps = 0.01;
 
-sgn = connector_up ? 1 : -1;
-// board bottom edge z, measured on the camera wall
-board_lo  = connector_up ? lens_z - lens_u : lens_z - (cam_h - lens_u);
-board_cz  = board_lo + cam_h/2;
-function hole_z(i) = connector_up ? board_lo + hole_u1 + i*hole_dz
-                                  : board_lo + cam_h - hole_u1 - i*hole_dz;
-wall_w   = baseline + cam_w + 2*(lip_w + fit_clear) + 4;
-wall_top = board_lo + cam_h + 1.0;
-wall_bot = min(0, board_lo - lip_w - 2);
-cheek_x  = ch_inner_w/2 + flange_t + 0.3;   // inner face of each cheek
-y_wall   = cam_ahead;                        // back face of the camera wall
+wall_back = cam_y - pcb_t - standoff_h - wall_t;   // 12
+wall_w    = baseline + cam_w + 2*(rail_clear + rail_w) + 4;
 
-// ---------- camera wall (built upright, then tilted) ----------
-module cam_add() {
-    for (i=[0,1], sx=[-1,1]) translate([sx*hole_dx/2, wall_t, hole_z(i)])
-        rotate([-90,0,0]) cylinder(d=4.0, h=standoff_h);
-    iw = cam_w + 2*fit_clear; ih = cam_h + 2*fit_clear;
-    translate([0, wall_t, board_cz]) difference() {
-        translate([-iw/2-lip_w, 0, -ih/2-lip_w]) cube([iw+2*lip_w, standoff_h+lip_h, ih+2*lip_w]);
-        translate([-iw/2, -eps, -ih/2]) cube([iw, standoff_h+lip_h+1, ih]);
-        // open on the connector side so the FPC can leave
-        translate([-(iw-4)/2, -eps, sgn > 0 ? ih/2-eps : -ih/2-lip_w-eps])
-            cube([iw-4, standoff_h+lip_h+1, lip_w+3*eps]);
-    }
+module camera_add(cx) {
+    for (sx=[-1,1], sz=[-1,1])
+        translate([cx+sx*hole_dx/2, wall_back+wall_t-eps, cam_z+sz*hole_dz/2])
+            rotate([-90,0,0]) cylinder(d=4.5, h=standoff_h+eps);
+    // side rails: stop the board from rotating, open top and bottom
+    for (sx=[-1,1])
+        translate([cx + sx*(cam_w/2+rail_clear) + (sx>0 ? 0 : -rail_w), wall_back+wall_t-eps, cam_z-15])
+            cube([rail_w, standoff_h+pcb_t+0.8, 30]);
 }
-module cam_cut() {
-    for (i=[0,1], sx=[-1,1]) translate([sx*hole_dx/2, -1, hole_z(i)])
-        rotate([-90,0,0]) cylinder(d=cam_screw_d, h=wall_t+standoff_h+2);
-    // relief behind the sensor/connector area
-    translate([0, wall_t/2+standoff_h, board_cz]) cube([hole_dx-5.5, wall_t+0.6, cam_h-8], center=true);
+module camera_cut(cx) {
+    for (sx=[-1,1], sz=[-1,1])
+        translate([cx+sx*hole_dx/2, wall_back-1, cam_z+sz*hole_dz/2])
+            rotate([-90,0,0]) cylinder(d=m2_d, h=wall_t+standoff_h+2);
 }
+
 module wall() {
-    difference() {
-        union() {
-            translate([-wall_w/2, 0, wall_bot]) cube([wall_w, wall_t, wall_top-wall_bot]);
-            // 45 deg stiffening rib along the top back edge (prints without support)
-            translate([-wall_w/2, 0, wall_top]) rotate([0,90,0])
-                linear_extrude(wall_w) polygon([[0,0],[rib,0],[0,-rib]]);
-            for (sx=[-1,1]) translate([sx*baseline/2,0,0]) cam_add();
-        }
-        for (sx=[-1,1]) translate([sx*baseline/2,0,0]) cam_cut();
-    }
+    translate([-wall_w/2, wall_back, wall_bot]) cube([wall_w, wall_t, wall_top-wall_bot]);
+    // 45 deg rib along the top back edge
+    translate([-wall_w/2, wall_back, wall_top]) rotate([0,90,0])
+        linear_extrude(wall_w) polygon([[0,0],[rib,0],[0,-rib]]);
+    // flange along the bottom back edge
+    translate([-wall_w/2, wall_back-rib, wall_bot]) cube([wall_w, rib+eps, 3]);
 }
 
-// ---------- saddle that grips the black channel ----------
-module saddle() {
-    difference() {
-        union() {
-            // base plate on the channel floor
-            translate([-ch_inner_w/2+0.3, ch_len*-1-1, 0]) cube([ch_inner_w-0.6, ch_len+1+y_wall+wall_t/2, base_t]);
-            // cheeks outside each flange
-            for (sx=[-1,1]) translate([sx > 0 ? cheek_x : -cheek_x-cheek_t, -ch_len-2, 0.5])
-                cube([cheek_t, ch_len+2+y_wall+wall_t/2, stud_z+7-0.5]);
-            // bridge over the flange tops, joining cheeks, base and wall
-            translate([-cheek_x-cheek_t, -4, stud_z+7-4]) cube([2*(cheek_x+cheek_t), 4+y_wall+wall_t/2, 4]);
-            // inner blocks joining base plate to bridge
-            for (sx=[-1,1]) translate([sx > 0 ? ch_inner_w/2-0.3-3 : -ch_inner_w/2+0.3, -4, 0])
-                cube([3, 4+y_wall+wall_t/2, stud_z+7]);
-        }
-        // stud slots, open to the back so the part slides on
-        for (sx=[-1,1]) translate([sx*(cheek_x+cheek_t/2), 0, stud_z]) {
-            translate([0, stud_y, 0]) rotate([0,90,0]) cylinder(d=stud_d, h=cheek_t+2, center=true);
-            translate([-(cheek_t+2)/2, -ch_len-10, -stud_d/2]) cube([cheek_t+2, ch_len+10+stud_y, stud_d]);
-        }
-        // the bridge must clear the flanges themselves
-        translate([-ch_inner_w/2-flange_t-0.3, -ch_len-5, -1]) difference() {
-            cube([ch_inner_w+2*flange_t+0.6, ch_len+5, stud_z+3+1]);
-            translate([flange_t+0.3, -1, -1]) cube([ch_inner_w, ch_len+7, stud_z+6]);
-        }
-        // bottom screws: through holes + head counterbore from the top
-        for (sx=[-1,1]) translate([sx*screw_dx/2, screw_y, -1]) {
-            cylinder(d=screw_d, h=base_t+2);
-            translate([0,0,1+base_t-1.2]) cylinder(d=screw_head_d, h=stud_z+10);
-        }
+module block() {
+    // part that sits on the channel floor, between the side walls
+    translate([-block_w/2, block_back, 0]) cube([block_w, 6-block_back, block_top]);
+    // forward arm to the camera wall (above the channel front)
+    translate([-block_w/2, 6-eps, wall_bot]) cube([block_w, wall_back-6+wall_t/2, block_top-wall_bot]);
+    // 45 deg chamfer under the arm
+    translate([-block_w/2, 0, 0]) rotate([90,0,90]) linear_extrude(block_w)
+        polygon([[6-eps,wall_bot-6],[6-eps,wall_bot+eps],[wall_back,wall_bot+eps]]);
+    // gussets from the block to the wall back
+    for (sx=[-1,1]) hull() {
+        translate([sx*(block_w/2-2)-2, wall_back, wall_bot]) cube([4, 1, block_top+8-wall_bot]);
+        translate([sx*(block_w/2+22)-2, wall_back, wall_bot]) cube([4, 1, 3]);
+        translate([sx*(block_w/2-2)-2, wall_back-10, wall_bot]) cube([4, eps, block_top-wall_bot]);
     }
 }
 
 module mount() {
     difference() {
         union() {
-            translate([0, y_wall, 0]) rotate([-pitch_down,0,0]) wall();
-            saddle();
-            // gussets wall <-> saddle
-            for (sx=[-1,1]) translate([sx > 0 ? cheek_x+cheek_t : -cheek_x-cheek_t-3, 0, 0])
-                hull() {
-                    translate([0, y_wall, wall_bot]) cube([3, wall_t/2, stud_z+7-wall_bot]);
-                    translate([0, -4, max(wall_bot,0.5)]) cube([3, eps, 1]);
-                }
+            wall();
+            block();
+            for (s=[-1,1]) camera_add(s*baseline/2);
         }
-        translate([-300,-300,-100]) cube([600,600,100 + wall_bot]); // flat bottom
+        for (s=[-1,1]) camera_cut(s*baseline/2);
+        for (sx=[-1,1]) translate([sx*screw_dx/2, 0, -1]) {
+            cylinder(d=screw_d, h=under_head+2);
+            translate([0,0,1+under_head]) cylinder(d=head_d, h=100);   // screwdriver access
+        }
     }
 }
 
-module camera_test() {          // one camera pocket only, ~15 min print, front face up
-    cut_y = y_wall + 1.5;
-    translate([0, 0, -cut_y]) rotate([90,0,0]) intersection() {
+module camera_test() {   // one camera pad, back face on the bed, ~15 min
+    translate([0,0,-wall_back]) rotate([90,0,0]) intersection() {
         mount();
-        translate([baseline/2-18, cut_y, board_lo-4]) cube([36, 30, cam_h+10]);
+        translate([baseline/2-17, wall_back, cam_z-16]) cube([34, 12, 32]);
     }
 }
 
-if (part == "mount") mount();
-else if (part == "saddle_test") intersection() { mount(); translate([-40,-40,-1]) cube([80, 40+y_wall+wall_t+8, stud_z+9]); }
-else camera_test();
-
+if (part == "mount") mount(); else camera_test();
