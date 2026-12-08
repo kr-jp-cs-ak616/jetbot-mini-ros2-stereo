@@ -6,10 +6,10 @@
 // on the top surface of the channel floor. X = robot right, Y = forward, Z = up.
 //
 // Camera geometry (round numbers, by design):
-//   left  camera hole-pattern centre = (-50, 20, 30)
-//   right camera hole-pattern centre = (+50, 20, 30)
+//   left  camera hole-pattern centre = (-50, 15, 30)
+//   right camera hole-pattern centre = (+50, 15, 30)
 //   baseline 100.0 mm, boards vertical (perpendicular to the floor), looking
-//   straight ahead (pitch 0, yaw 0). PCB front face at y = 20.
+//   straight ahead (pitch 0, yaw 0). PCB front face at y = 15.
 //   The lens sits at the hole-pattern centre in X; in Z it is offset by the
 //   board's own lens position (same for both cameras). Exact values come from
 //   the checkerboard calibration afterwards.
@@ -22,7 +22,7 @@ part = "mount";            // [mount, camera_test]
 
 /* [Camera placement] */
 baseline   = 100.0;
-cam_y      = 20.0;         // PCB front face
+cam_y      = 15.0;         // PCB front face (kept close to the body)
 cam_z      = 30.0;         // hole-pattern centre above channel floor
 
 /* [IMX219 board] */
@@ -30,7 +30,7 @@ cam_w      = 25.0;
 hole_dx    = 21.0;
 hole_dz    = 14.0;
 pcb_t      = 1.0;
-standoff_h = 2.0;
+standoff_h = 1.5;
 m2_d       = 1.8;          // M2 self-tapping into plastic
 rail_clear = 0.3;
 rail_w     = 2.0;
@@ -45,10 +45,11 @@ block_back = -8.0;
 block_top  = 26.0;
 
 /* [Structure] */
-wall_t     = 5.0;
+wall_t     = 3.5;          // thin plate; stiffness from top rib + bottom flange + gussets
 wall_bot   = 12.0;
 wall_top   = 48.0;
 rib        = 6.0;
+lighten    = true;
 $fn = 48;
 eps = 0.01;
 
@@ -103,6 +104,12 @@ module mount() {
             for (s=[-1,1]) camera_add(s*baseline/2);
         }
         for (s=[-1,1]) camera_cut(s*baseline/2);
+        // lightening windows between block and cameras; kept above the gussets
+        // so the wall works as a frame: top rib + bottom flange + gussets
+        if (lighten) for (s=[-1,1]) mirror([s<0 ? 1 : 0, 0, 0])
+            translate([0, wall_back+wall_t+1, 0]) rotate([90,0,0])
+                linear_extrude(wall_t+2)
+                    polygon([[16, wall_top-8], [32, wall_top-8], [32, wall_bot+10], [16, wall_bot+24]]);
         for (sx=[-1,1]) translate([sx*screw_dx/2, 0, -1]) {
             cylinder(d=screw_d, h=under_head+2);
             translate([0,0,1+under_head]) cylinder(d=head_d, h=100);   // screwdriver access
