@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Wander slowly and re-localize AMCL whenever a surveyed ArUco marker is seen.
+"""Wander without hitting walls and localize only when a surveyed ArUco marker is seen.
 
-Between markers, AMCL keeps tracking with the stereo wall scan and visual
-odometry; wheel motion is only used to move, not to estimate position. The
-robot moves in short steps: look (stopped), then either a short forward step
-when a wall is confirmed far enough ahead, or a short turn in place. A stable
-marker seen while stopped is converted to a map pose and sent to /initialpose.
+Obstacle avoidance does not use the map or the pose: by default the stereo
+camera's own depth decides whether the corridor ahead is free (see
+stereo_obstacle.py); --obstacle-source wall_scan uses /partition/wall_scan as
+before. The robot moves in short steps: look (stopped), then either a short
+forward step when free floor is confirmed ahead, or a short turn in place.
+A stable marker seen while stopped is converted to a map pose and sent to
+/initialpose; between markers the position is simply not tracked.
 
 Without --execute it only reports what it would do and never enables motors.
 """
@@ -159,6 +161,7 @@ class Explorer:
         from std_msgs.msg import String
         from std_srvs.srv import SetBool
         from record_aruco_range_sample import marker_detector, tag_observation
+        from stereo_obstacle import StereoPair
 
         self.cv2, self.rclpy, self.Twist = cv2, rclpy, Twist
         self.PoseWithCovarianceStamped = PoseWithCovarianceStamped
@@ -179,6 +182,9 @@ class Explorer:
         sensor = qos_profile_sensor_data
         node = self.node
         node.create_subscription(LaserScan, '/partition/wall_scan', self.on_scan, sensor)
+        self.stereo = (StereoPair(node, CameraInfo, Image, sensor, args.camera_height)
+                       if args.obstacle_source == 'depth' else None)
+        self.last_depth = None
         node.create_subscription(CameraInfo, '/stereo/left/camera_info', self.on_info, sensor)
         node.create_subscription(Image, '/stereo/left/image_raw', self.on_image, sensor)
         node.create_subscription(String, '/jetbot/status', self.on_status, 10)
@@ -271,12 +277,25 @@ class Explorer:
         return 'done'
 
     def clearance(self):
+        if self.stereo is not None:
+            result = self.stereo.check(FORWARD_START_DISTANCE_M)
+            if monotonic() - self.stereo.updated > SCAN_TIMEOUT_S:
+                result = dict(state='unknown', clearance_m=None, reason='stereo_frames_stale')
+            self.last_depth = result
+            if result['state'] == 'clear':
+                # nothing in the corridor up to the check distance
+                return max(result['clearance_m'] or 0., FORWARD_START_DISTANCE_M + .01)
+            if result['state'] == 'blocked':
+                return result['clearance_m']
+            return None
         s = self.scan
         if s is None or monotonic() - self.scan_received > SCAN_TIMEOUT_S:
             return None
         return front_clearance(s.ranges, s.angle_min, s.angle_increment, s.range_min, s.range_max)
 
     def openness(self):
+        if self.stereo is not None:
+            return None     # no side information from the depth corridor; keep turning one way
         s = self.scan
         if s is None or monotonic() - self.scan_received > SCAN_TIMEOUT_S:
             return None
@@ -380,8 +399,11 @@ class Explorer:
     def step(self, previous_turn):
         clearance, openness = self.clearance(), self.openness()
         kind, direction = choose_step(clearance, openness, previous_turn, self.rng)
+        depth = self.last_depth if self.stereo is not None else None
         self.record('step', kind=kind, direction=direction,
-                    clearance_m=None if clearance is None else round(clearance, 2))
+                    clearance_m=None if clearance is None else round(clearance, 2),
+                    obstacle_source=self.args.obstacle_source,
+                    depth=None if depth is None else {k: v for k, v in depth.items() if k != 'stamp'})
         if not self.args.execute:
             self.spin_for(.5)
             return direction
@@ -395,7 +417,9 @@ class Explorer:
             outcome = self.spin_for(self.args.turn_seconds, command)
         self.publisher.publish(self.Twist())
         if outcome != 'done':
-            self.record('step_stopped', reason=outcome)
+            depth = self.last_depth if self.stereo is not None else None
+            self.record('step_stopped', reason=outcome,
+                        depth=None if depth is None else {k: v for k, v in depth.items() if k != 'stamp'})
         return direction
 
     def run(self):
@@ -455,6 +479,9 @@ def main():
     parser.add_argument('--look-seconds', type=float, default=1.2)
     parser.add_argument('--fix-cooldown', type=float, default=8., help='min seconds between fixes')
     parser.add_argument('--max-marker-range', type=float, default=1.8, help='ignore farther markers (m)')
+    parser.add_argument('--obstacle-source', choices=('depth', 'wall_scan'), default='depth',
+                        help='depth: stereo camera corridor check (default); wall_scan: /partition/wall_scan')
+    parser.add_argument('--camera-height', type=float, default=.099, help='left lens height above floor (m)')
     parser.add_argument('--seed', type=int)
     parser.add_argument('--log', type=Path,
                         default=project / 'captures/explore' /
