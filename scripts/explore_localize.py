@@ -182,7 +182,7 @@ class Explorer:
         sensor = qos_profile_sensor_data
         node = self.node
         node.create_subscription(LaserScan, '/partition/wall_scan', self.on_scan, sensor)
-        self.stereo = (StereoPair(node, CameraInfo, Image, sensor, args.camera_height)
+        self.stereo = (StereoPair(node, CameraInfo, Image, sensor, args.camera_height, args.camera_pitch)
                        if args.obstacle_source == 'depth' else None)
         self.last_depth = None
         node.create_subscription(CameraInfo, '/stereo/left/camera_info', self.on_info, sensor)
@@ -482,6 +482,8 @@ def main():
     parser.add_argument('--obstacle-source', choices=('depth', 'wall_scan'), default='depth',
                         help='depth: stereo camera corridor check (default); wall_scan: /partition/wall_scan')
     parser.add_argument('--camera-height', type=float, default=.099, help='left lens height above floor (m)')
+    parser.add_argument('--camera-pitch', type=float, default=3.5,
+                        help='downward camera tilt (deg), as start_reference_localization.sh assumes')
     parser.add_argument('--seed', type=int)
     parser.add_argument('--log', type=Path,
                         default=project / 'captures/explore' /

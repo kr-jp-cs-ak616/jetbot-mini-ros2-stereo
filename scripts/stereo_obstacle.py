@@ -11,6 +11,7 @@ Run directly to print the live result without moving the robot:
 """
 
 import math
+from pathlib import Path
 
 import numpy as np
 
@@ -23,6 +24,8 @@ FLOOR_TOLERANCE_M = .02
 MIN_OBSTACLE_POINTS = 25
 MIN_FLOOR_FRACTION = .25   # share of the floor strip that must be confirmed floor
 NEAREST_FLOOR_M = .40      # the camera cannot see the floor closer than ~0.37 m
+DEFAULT_PITCH_DEG = 3.5    # same downward tilt start_reference_localization.sh assumes
+FLOOR_FIT_MIN_POINTS = 200
 
 
 def stereo_geometry(p_left, p_right, r_left):
@@ -53,7 +56,54 @@ def points_from_disparity(disparity, geometry, scale=SCALE):
     return xyz @ g['rotation'], rows[valid], cols[valid]
 
 
-def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m):
+def level_points(points, pitch_deg):
+    """Rotate camera-frame points (x right, y down, z forward) into a level frame
+    for a camera tilted down by pitch_deg."""
+    xyz = np.asarray(points, dtype=float).reshape(-1, 3)
+    c, s = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    return np.column_stack((xyz[:, 0], xyz[:, 1] * c + xyz[:, 2] * s, -xyz[:, 1] * s + xyz[:, 2] * c))
+
+
+def floor_heights(points, camera_height_m, iterations=80):
+    """Height of each level-frame point above the floor.
+
+    The floor plane y = a*z + b*x + c is fitted from the data with RANSAC, so a
+    few degrees of unknown pitch or roll do not turn the floor into an obstacle
+    and the foot of a wall does not drag the fit. Falls back to the flat floor at
+    camera_height_m when too little floor is visible. Returns (heights, fitted).
+    """
+    x, y, z = points[:, 0], points[:, 1], points[:, 2]
+    flat = camera_height_m - y
+    near = np.flatnonzero((np.abs(flat) < .06) & (z > .3) & (z < 1.6) & (np.abs(x) < .6))
+    if near.size < FLOOR_FIT_MIN_POINTS:
+        return flat, False
+    rng = np.random.default_rng(0)
+    sample = near if near.size <= 4000 else rng.choice(near, 4000, replace=False)
+    design = np.column_stack((z[sample], x[sample], np.ones(sample.size)))
+    target = y[sample]
+    best, best_count = None, 0
+    for _ in range(iterations):
+        pick = rng.choice(sample.size, 3, replace=False)
+        try:
+            a, b, c = np.linalg.solve(design[pick], target[pick])
+        except np.linalg.LinAlgError:
+            continue
+        if abs(a) > .2 or abs(b) > .2 or abs(c - camera_height_m) > .04:
+            continue
+        count = int((np.abs(design @ (a, b, c) - target) < .012).sum())
+        if count > best_count:
+            best, best_count = (a, b, c), count
+    if best is None or best_count < FLOOR_FIT_MIN_POINTS * sample.size / near.size:
+        return flat, False
+    inliers = np.abs(design @ best - target) < .012
+    a, b, c = np.linalg.lstsq(design[inliers], target[inliers], rcond=None)[0]
+    if abs(a) > .2 or abs(b) > .2 or abs(c - camera_height_m) > .04:
+        return flat, False
+    return a * z + b * x + c - y, True
+
+
+def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m,
+                       pitch_deg=DEFAULT_PITCH_DEG):
     """Classify the robot corridor ahead.
 
     Returns dict(clearance_m, state, obstacle_points, floor_fraction):
@@ -62,9 +112,9 @@ def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m)
       state 'unknown'  - not enough depth to tell (treat as blocked for driving)
     lens_offset_m is how far the robot centre line is to the right of the left lens.
     """
-    xyz = np.asarray(points, dtype=float).reshape(-1, 3)
+    xyz = level_points(points, pitch_deg)
     lateral = xyz[:, 0] - lens_offset_m
-    height = camera_height_m - xyz[:, 1]
+    height, fitted = floor_heights(xyz, camera_height_m)
     depth = xyz[:, 2]
     inside = (np.abs(lateral) <= CORRIDOR_HALF_WIDTH_M) & (depth > .05)
     standing = inside & (height >= OBSTACLE_MIN_HEIGHT_M) & (height <= OBSTACLE_MAX_HEIGHT_M)
@@ -77,7 +127,7 @@ def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m)
     obstacle_points = int((standing & (depth < max(check_distance_m, clearance + .01))).sum())
     if clearance <= check_distance_m:
         return dict(clearance_m=clearance, state='blocked', obstacle_points=obstacle_points,
-                    floor_fraction=None)
+                    floor_fraction=None, floor_fitted=fitted)
     # Positive evidence of free floor: confirmed floor points spread over the strip
     # from the nearest visible floor out to the check distance.
     floor = inside & (np.abs(height) <= FLOOR_TOLERANCE_M)
@@ -90,9 +140,10 @@ def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m)
     # The last bin matters most: free floor right at the check distance.
     if fraction >= MIN_FLOOR_FRACTION and filled[-1]:
         return dict(clearance_m=None if math.isinf(clearance) else clearance, state='clear',
-                    obstacle_points=obstacle_points, floor_fraction=round(fraction, 2))
+                    obstacle_points=obstacle_points, floor_fraction=round(fraction, 2),
+                    floor_fitted=fitted)
     return dict(clearance_m=None, state='unknown', obstacle_points=obstacle_points,
-                floor_fraction=round(fraction, 2))
+                floor_fraction=round(fraction, 2), floor_fitted=fitted)
 
 
 def newest_pair(lefts, rights, tolerance_s=.04):
@@ -108,9 +159,10 @@ def newest_pair(lefts, rights, tolerance_s=.04):
 class StereoObstacle:
     """Compute disparity with OpenCV SGBM and classify the corridor."""
 
-    def __init__(self, geometry, camera_height_m=.099):
+    def __init__(self, geometry, camera_height_m=.099, pitch_deg=DEFAULT_PITCH_DEG):
         import cv2
         self.cv2, self.geometry, self.camera_height = cv2, geometry, camera_height_m
+        self.pitch_deg = pitch_deg
         self.matcher = cv2.StereoSGBM_create(
             minDisparity=0, numDisparities=NUM_DISPARITIES, blockSize=5, P1=8 * 25, P2=32 * 25,
             disp12MaxDiff=1, uniquenessRatio=12, speckleWindowSize=60, speckleRange=2,
@@ -126,16 +178,16 @@ class StereoObstacle:
         # Reject matches on flat, textureless pixels: they are guesses.
         image = small[0].astype(np.float32)
         variance = cv2.boxFilter(image ** 2, -1, (7, 7)) - cv2.boxFilter(image, -1, (7, 7)) ** 2
-        # Matches pinned at the search limit are what anything nearer than ~0.33 m
-        # (or a bad match) produces; they carry no usable distance.
-        disparity[(variance < 25) | (disparity <= 0) | (disparity >= NUM_DISPARITIES - 4)] = np.nan
+        # Matches near the search limit (nearer than ~0.35 m) are mostly what
+        # out-of-range surfaces and bad matches produce; they carry no usable distance.
+        disparity[(variance < 25) | (disparity <= 0) | (disparity >= NUM_DISPARITIES - 10)] = np.nan
         return disparity
 
     def check(self, left_gray, right_gray, check_distance_m):
         disparity = self.disparity(left_gray, right_gray)
         xyz, _, _ = points_from_disparity(disparity, self.geometry)
         result = corridor_clearance(xyz, self.camera_height, self.geometry['baseline'] / 2,
-                                    check_distance_m)
+                                    check_distance_m, self.pitch_deg)
         result['valid_fraction'] = round(float(np.isfinite(disparity).mean()), 3)
         return result
 
@@ -152,17 +204,25 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--distance', type=float, default=.60, help='corridor check distance (m)')
     parser.add_argument('--camera-height', type=float, default=.099)
+    parser.add_argument('--camera-pitch', type=float, default=DEFAULT_PITCH_DEG,
+                        help='downward camera tilt in degrees (floor is also fitted from data)')
+    parser.add_argument('--save', type=Path,
+                        help='also save the last left/right rectified images and depth view here')
     args = parser.parse_args()
     rclpy.init()
     node = rclpy.create_node('jetbot_stereo_obstacle_probe')
-    pair = StereoPair(node, CameraInfo, Image, qos_profile_sensor_data, args.camera_height)
+    pair = StereoPair(node, CameraInfo, Image, qos_profile_sensor_data, args.camera_height,
+                      args.camera_pitch)
     last = 0.
     try:
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.05)
             if monotonic() - last >= 1:
                 last = monotonic()
-                print(pair.check(args.distance), flush=True)
+                result = pair.check(args.distance)
+                print({k: v for k, v in result.items() if k != 'stamp'}, flush=True)
+                if args.save and 'stamp' in result:
+                    pair.save(args.save)
     except KeyboardInterrupt:
         pass
     except Exception as error:      # SIGTERM (e.g. `timeout`) invalidates the context mid-spin
@@ -176,9 +236,9 @@ def main():
 class StereoPair:
     """Keep the latest rectified left/right frames and run the corridor check on demand."""
 
-    def __init__(self, node, CameraInfo, Image, qos, camera_height_m):
+    def __init__(self, node, CameraInfo, Image, qos, camera_height_m, pitch_deg=DEFAULT_PITCH_DEG):
         import cv2
-        self.cv2, self.camera_height = cv2, camera_height_m
+        self.cv2, self.camera_height, self.pitch_deg = cv2, camera_height_m, pitch_deg
         from collections import deque
         self.infos, self.checker = {}, None
         self.frames = {'left': deque(maxlen=4), 'right': deque(maxlen=4)}
@@ -209,7 +269,7 @@ class StereoPair:
                                            self.infos['left'].r)
             except ValueError:
                 return dict(state='unknown', clearance_m=None, reason='bad_camera_info')
-            self.checker = StereoObstacle(geometry, self.camera_height)
+            self.checker = StereoObstacle(geometry, self.camera_height, self.pitch_deg)
         pair = newest_pair(list(self.frames['left']), list(self.frames['right']))
         if pair is None:
             return dict(state='unknown', clearance_m=None, reason='no_synchronized_pair')
@@ -221,7 +281,23 @@ class StereoPair:
         result = self.checker.check(gray[0], gray[1], distance_m)
         result['stamp'] = max(tl, tr)
         self.cache = (key, result)
+        self.last_gray = gray
         return result
+
+    def save(self, folder):
+        """Write the last checked pair and a colour depth view (black = no depth)."""
+        cv2 = self.cv2
+        folder.mkdir(parents=True, exist_ok=True)
+        left, right = self.last_gray
+        disparity = self.checker.disparity(left, right)
+        view = np.zeros(disparity.shape + (3,), np.uint8)
+        ok = np.isfinite(disparity)
+        view[ok] = cv2.applyColorMap(
+            np.uint8(np.clip(disparity[ok] / NUM_DISPARITIES * 255, 0, 255)).reshape(-1, 1),
+            cv2.COLORMAP_TURBO).reshape(-1, 3)
+        cv2.imwrite(str(folder / 'left_rect.png'), left)
+        cv2.imwrite(str(folder / 'right_rect.png'), right)
+        cv2.imwrite(str(folder / 'depth_view.png'), view)
 
 
 if __name__ == '__main__':
