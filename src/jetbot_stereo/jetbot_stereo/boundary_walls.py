@@ -58,6 +58,11 @@ def boundary_pairs(image, *, allow_high_edges=False, allow_low_contrast=False,
             contrast=float(np.median(near_bottom-floor))
             interior_variation=float(np.std(inside))
             if np.median(inside)<min_panel_luma or np.median(sat)>55 or interior_variation>27:continue
+            # A coloured floor marking (e.g. red tape in front of the partition) makes a
+            # strong straight edge; the real foot sits on uncoloured floor, so a
+            # saturated strip right below the bottom edge means the edge is the tape.
+            below_sat=saturation[np.clip(np.rint(by+6).astype(int),0,h-1),x]
+            if np.median(below_sat)>55:continue
             if contrast<6:
                 # On a smooth light panel the floor can have nearly the same brightness.
                 # Recover the foot only when the floor is observably more textured.

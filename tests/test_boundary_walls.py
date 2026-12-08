@@ -81,3 +81,14 @@ def test_observation_memory_is_bounded():
  for i in range(10):b.add(float(i),i)
  assert len(b.items)==3 and b.match(0.) is None
  assert b.match(9.)==(9.,9)
+
+def test_red_floor_tape_is_not_taken_as_the_partition_foot():
+ # 12-08: a red tape line in front of the partition was taken as the wall foot.
+ rng=np.random.default_rng(1)
+ image=np.full((480,640,3),55,np.uint8)
+ floor=np.clip(rng.normal(165,14,(480,640)),0,255).astype(np.uint8)
+ image[330:]=cv2.merge([floor]*3)[330:]
+ cv2.rectangle(image,(20,230),(620,329),(185,180,182),-1)
+ cv2.rectangle(image,(0,380),(639,395),(80,80,190),-1)
+ walls=model_partitions(image,P,np.eye(3),.1)['walls']
+ assert walls and all(w['distance_m']==pytest.approx(400*.1/(329-240),abs=.02) for w in walls)
