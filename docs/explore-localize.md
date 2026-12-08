@@ -131,3 +131,19 @@ RTAB-Map 점구름이 고정 벽에서 벗어나는 곳이 지도가 틀어진 �
 `/partition/wall_panels`(PointCloud2, 스캔과 같은 시각·frame)로 내보냅니다. 흰 칸막이는 스테레오 깊이가 안 나오므로,
 RTAB-Map에 이 점구름을 scan cloud로 넣으면(`subscribe_scan_cloud:=true`, `scan_cloud_topic:=/partition/wall_panels`)
 3D 지도에 판정된 벽이 판 모양으로 쌓입니다.
+
+## 모터 명령으로 대략의 이동 추정 (`scripts/command_odometry.py`)
+
+엔코더는 없지만 nano는 항상 PWM 100으로만 움직이므로, `/jetbot/status`의 실제 PWM 부호로
+전진·후진·좌회전·우회전을 알고 보정한 속도로 적분해 `/command_odom`을 냅니다.
+배터리·미끄러짐으로 오차가 쌓이므로 단독 위치로 쓰지 않고, 영상 오도메트리의 힌트와 마커 사이 공백 메우기에 씁니다.
+
+```bash
+# 1) 속도 보정: 무늬 있는 곳에서 A/D, W/S를 1~2초씩 누른 뒤 Ctrl+C
+python3 scripts/command_odometry.py --calibrate --reference /partition/odom
+# 2) 측정값으로 실행 (TF command_odom -> stereo_camera_link)
+python3 scripts/command_odometry.py --forward-speed 0.12 --turn-left-rate 90 --turn-right-rate 90 --publish-tf
+```
+
+RTAB-Map stereo_odometry에 `guess_frame_id: command_odom`을 주면 회전 중 추적을 덜 놓칩니다.
+이때 TF 트리는 `<odom_frame> -> command_odom -> stereo_camera_link`가 되므로, 같은 자식 frame을 내보내는 다른 TF와 겹치지 않게 연결하세요.
