@@ -162,6 +162,7 @@ def main():
     import rclpy
     from geometry_msgs.msg import TransformStamped
     from nav_msgs.msg import Odometry
+    from rclpy.qos import qos_profile_sensor_data
     from std_msgs.msg import String
 
     rclpy.init()
@@ -265,9 +266,9 @@ def main():
 
     node.create_subscription(String, '/jetbot/status', on_status, 10)
     if args.gate:
-        node.create_subscription(Odometry, args.gate, on_visual, 10)
+        node.create_subscription(Odometry, args.gate, on_visual, qos_profile_sensor_data)
     if args.calibrate:
-        node.create_subscription(Odometry, args.reference, on_reference, 10)
+        node.create_subscription(Odometry, args.reference, on_reference, qos_profile_sensor_data)
         node.get_logger().info('보정 모드: 무늬 있는 곳에서 A/D, W/S를 1~2초씩 눌러 주세요. Ctrl+C로 결과 출력.')
     try:
         rclpy.spin(node)
