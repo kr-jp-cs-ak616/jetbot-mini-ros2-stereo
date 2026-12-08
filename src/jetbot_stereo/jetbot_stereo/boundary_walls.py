@@ -17,6 +17,60 @@ def preprocess(image):
     return dict(gray=smooth,contrast=contrast,edges=edges)
 
 
+_MARKER_DETECTOR = None
+
+
+def _fill_rows(image, mask):
+    """Fill masked pixels row by row from the nearest unmasked pixels left and right.
+
+    Partition edges are close to horizontal in the image, so a horizontal fill
+    carries the panel top and floor boundary straight through the hole
+    (diffusion inpainting smears a large hole into an X instead).
+    """
+    out = image.astype(np.float32)
+    h, w = mask.shape
+    for y in np.nonzero(mask.any(axis=1))[0]:
+        row = mask[y]
+        x = np.nonzero(row)[0]
+        good = np.nonzero(~row)[0]
+        if not len(good):
+            continue
+        for c in range(out.shape[2]):
+            out[y, x, c] = np.interp(x, good, out[y, good, c])
+    return np.clip(out + .5, 0, 255).astype(image.dtype)
+
+
+def fill_markers(image, margin=.35):
+    """Paint ArUco markers (and their white border) out with the surrounding colours.
+
+    A large marker printed on a white partition covers the panel's lower edge, so
+    the floor boundary breaks into two short pieces and the panel is not accepted.
+    Filling the marker area lets the edge run through. Returns (image, quads).
+    """
+    global _MARKER_DETECTOR
+    if not hasattr(cv2, 'aruco'):
+        return image, []
+    if _MARKER_DETECTOR is None:
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        if hasattr(cv2.aruco, 'ArucoDetector'):
+            _MARKER_DETECTOR = cv2.aruco.ArucoDetector(dictionary, cv2.aruco.DetectorParameters()).detectMarkers
+        else:
+            parameters = cv2.aruco.DetectorParameters_create()
+            _MARKER_DETECTOR = lambda gray: cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
+    corners, ids, _ = _MARKER_DETECTOR(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+    if ids is None or not len(ids):
+        return image, []
+    mask = np.zeros(image.shape[:2], np.uint8)
+    quads = []
+    for quad in corners:
+        quad = quad.reshape(4, 2)
+        centre = quad.mean(axis=0)
+        grown = centre + (quad - centre) * (1 + margin)       # include the printed white border
+        quads.append(grown)
+        cv2.fillConvexPoly(mask, np.round(grown).astype(np.int32), 255)
+    return _fill_rows(image, mask > 0), quads
+
+
 def boundary_pairs(image, *, allow_high_edges=False, allow_low_contrast=False,
                    min_panel_luma=75., candidate_filter=None):
     proc=preprocess(image);h,w=image.shape[:2]
@@ -120,7 +174,7 @@ def wall_geometry(pair,projection,rectification,height_m,pitch_deg=0.):
 
 
 def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,partition_height_m=None,
-                     partition_pitch_tolerance_deg=0., min_panel_luma=75.):
+                     partition_pitch_tolerance_deg=0., min_panel_luma=75., mask_markers=False):
     if partition_height_m is not None and (not math.isfinite(partition_height_m) or not .015<=partition_height_m<=2):
         raise ValueError('Invalid measured partition height')
     if not math.isfinite(partition_pitch_tolerance_deg) or not 0<=partition_pitch_tolerance_deg<=4:
@@ -182,7 +236,8 @@ def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,part
             return False
         return True
 
-    pairs,proc=boundary_pairs(image,allow_high_edges=partition_height_m is not None,
+    line_image=fill_markers(image)[0] if mask_markers else image
+    pairs,proc=boundary_pairs(line_image,allow_high_edges=partition_height_m is not None,
                               allow_low_contrast=partition_height_m is not None and partition_pitch_tolerance_deg>0,
                               min_panel_luma=min_panel_luma,
                               candidate_filter=plausible if partition_height_m is not None else None)

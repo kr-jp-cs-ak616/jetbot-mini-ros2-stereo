@@ -92,3 +92,30 @@ def test_red_floor_tape_is_not_taken_as_the_partition_foot():
  cv2.rectangle(image,(0,380),(639,395),(80,80,190),-1)
  walls=model_partitions(image,P,np.eye(3),.1)['walls']
  assert walls and all(w['distance_m']==pytest.approx(400*.1/(329-240),abs=.02) for w in walls)
+
+def test_marker_over_the_panel_foot_is_painted_out_before_line_detection():
+ from jetbot_stereo.boundary_walls import fill_markers
+ aruco=pytest.importorskip('cv2').aruco
+ dictionary=aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+ marker=aruco.generateImageMarker(dictionary,25,150) if hasattr(aruco,'generateImageMarker') else aruco.drawMarker(dictionary,25,150)
+ image=np.full((480,640,3),55,np.uint8);image[350:]=100
+ cv2.rectangle(image,(20,250),(620,349),(180,180,180),-1)
+ clean=model_partitions(image,P,np.eye(3),.1)['walls']
+ assert clean
+ covered=image.copy()
+ x,y=245,240                                  # white border + marker straddling the foot line (y=349)
+ cv2.rectangle(covered,(x-20,y-20),(x+170,y+170),(255,255,255),-1)
+ covered[y:y+150,x:x+150]=marker[:,:,None]
+ filled,quads=fill_markers(covered)
+ assert len(quads)==1
+ masked=model_partitions(covered,P,np.eye(3),.1,mask_markers=True)['walls']
+ assert masked
+ assert masked[0]['distance_m']==pytest.approx(clean[0]['distance_m'],rel=.05)
+ # the original image is still what is shown and masked; only line finding saw the filled image
+ assert model_partitions(covered,P,np.eye(3),.1,mask_markers=True)['masked_rgb'][300,300].tolist()==covered[300,300].tolist()
+
+def test_scene_without_markers_is_unchanged():
+ from jetbot_stereo.boundary_walls import fill_markers
+ image=np.full((480,640,3),55,np.uint8)
+ out,quads=fill_markers(image)
+ assert out is image and quads==[]

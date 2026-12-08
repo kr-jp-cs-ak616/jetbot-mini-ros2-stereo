@@ -44,6 +44,8 @@ class BoundaryWalls(Node):
         if not 0.<=self.min_panel_luma<=255.:
             raise ValueError('Invalid minimum panel brightness')
         self.mask_tracking=bool(self.declare_parameter('tracking_masked_only',False).value)
+        # Paint ArUco markers out before line detection so a marker on a panel does not break its floor edge.
+        self.mask_markers=bool(self.declare_parameter('mask_markers',True).value)
         directory=Path(self.declare_parameter('calibration_dir','').value)
         self.localization_only=self.declare_parameter('localization_only',False).value
         guard_enabled=self.declare_parameter('guard_reference_odometry',False).value
@@ -132,7 +134,7 @@ class BoundaryWalls(Node):
             model=model_partitions(self.pixels(m),c['projection_matrix']['data'],c['rectification_matrix']['data'],
                                    self.height,self.pitch,partition_height_m=self.partition_height,
                                    partition_pitch_tolerance_deg=self.partition_pitch_tolerance,
-                                   min_panel_luma=self.min_panel_luma)
+                                   min_panel_luma=self.min_panel_luma,mask_markers=self.mask_markers)
             models.append(model)
             if self.localization_only:
                 break
