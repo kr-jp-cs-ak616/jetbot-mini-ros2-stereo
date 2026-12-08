@@ -136,6 +136,33 @@ def integrate(pose, v, w, dt):
     return x, y, math.atan2(math.sin(new_yaw), math.cos(new_yaw))
 
 
+def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
+    """Pick one of the two planar-marker PnP solutions, or None when it stays ambiguous.
+
+    candidates: [(rms_px, rotation_vector, center_optical)] sorted by rms. A marker seen
+    obliquely has two solutions with similar error (mirror flip about the marker plane);
+    they give very different robot yaws. Keep the best one when it is clearly better;
+    otherwise take the one closer to the tracked yaw, or drop the observation.
+    """
+    valid = []
+    for rms, rvec, tvec in candidates:
+        try:
+            valid.append((rms, rvec, tvec, camera_pose(rvec, tvec, anchor)))
+        except ValueError:
+            continue
+    if not valid:
+        return None
+    if len(valid) == 1 or valid[1][0] > ambiguity_ratio * max(valid[0][0], .05):
+        return valid[0]
+    if previous_yaw is None:
+        return None
+
+    def yaw_gap(item):
+        d = item[3][2] - previous_yaw
+        return abs(math.atan2(math.sin(d), math.cos(d)))
+    return min(valid[:2], key=yaw_gap)
+
+
 class PoseTracker:
     """Marker fixes reset the pose; motor states carry it on in between."""
 
@@ -248,17 +275,26 @@ def main():
             return None
         half = side / 2
         target = np.array([[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]])
-        ok, rvec, tvec = cv2.solvePnP(target, pixels, k, d, flags=cv2.SOLVEPNP_IPPE_SQUARE)
-        if not ok or tvec[2, 0] <= 0:
+        count, rvecs, tvecs, _ = cv2.solvePnPGeneric(target, pixels, k, d, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        candidates = []
+        for rvec, tvec in zip(rvecs[:count], tvecs[:count]):
+            if tvec[2, 0] <= 0:
+                continue
+            projected = cv2.projectPoints(target, rvec, tvec, k, d)[0].reshape(4, 2)
+            rms = float(np.sqrt(np.mean(np.sum((projected - pixels) ** 2, axis=1))))
+            candidates.append((rms, rvec.ravel(), tvec.ravel()))
+        candidates.sort(key=lambda c: c[0])
+        previous_yaw = tracker.pose[2] if tracker.pose is not None else None
+        chosen = choose_solution(candidates, markers[marker_id], previous_yaw)
+        if chosen is None or chosen[0] > 2:
             return None
-        projected = cv2.projectPoints(target, rvec, tvec, k, d)[0].reshape(4, 2)
-        if float(np.sqrt(np.mean(np.sum((projected - pixels) ** 2, axis=1)))) > 2:
-            return None
+        _, rvec, tvec, _ = chosen
+        tvec = tvec.reshape(3, 1)
         rng = float(np.linalg.norm(tvec))
         if rng > args.max_marker_range:
             return None
         return dict(corners_px=pixels.tolist(), center_optical_m=tvec.ravel().tolist(),
-                    rotation_vector_rad=rvec.ravel().tolist(), range_m=rng)
+                    rotation_vector_rad=np.asarray(rvec).ravel().tolist(), range_m=rng)
 
     def to_gray(message):
         if isinstance(message, CompressedImage):

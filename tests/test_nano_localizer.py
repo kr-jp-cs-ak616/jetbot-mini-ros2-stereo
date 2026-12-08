@@ -55,3 +55,20 @@ def test_long_status_gaps_are_capped():
     t.set_motion('forward')
     t.advance(10.)              # Wi-Fi or status gap: integrate at most 0.3 s
     assert t.pose[0] == pytest.approx(.03)
+
+
+def test_ambiguous_marker_solution_follows_the_tracked_yaw():
+    cv2 = pytest.importorskip('cv2')
+    anchor = m.load_markers(MARKERS)[24]
+    good = synthetic_observation(.99, .41, math.radians(-90), anchor, cv2)
+    flip = synthetic_observation(.68, .62, math.radians(-73), anchor, cv2)
+    cands = [(.40, good['rotation_vector_rad'], good['center_optical_m']),
+             (.45, flip['rotation_vector_rad'], flip['center_optical_m'])]
+    assert m.choose_solution(cands, anchor) is None                       # ambiguous, nothing tracked yet
+    pick = m.choose_solution(cands, anchor, previous_yaw=math.radians(-70))
+    assert math.degrees(pick[3][2]) == pytest.approx(-73, abs=1e-6)
+    pick = m.choose_solution(cands, anchor, previous_yaw=math.radians(-88))
+    assert math.degrees(pick[3][2]) == pytest.approx(-90, abs=1e-6)
+    clear = [(.3, good['rotation_vector_rad'], good['center_optical_m']),
+             (1.5, flip['rotation_vector_rad'], flip['center_optical_m'])]
+    assert m.choose_solution(clear, anchor)[3][:2] == pytest.approx((.99, .41), abs=1e-6)
