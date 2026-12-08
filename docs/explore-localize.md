@@ -169,6 +169,7 @@ RTAB-Map의 파란 벽 점은 노드마다 붙은 스캔이라 같은 벽이 겹
 - 마커 재설정(`marker_relocalize.py`) 뒤 60초 안의 스캔만 셉니다(`--marker-window`).
 - 한 칸이 스캔 5번(`--min-hits`)에 보이면 확정되고, 이후로는 움직이지도 지워지지도 않습니다.
 - 확정된 벽에서 6 cm(`--merge-radius`) 안의 새 감지는 같은 벽으로 보고 무시합니다.
+- 방 지도(`--reference-map`, 기본 map2_room) 벽에서 15 cm(`--max-reference-distance`) 넘게 떨어진 감지는 확정하지 않고, `--load`로 불러온 벽에서도 지웁니다.
 - 결과는 `/confirmed_walls`(PointCloud2, 판 높이, latched)와 `maps/confirmed-walls-*.json`에 남고, `--load`로 다음에 이어 씁니다.
 
 ## nano가 직접 자기 위치를 계산해 PC에 통보 (`scripts/nano_localizer.py`)

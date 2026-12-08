@@ -67,3 +67,17 @@ def test_save_and_load_keep_the_fixed_walls():
         m.WallCells(resolution=.05).load(walls.serialize())
     points = m.extrude(walls.xy(), step=.05)
     assert points[:, 2].min() == pytest.approx(m.PANEL_BASE_M) and points[:, 2].max() == pytest.approx(m.PANEL_TOP_M)
+
+
+def test_detections_far_from_room_map_walls_are_never_fixed():
+    room = wall_points(y=1.37)                                # the room map has only this wall
+    walls = m.WallCells(min_hits=2, reference_xy=room, max_reference_distance=.15)
+    diagonal = np.column_stack((np.linspace(0, .4, 40), np.linspace(.16, -.33, 40)))
+    for _ in range(5):
+        walls.add_scan(diagonal)
+        walls.add_scan(wall_points(y=1.27))                   # real wall seen 10 cm short: still allowed
+    ys = {round(c[1] * walls.resolution, 2) for c in walls.confirmed}
+    assert ys and all(1.25 <= y <= 1.29 for y in ys)               # only the real wall, no diagonal
+    loaded = m.WallCells(min_hits=2, reference_xy=room)
+    loaded.load(dict(frame_id='map', resolution_m=.02, confirmed_cells=[[10, 5], [10, 68]]))
+    assert loaded.prune_outside_reference() == 1 and loaded.confirmed == {(10, 68)}

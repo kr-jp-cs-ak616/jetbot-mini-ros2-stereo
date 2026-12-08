@@ -15,6 +15,9 @@ wall map instead:
   never moved or removed afterwards.
 * A new cell within --merge-radius of a confirmed wall belongs to that wall and
   is ignored, so a panel seen again a few cm off does not become a second wall.
+* With the room map (--reference-map) only detections within
+  --max-reference-distance of one of its walls count, so a wall that is not in
+  the room (e.g. a false diagonal) is never fixed; --load drops such cells too.
 
 Confirmed walls are published latched on /confirmed_walls (PointCloud2, panels
 0.005-0.2045 m high, frame map) and saved to --save, which --load reads back so
@@ -46,11 +49,27 @@ def beams_in_map(ranges, angle_min, angle_increment, range_min, range_max, pose,
 
 
 class WallCells:
-    def __init__(self, resolution=.02, min_hits=5, merge_radius=.06):
+    def __init__(self, resolution=.02, min_hits=5, merge_radius=.06, reference_xy=None, max_reference_distance=.15):
         self.resolution, self.min_hits, self.merge_radius = resolution, min_hits, merge_radius
         self.hits = {}
         self.confirmed = set()
         self._reach = int(math.ceil(merge_radius / resolution))
+        # Allowed cells: within max_reference_distance of a wall in the given room map (None = anywhere)
+        self.allowed = None
+        if reference_xy is not None and len(reference_xy):
+            r = int(math.ceil(max_reference_distance / resolution))
+            limit = (max_reference_distance / resolution) ** 2
+            offsets = [(dx, dy) for dx in range(-r, r + 1) for dy in range(-r, r + 1) if dx * dx + dy * dy <= limit]
+            base = {self.key(x, y) for x, y in reference_xy}
+            self.allowed = {(c[0] + dx, c[1] + dy) for c in base for dx, dy in offsets}
+
+    def prune_outside_reference(self):
+        """Drop fixed cells that are not near any wall of the room map; return how many."""
+        if self.allowed is None:
+            return 0
+        outside = {c for c in self.confirmed if c not in self.allowed}
+        self.confirmed -= outside
+        return len(outside)
 
     def key(self, x, y):
         return int(round(x / self.resolution)), int(round(y / self.resolution))
@@ -67,6 +86,8 @@ class WallCells:
     def add_scan(self, points_xy):
         """Count each cell once per scan; return the cells confirmed by this scan."""
         cells = {self.key(x, y) for x, y in points_xy}
+        if self.allowed is not None:
+            cells &= self.allowed
         new = []
         for cell in cells:
             if cell in self.confirmed or self.near_confirmed(cell):
@@ -115,15 +136,35 @@ def main():
     parser.add_argument('--max-range', type=float, default=1.25)
     parser.add_argument('--marker-window', type=float, default=60.,
                         help='count scans only this many seconds after a marker fix; 0 = always')
+    parser.add_argument('--reference-map', type=Path,
+                        default=project / 'maps/map2-room-reference-20261118/map2_room.yaml',
+                        help='room map YAML; only detections near its walls are fixed (missing file = no filter)')
+    parser.add_argument('--max-reference-distance', type=float, default=.15,
+                        help='max distance from a room-map wall for a detection to count (m)')
     parser.add_argument('--load', type=Path, help='fixed walls from an earlier session')
     parser.add_argument('--save', type=Path,
                         default=project / 'maps' / f"confirmed-walls-{datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
     args = parser.parse_args()
     if not (.005 <= args.resolution <= .1 and args.min_hits >= 2 and 0 <= args.merge_radius <= .3):
         parser.error('값이 범위를 벗어났습니다.')
-    walls = WallCells(args.resolution, args.min_hits, args.merge_radius)
+    reference_xy = None
+    if args.reference_map and args.reference_map.exists():
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import cv2
+        import yaml
+        from fixed_walls import occupied_cells
+        meta = yaml.safe_load(args.reference_map.read_text())
+        image = cv2.imread(str(args.reference_map.parent / meta['image']), cv2.IMREAD_GRAYSCALE)
+        reference_xy = occupied_cells(image, float(meta['resolution']), meta['origin'],
+                                      float(meta.get('occupied_thresh', .65)), bool(meta.get('negate', 0)))
+        print(f'방 지도 벽 {len(reference_xy)}칸 기준, {args.max_reference_distance:.2f} m 안의 감지만 확정')
+    walls = WallCells(args.resolution, args.min_hits, args.merge_radius, reference_xy, args.max_reference_distance)
     if args.load:
         walls.load(json.loads(args.load.read_text()))
+        removed = walls.prune_outside_reference()
+        if removed:
+            print(f'불러온 벽 중 방 지도 벽에서 먼 {removed}칸을 지웠습니다')
 
     import rclpy
     from rclpy.duration import Duration
