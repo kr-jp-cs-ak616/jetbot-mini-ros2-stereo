@@ -72,6 +72,44 @@ def integrate(pose, v, w, dt):
             math.atan2(math.sin(new_yaw), math.cos(new_yaw)))
 
 
+def relative(a, b):
+    """Pose b expressed in the frame of pose a: (dx, dy, dyaw)."""
+    c, s = math.cos(a[2]), math.sin(a[2])
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    return (c * dx + s * dy, -s * dx + c * dy, math.atan2(math.sin(b[2] - a[2]), math.cos(b[2] - a[2])))
+
+
+def apply(pose, delta):
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    return (pose[0] + c * delta[0] - s * delta[1], pose[1] + s * delta[0] + c * delta[1],
+            math.atan2(math.sin(pose[2] + delta[2]), math.cos(pose[2] + delta[2])))
+
+
+def gate_delta(motion, delta, lever_arm=.06, slack=.005):
+    """Keep only the part of a visual-odometry step that the motor state allows.
+
+    stop     : no motion at all (the 2.7 m slide in front of a white panel was this case)
+    left/right: rotation in the commanded direction only; translation limited to the
+                arc the camera (lever_arm from the turning centre) can travel
+    forward/backward: no sideways slip, no motion against the commanded direction
+    """
+    dx, dy, dyaw = delta
+    if motion == 'stop':
+        return 0., 0., 0.
+    if motion in ('left', 'right'):
+        dyaw = max(dyaw, 0.) if motion == 'left' else min(dyaw, 0.)
+        limit = lever_arm * abs(dyaw) + slack
+        norm = math.hypot(dx, dy)
+        if norm > limit:
+            dx, dy = dx * limit / norm, dy * limit / norm
+        return dx, dy, dyaw
+    if motion == 'forward':
+        return max(dx, 0.), 0., dyaw
+    if motion == 'backward':
+        return min(dx, 0.), 0., dyaw
+    return delta
+
+
 class Calibration:
     """Accumulate reference odometry motion per motor state."""
 
@@ -110,6 +148,13 @@ def main():
     parser.add_argument('--publish-tf', action='store_true', help='broadcast odom-frame -> child-frame')
     parser.add_argument('--calibrate', action='store_true', help='measure speeds against --reference')
     parser.add_argument('--reference', default='/partition/odom', help='visual odometry topic for --calibrate')
+    parser.add_argument('--gate', metavar='VO_TOPIC',
+                        help='also republish this visual odometry on --gate-output with each step limited to '
+                             'what the motors were doing (stopped: no motion; turning: rotation only); '
+                             'while the visual odometry is lost the command estimate fills the gap')
+    parser.add_argument('--gate-output', default='/gated_odom')
+    parser.add_argument('--lever-arm', type=float, default=.06,
+                        help='camera distance from the turning centre (m), bounds translation while turning')
     args = parser.parse_args()
     rates = dict(forward=args.forward_speed, backward=args.backward_speed,
                  left=args.turn_left_rate, right=args.turn_right_rate)
@@ -180,7 +225,47 @@ def main():
     def on_reference(message):
         state['ref'] = planar(message)
 
+    gate = {'last_in': None, 'pose': (0., 0., 0.), 'at': None, 'lost': 0}
+    gate_pub = node.create_publisher(Odometry, args.gate_output, 10) if args.gate else None
+
+    def on_visual(message):
+        now = monotonic()
+        lost = message.pose.covariance[0] >= 9999 or not any(message.pose.covariance)
+        if lost:
+            # visual odometry lost: carry on with the command estimate
+            if gate['at'] is not None:
+                v, w = velocity(state['motion'], rates)
+                gate['pose'] = integrate(gate['pose'], v, w, min(now - gate['at'], MAX_STEP_S))
+            gate['last_in'] = None      # the next good frame restarts from a new origin
+            gate['lost'] += 1
+        else:
+            current = planar(message)
+            if gate['last_in'] is not None:
+                step = gate_delta(state['motion'], relative(gate['last_in'], current), args.lever_arm)
+                gate['pose'] = apply(gate['pose'], step)
+            gate['last_in'] = current
+        gate['at'] = now
+        out = Odometry()
+        out.header = message.header
+        out.header.frame_id = args.gate_output.strip('/').replace('/', '_')
+        out.child_frame_id = message.child_frame_id or args.child_frame
+        x, y, yaw = gate['pose']
+        out.pose.pose.position.x, out.pose.pose.position.y = x, y
+        out.pose.pose.position.z = message.pose.pose.position.z
+        out.pose.pose.orientation.z, out.pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        cov = list(message.pose.covariance)
+        if lost:
+            cov = [0.] * 36
+            cov[0] = cov[7] = .1 ** 2
+            cov[14] = cov[21] = cov[28] = 1e-3
+            cov[35] = math.radians(15) ** 2
+        out.pose.covariance = cov
+        out.twist = message.twist
+        gate_pub.publish(out)
+
     node.create_subscription(String, '/jetbot/status', on_status, 10)
+    if args.gate:
+        node.create_subscription(Odometry, args.gate, on_visual, 10)
     if args.calibrate:
         node.create_subscription(Odometry, args.reference, on_reference, 10)
         node.get_logger().info('보정 모드: 무늬 있는 곳에서 A/D, W/S를 1~2초씩 눌러 주세요. Ctrl+C로 결과 출력.')

@@ -147,3 +147,16 @@ python3 scripts/command_odometry.py --forward-speed 0.12 --turn-left-rate 90 --t
 
 RTAB-Map stereo_odometry에 `guess_frame_id: command_odom`을 주면 회전 중 추적을 덜 놓칩니다.
 이때 TF 트리는 `<odom_frame> -> command_odom -> stereo_camera_link`가 되므로, 같은 자식 frame을 내보내는 다른 TF와 겹치지 않게 연결하세요.
+
+### 모터 상태로 영상 오도메트리 거르기 (`--gate`)
+
+```bash
+python3 scripts/command_odometry.py --gate /partition/odom --gate-output /gated_odom
+```
+
+영상 오도메트리의 매 단계를 모터 상태로 제한해 `/gated_odom`으로 다시 냅니다.
+- 정지(PWM 0): 이동 0. 흰 칸막이 앞에서 서 있는데 2.7 m 미끄러진 것 같은 경우를 막습니다.
+- 회전(A/D): 명령 방향의 회전만 인정하고, 이동은 카메라가 회전 중심에서 떨어진 거리(`--lever-arm`, 6 cm)만큼의 호로 제한합니다.
+- 전진·후진: 옆 미끄러짐과 반대 방향 이동을 버립니다.
+- 영상 오도메트리를 놓친 동안(공분산 9999)은 명령×시간으로 이어 갑니다.
+RTAB-Map에는 `odom_topic`/TF를 `/gated_odom`으로 바꿔 연결합니다.
