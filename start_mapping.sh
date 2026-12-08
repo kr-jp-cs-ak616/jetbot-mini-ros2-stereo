@@ -6,15 +6,18 @@ viz=true
 start_cameras=true
 database=''
 queue_size=5
+rtabmap_cfg=''
 for arg in "$@"; do
     case "$arg" in
         --help|-h)
-            echo '사용법: bash start_mapping.sh [지도DB경로] [--no-viz] [--no-camera-start] [--queue-size=5]'
+            echo '사용법: bash start_mapping.sh [지도DB경로] [--no-viz] [--no-camera-start] [--queue-size=5] [--ignore-floor]'
+            echo '--ignore-floor: 영상 아래 40%(주로 바닥)의 특징점을 쓰지 않습니다.'
             echo '카메라 연결 후 RTAB-Map을 실행합니다. Ctrl+C로 지도 저장 후 종료합니다.'
             exit 0;;
         --no-viz) viz=false;;
         --no-camera-start) start_cameras=false;;
         --queue-size=*) queue_size="${arg#*=}";;
+        --ignore-floor) rtabmap_cfg="$project_dir/assets/rtabmap-ignore-floor.ini";;
         --*) echo "알 수 없는 옵션: $arg" >&2; exit 2;;
         *) if [[ -n "$database" ]]; then echo 'DB 경로는 하나만 지정하세요.' >&2; exit 2; fi
            database="$arg";;
@@ -82,8 +85,9 @@ fi
 echo "지도 저장 경로: $database"
 echo "수신/동기화 대기열: $queue_size/$queue_size"
 echo '모터 명령은 보내지 않습니다. 카메라 두 대의 상대 장착 관계를 유지하세요.'
+[[ -n "$rtabmap_cfg" ]] && echo "바닥 제외 설정: $rtabmap_cfg"
 exec ros2 launch jetbot_stereo stereo.launch.py \
     mapping:=true start_capture:=false start_rectification:=false \
     calibration_dir:="$project_dir/calibration" \
     topic_queue_size:="$queue_size" sync_queue_size:="$queue_size" \
-    database_path:="$database" viz:="$viz"
+    database_path:="$database" viz:="$viz" rtabmap_cfg:="$rtabmap_cfg"

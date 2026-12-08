@@ -70,6 +70,7 @@ def setup(context):
             'args': '--Stereo/MaxDisparity ' + value('max_disparity'),
             'qos': '2', 'rtabmap_viz': value('viz'), 'rviz': 'false',
             'database_path': str(database),
+            'cfg': value('rtabmap_cfg'),
         }.items()))
     return nodes
 
@@ -80,6 +81,6 @@ def generate_launch_description():
                 right_sensor_id='1', sensor_mode='-1', flip_method='0',
                 sync_tolerance='0.02', topic_queue_size='5', sync_queue_size='5',
                 max_disparity='256', viz='false',
-                database_path='/data/maps/jetbot.db')
+                database_path='/data/maps/jetbot.db', rtabmap_cfg='')
     return LaunchDescription([DeclareLaunchArgument(k, default_value=v) for k, v in args.items()]
                              + [OpaqueFunction(function=setup)])
