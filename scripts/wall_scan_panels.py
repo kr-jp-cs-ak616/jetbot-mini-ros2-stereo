@@ -23,7 +23,7 @@ PANEL_TOP_M = .2045
 
 
 def panel_points(ranges, angle_min, angle_increment, range_min, range_max,
-                 camera_height=.099, base=PANEL_BASE_M, top=PANEL_TOP_M, step=.02, beam_stride=1):
+                 camera_height=.094, base=PANEL_BASE_M, top=PANEL_TOP_M, step=.02, beam_stride=1):
     """(N, 3) float32 points in the scan frame for every valid beam, stacked base..top."""
     ranges = np.asarray(ranges, dtype=float)
     angles = angle_min + angle_increment * np.arange(len(ranges))
@@ -43,7 +43,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--scan', default='/partition/wall_scan')
     parser.add_argument('--output', default='/partition/wall_panels')
-    parser.add_argument('--camera-height', type=float, default=.099, help='scan frame height above floor (m)')
+    parser.add_argument('--camera-height', type=float, default=.094, help='scan frame height above floor (m)')
     parser.add_argument('--height-step', type=float, default=.02)
     parser.add_argument('--beam-stride', type=int, default=1, help='use every Nth beam')
     args = parser.parse_args()

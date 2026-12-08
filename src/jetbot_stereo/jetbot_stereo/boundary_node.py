@@ -31,7 +31,7 @@ def quaternion_matrix(q):
 class BoundaryWalls(Node):
     def __init__(self):
         super().__init__('partition_boundary_mapper');cv2.setNumThreads(2)
-        self.height=float(self.declare_parameter('camera_height_m',.099).value)
+        self.height=float(self.declare_parameter('camera_height_m',.094).value)
         self.pitch=float(self.declare_parameter('camera_pitch_deg',0.).value)
         measured_height=float(self.declare_parameter('partition_height_m',0.).value)
         if measured_height!=0. and not .015<=measured_height<=2.:

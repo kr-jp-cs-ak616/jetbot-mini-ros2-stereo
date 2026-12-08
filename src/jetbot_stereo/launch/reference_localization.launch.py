@@ -11,7 +11,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('map_yaml'),
         DeclareLaunchArgument('calibration_dir'),
-        DeclareLaunchArgument('camera_height_m', default_value='0.099'),
+        DeclareLaunchArgument('camera_height_m', default_value='0.094'),
         DeclareLaunchArgument('camera_pitch_deg', default_value='0.0'),
         DeclareLaunchArgument('partition_height_m', default_value='0.0'),
         DeclareLaunchArgument('partition_pitch_tolerance_deg', default_value='0.0'),

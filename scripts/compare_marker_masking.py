@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Count partition walls found with and without painting ArUco markers out first.
 
-Runs the same wall model as start_reference_localization.sh (height 0.099 m,
-pitch 2.7°, partition 0.203 m, pitch tolerance 3°, min luma 100) on rectified
+Runs the same wall model as start_reference_localization.sh (height 0.094 m,
+pitch 2.0°, partition 0.203 m, pitch tolerance 3°, min luma 100) on rectified
 left images: image files, directories of images, or RTAB-Map databases (the
 left image of every node). No ROS needed.
 
@@ -47,8 +47,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('inputs', nargs='+', type=Path)
     parser.add_argument('--calibration', type=Path, default=ROOT / 'calibration/left.yaml')
-    parser.add_argument('--camera-height', type=float, default=.099)
-    parser.add_argument('--camera-pitch', type=float, default=2.7)
+    parser.add_argument('--camera-height', type=float, default=.094)
+    parser.add_argument('--camera-pitch', type=float, default=2.0)
     parser.add_argument('--partition-height', type=float, default=.203)
     parser.add_argument('--pitch-tolerance', type=float, default=3.)
     parser.add_argument('--min-panel-luma', type=float, default=100.)
