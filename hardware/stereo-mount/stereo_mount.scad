@@ -37,9 +37,9 @@ rail_w     = 2.0;
 
 /* [Channel screws] */
 screw_dx   = 15.0;
-screw_d    = 2.9;          // M2.5 clearance
-head_d     = 5.6;          // M2.5 pan/cross head (~4.5-5 mm) + clearance
-under_head = 4.0;          // plastic under the screw head -> M2.5 screws 4 mm longer
+screw_d    = 3.4;          // M3 clearance
+head_d     = 6.5;          // M3 pan/cross head (~5.5-6 mm) + clearance
+under_head = 4.0;          // plastic under the screw head -> M3 screws 4 mm longer
 block_w    = 23.0;         // must fit between the channel side walls
 block_back = -8.0;
 block_top  = 26.0;
