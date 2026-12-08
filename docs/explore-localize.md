@@ -107,3 +107,20 @@ python3 scripts/marker_relocalize.py          # 터미널 2, 모터는 쓰지 �
 - AMCL이 이미 3 cm, 3° 안으로 맞으면 다시 보내지 않고(`amcl_agrees`), 재설정 사이 최소 3초를 둡니다.
 - 결과는 `captures/relocalize/relocalize-*.jsonl`과 `/marker_relocalize/status`에 남습니다. `correction_cm`, `yaw_correction_deg`가 마커와 AMCL의 차이입니다.
 - 주행은 teleop 또는 `explore_localize.py`로 따로 합니다.
+
+## 측량된 벽을 RTAB-Map 지도에 고정 (`scripts/fixed_walls.py`)
+
+카메라가 벽을 판정할 때만 벽이 생기는 대신, 이미 주어진 벽 정보로 벽을 미리 세워 둡니다.
+
+- 벽 출처: 기준 지도 `maps/map2-room-reference-20261118/map2_room.yaml`의 점유 칸 전부 + `wall-and-position-results.json`의 테이프 측량 벽 선분.
+- 바닥 0.005 m부터 패널 위 0.2045 m까지 세운 3D 점으로 `/fixed_walls`(frame `reference_map`)에 한 번 보내 둡니다(latched).
+- 측량된 마커(22~25)가 1초 동안 흔들림 없이 보이면, 기준 지도에서의 카메라 위치와 RTAB-Map `map`에서의 카메라 위치(TF)로 `map → reference_map`을 계산해 TF로 계속 내보냅니다. 최근 5번의 중앙값을 씁니다.
+
+```bash
+bash start_mapping.sh --wall-scan                # 터미널 1
+python3 scripts/fixed_walls.py                   # 터미널 2, 모터는 쓰지 않음
+rviz2   # Fixed Frame: map, Add → /fixed_walls (PointCloud2), /rtabmap/cloud_map
+```
+
+RTAB-Map 점구름이 고정 벽에서 벗어나는 곳이 지도가 틀어진 곳입니다. 마커를 하나도 보기 전에는 고정 벽이 표시되지 않습니다.
+`--save-ply walls.ply`로 고정 벽만 PLY 파일로 저장할 수도 있습니다.
