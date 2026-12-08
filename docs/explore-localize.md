@@ -92,3 +92,18 @@ python3 scripts/explore_localize.py --execute --duration 60
 | `finished` | 종료 이유 |
 
 `correction_cm`이 크게 나온다면 마커 사이 구간에서 벽 기반 추정이 그만큼 밀렸다는 뜻입니다. 실제 위치와 비교하려면 탐색을 멈춘 뒤 [지도 위치와 실제 위치 비교](pose-comparison.md)의 `sample`로 테이프 점에서 기록하세요.
+
+## 마커가 보이면 자동으로 위치 재설정 (`scripts/marker_relocalize.py`)
+
+2026-12-08 시험에서 마커 25 근처 구석의 벽 스캔 AMCL은 방향이 24° 틀어졌습니다(보이는 벽이 가까운 칸막이 한 장뿐).
+그래서 마커를 기준으로 삼고, 벽 스캔은 마커 사이 보조로만 씁니다.
+
+```bash
+bash start_reference_localization.sh          # 터미널 1
+python3 scripts/marker_relocalize.py          # 터미널 2, 모터는 쓰지 않음
+```
+
+- 왼쪽 카메라에서 측량된 마커(22, 23, 24, 25; `docs/markers/map2-markers.json`)가 1초 동안 흔들림 없이 보이면 그 위치를 `/initialpose`로 보냅니다.
+- AMCL이 이미 3 cm, 3° 안으로 맞으면 다시 보내지 않고(`amcl_agrees`), 재설정 사이 최소 3초를 둡니다.
+- 결과는 `captures/relocalize/relocalize-*.jsonl`과 `/marker_relocalize/status`에 남습니다. `correction_cm`, `yaw_correction_deg`가 마커와 AMCL의 차이입니다.
+- 주행은 teleop 또는 `explore_localize.py`로 따로 합니다.
