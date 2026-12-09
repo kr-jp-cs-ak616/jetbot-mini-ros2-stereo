@@ -228,6 +228,8 @@ def main():
 
     node.create_subscription(LaserScan, args.scan, on_scan, qos_profile_sensor_data)
     node.create_subscription(String, '/marker_relocalize/status', on_status, 10)
+    # scripts/nano_pose_reseed.py: the nano's marker pose re-seeds the laptop after lost tracking.
+    node.create_subscription(String, '/nano_pose_reseed/status', on_status, 10)
     node.create_timer(2., report)
     publish()
     try:
