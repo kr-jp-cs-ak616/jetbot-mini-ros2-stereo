@@ -289,3 +289,72 @@ def test_map2_walls_cover_the_area_west_of_the_partition(tmp_path):
         assert r['state'] == 'blocked' and abs(r['clearance_m'] - .36) < .06
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+import math  # noqa: E402
+
+
+def _room():
+    import json as _json
+    d = _json.loads((ROOT / 'docker/nano_autonomy/room_walls.json').read_text())
+    return m.load_room(ROOT / 'docker/nano_autonomy/room_walls.json'), d['markers']
+
+
+def test_planner_finds_a_route_around_the_partition_to_marker_23():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        assert abs(g.goal[0] - (-1.2265)) < 1e-6 and abs(g.goal[1] - (-.055)) < 1e-6
+        path, miss = g.plan((.64, .66))
+        assert miss < .05
+        length = sum(math.dist(a, b) for a, b in zip(path, path[1:]))
+        assert 2. < length < 4.
+        # never through the partition: every point keeps the robot radius off the walls
+        assert all(not g.blocked[g.cell(*p)] for p in path[3:])
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_planner_advice_turns_toward_the_route_then_forward_then_done():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        assert g.advise((.64, .66, math.radians(-90)))[0] == 'turn'          # route goes west
+        assert g.advise((.64, .66, math.radians(180)))[0] == 'forward'
+        assert g.advise((g.goal[0], g.goal[1], 0.)) [0] == 'done'            # facing +x at marker 23
+        assert g.advise((g.goal[0], g.goal[1], math.pi))[0] == 'turn'
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_blocked_spot_makes_the_planner_go_elsewhere_or_stop_nearest():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        path, _ = g.plan((.64, .66))
+        # block the gap at the partition's north end
+        for x in np.arange(-.7, -.2, .05):
+            g.block_ahead((x, .3, math.pi / 2), distance_m=.3, width_m=.3)
+        path2, miss = g.plan((.64, .66))
+        assert path2 != path
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_policy_follows_goal_advice():
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=1.2, goal=('turn', 'right', .2)), .1)
+    assert p.step(.1) == ('right', 'goal_turn')
+    p.on_status(OK, .31); assert p.step(.31) == ('stop', 'pulse_done')
+    p.on_check(dict(state='clear', clearance_m=1.2, goal=('forward', .06)), .4)
+    p.on_status(OK, .4); p.on_image(.4)
+    assert p.step(.4) == ('forward', 'goal_forward')
+    p.on_status(OK, .9); assert p.step(.9) == ('stop', 'pulse_done')           # 0.06 m / 0.15 m/s
+    p.on_check(dict(state='blocked', clearance_m=.4, goal=('forward', 1.)), 1.)
+    p.on_status(OK, 1.); p.on_image(1.)
+    assert p.step(1.)[1] == 'blocked'                                            # camera wins
+    p.on_status(OK, 1.5); p.step(1.5)
+    p.on_check(dict(state='clear', goal=('done', 0.)), 1.6)
+    p.on_status(OK, 1.6); p.on_image(1.6)
+    assert p.step(1.6) == ('stop', 'goal_reached')
