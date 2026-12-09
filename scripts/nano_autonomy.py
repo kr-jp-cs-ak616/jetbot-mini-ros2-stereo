@@ -283,6 +283,106 @@ def combine(stereo, wall, room=None):
     return result
 
 
+# ---- go to a marker ------------------------------------------------------------------------
+class GoalPlanner:
+    """Route on the room walls to a viewpoint in front of a marker, and what to do next.
+
+    Grid: GRID_M cells, walls inflated by RADIUS_M (robot half width plus margin). The goal
+    is VIEW_M along the marker normal. Places where the camera kept saying 'blocked' are
+    added as obstacles (block_ahead), so a gap that is narrower than the map says is given
+    up and another route, or the nearest reachable viewpoint, is tried.
+    """
+    GRID_M, RADIUS_M, VIEW_M = .02, .14, .8
+    LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
+    TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
+
+    def __init__(self, walls, marker, bounds=(-3.1, 1.5, -.6, 2.4)):
+        import cv2 as _cv2
+        self.cv2 = _cv2
+        self.x0, self.x1, self.y0, self.y1 = bounds
+        self.nx = int((self.x1 - self.x0) / self.GRID_M)
+        self.ny = int((self.y1 - self.y0) / self.GRID_M)
+        self.walls = np.zeros((self.ny, self.nx), np.uint8)
+        for a, b in walls:
+            _cv2.line(self.walls, self.cell(*a)[::-1], self.cell(*b)[::-1], 255, 1)
+        self.extra = np.zeros_like(self.walls)
+        yaw = math.radians(marker['normal_yaw_deg'])
+        self.marker = (marker['x_m'], marker['y_m'])
+        self.goal = (marker['x_m'] + self.VIEW_M * math.cos(yaw), marker['y_m'] + self.VIEW_M * math.sin(yaw))
+        self._inflate()
+
+    def cell(self, x, y):
+        return (min(self.ny - 1, max(0, int((y - self.y0) / self.GRID_M))),
+                min(self.nx - 1, max(0, int((x - self.x0) / self.GRID_M))))
+
+    def point(self, c):
+        return (self.x0 + (c[1] + .5) * self.GRID_M, self.y0 + (c[0] + .5) * self.GRID_M)
+
+    def _inflate(self):
+        r = int(round(self.RADIUS_M / self.GRID_M))
+        kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        self.blocked = self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
+
+    def block_ahead(self, pose, distance_m=.3, width_m=.2):
+        """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one)."""
+        x, y, yaw = pose
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        for along in np.arange(distance_m - .05, distance_m + .051, self.GRID_M):
+            for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M):
+                self.extra[self.cell(x + along * c - side * s_, y + along * s_ + side * c)] = 255
+        self._inflate()
+
+    def plan(self, start):
+        """Cells from start to the goal (or to the reachable cell nearest it); [] if none."""
+        from collections import deque
+        s0, g = self.cell(*start), self.cell(*self.goal)
+        free = ~self.blocked
+        free[s0] = True                       # the robot may stand inside the inflation
+        prev = np.full(self.blocked.shape + (2,), -1, np.int32)
+        seen = np.zeros_like(self.blocked)
+        seen[s0] = True
+        queue, best, best_d = deque([s0]), s0, math.inf
+        while queue:
+            c = queue.popleft()
+            d = math.hypot(c[0] - g[0], c[1] - g[1])
+            if d < best_d:
+                best, best_d = c, d
+                if d == 0:
+                    break
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                n = (c[0] + dy, c[1] + dx)
+                if 0 <= n[0] < self.ny and 0 <= n[1] < self.nx and not seen[n] and free[n]:
+                    seen[n] = True
+                    prev[n] = c
+                    queue.append(n)
+        path = [best]
+        while path[-1] != s0:
+            path.append(tuple(prev[path[-1]]))
+        return [self.point(c) for c in path[::-1]], best_d * self.GRID_M
+
+    def advise(self, pose):
+        """('turn', 'left'|'right', s) | ('forward', max_m) | ('done', None) for pose (x, y, yaw)."""
+        path, miss = self.plan(pose[:2])
+        end = path[-1]
+        if math.hypot(pose[0] - end[0], pose[1] - end[1]) <= self.REACHED_M:
+            bearing = math.atan2(self.marker[1] - pose[1], self.marker[0] - pose[0])
+            err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
+            if abs(err) <= self.ALIGN_DEG:
+                return ('done', round(miss, 2))
+            return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
+        target = path[-1]
+        for p in path:
+            if math.hypot(p[0] - pose[0], p[1] - pose[1]) >= self.LOOKAHEAD_M:
+                target = p
+                break
+        bearing = math.atan2(target[1] - pose[1], target[0] - pose[0])
+        err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
+        if abs(err) > self.ALIGN_DEG:
+            return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
+        remaining = len(path) * self.GRID_M
+        return ('forward', remaining)
+
+
 class Rectifier:
     """Raw camera frames -> rectified grey frames, from the CameraInfo K, D, R, P of each side."""
 
@@ -345,6 +445,7 @@ class Policy:
         self.image_time = -math.inf
         self.ended = None
         self.counts = dict(forward=0, left=0, right=0, blocked=0, unknown=0)
+        self.goal_turns, self.max_goal_turns = 0, 200
 
     def begin(self, now):
         self.start, self.stopped_at, self.image_time = now, now, now
@@ -396,7 +497,25 @@ class Policy:
         if not fresh:
             return 'stop', 'waiting_for_view'
         state = self.check['state']
-        if state == 'clear':
+        goal = self.check.get('goal')
+        if goal is not None:
+            if goal[0] == 'done':
+                return self._end('goal_reached')
+            if goal[0] == 'turn':
+                self.goal_turns += 1
+                if self.goal_turns > self.max_goal_turns:
+                    return self._end('goal_turns_exhausted')
+                self.counts[goal[1]] += 1
+                return self._pulse(goal[1], goal[2], now, 'goal_turn')
+            if goal[0] == 'forward' and state == 'clear':
+                self.turns = 0
+                self.counts['forward'] += 1
+                seconds = min(forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
+                                              self.max_forward_pulse, self.forward_speed),
+                              goal[1] / self.forward_speed)
+                return self._pulse('forward', max(.1, seconds), now, 'goal_forward')
+            # goal 'forward' but not clear, or 'search': fall through to the usual turn
+        if state == 'clear' and goal is None:
             self.turns = 0
             self.counts['forward'] += 1
             return self._pulse('forward', forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
@@ -477,6 +596,8 @@ def main():
     parser.add_argument('--camera-height', type=float, default=.094)
     parser.add_argument('--partition-height', type=float, default=.2,
                         help='height of the white partitions (m), for the floor-line wall model')
+    parser.add_argument('--goal-marker', type=int, default=None,
+                        help='drive to a viewpoint 0.8 m in front of this marker (room_walls.json markers)')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
@@ -507,6 +628,31 @@ def main():
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
     walls = [] if str(args.room) == 'none' else load_room(args.room)
+    planner = None
+    if args.goal_marker is not None:
+        markers = json.loads(Path(args.room).read_text())['markers']
+        planner = GoalPlanner(walls, markers[str(args.goal_marker)])
+    blocked_spots = []
+
+    def goal_advice(pose_report, pose_age, state):
+        """Planner advice for this check, or ('search',) when the pose is not trusted."""
+        p = pose_report or {}
+        if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or pose_age > MAP_MAX_AGE_S:
+            return ('search',)
+        pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+        target_seen = p.get('marker_id') == args.goal_marker and p.get('since_marker_s', 99.) < 2.
+        advice = planner.advise(pose)
+        if advice[0] == 'done' and not target_seen:
+            advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
+        if advice[0] == 'forward' and state == 'blocked':
+            blocked_spots.append(pose)
+            near = [q for q in blocked_spots if math.hypot(q[0] - pose[0], q[1] - pose[1]) < .15]
+            if len(near) >= 3:
+                planner.block_ahead(pose)
+                record('goal_blocked_spot', x_m=round(pose[0], 3), y_m=round(pose[1], 3))
+                blocked_spots.clear()
+        return advice
+
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
              check_ms=[], decision=None)
 
@@ -603,6 +749,8 @@ def main():
                              offset, args.check_distance)
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age)
         result = combine(stereo, wall, room)
+        if planner is not None:
+            result['goal'] = goal_advice(pose_now, pose_age, result['state'])
         s['check_ms'].append((monotonic() - t0) * 1000)
         # Status messages queue up while a check runs; allow for that time.
         policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
@@ -667,7 +815,7 @@ def main():
                 result = s.get('result') or {}
                 record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
                        wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
-                       clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'),
+                       clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'),
                        pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
             now = monotonic()
