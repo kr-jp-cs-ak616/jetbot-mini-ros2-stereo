@@ -152,6 +152,16 @@ MAP_MAX_STD_M = .10        # nano pose std (grows with motion since the last mar
 MAP_MAX_AGE_S = 1.         # pose report age
 MAP_MAX_RANGE_M = 3.       # a ray that meets no surveyed wall within this is 'unknown'
 ROOM_BOUNDS = (-.45, 1.38, -.43, 1.43)   # x0, x1, y0, y1: inside the surveyed partitions
+SURVEY_REGIONS = [ROOM_BOUNDS]           # replaced by room_walls.json survey_regions when present
+
+
+def load_room(path):
+    """Walls from room_walls.json: 3d-marker walls plus map2_room walls where 3d-marker has none."""
+    global SURVEY_REGIONS
+    data = json.loads(Path(path).read_text())
+    if data.get('survey_regions'):
+        SURVEY_REGIONS = [tuple(r) for r in data['survey_regions']]
+    return data['walls'] + data.get('map2_walls', [])
 
 
 def ray_hit(origin, direction, walls, max_range=MAP_MAX_RANGE_M):
@@ -225,8 +235,7 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0.):
     p = pose_report or {}
     if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or now_age_s > MAP_MAX_AGE_S:
         return dict(state='unknown', clearance_m=None, reason='pose_not_trusted')
-    x0, x1, y0, y1 = ROOM_BOUNDS
-    if not (x0 <= p['x_m'] <= x1 and y0 <= p['y_m'] <= y1):
+    if not any(x0 <= p['x_m'] <= x1 and y0 <= p['y_m'] <= y1 for x0, x1, y0, y1 in SURVEY_REGIONS):
         return dict(state='unknown', clearance_m=None, reason='outside_survey')
     pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
     ahead = map_clearance(pose, walls)
@@ -497,7 +506,7 @@ def main():
     enable = node.create_client(SetBool, '/jetbot/enable')
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
-    walls = [] if str(args.room) == 'none' else json.loads(Path(args.room).read_text())['walls']
+    walls = [] if str(args.room) == 'none' else load_room(args.room)
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
              check_ms=[], decision=None)
 
