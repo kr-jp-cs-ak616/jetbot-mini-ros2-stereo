@@ -296,7 +296,7 @@ class GoalPlanner:
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
 
-    def __init__(self, walls, marker, bounds=(-3.1, 1.5, -.6, 2.4)):
+    def __init__(self, walls, marker=None, bounds=(-3.1, 1.5, -.6, 2.4), point=None):
         import cv2 as _cv2
         self.cv2 = _cv2
         self.x0, self.x1, self.y0, self.y1 = bounds
@@ -306,10 +306,17 @@ class GoalPlanner:
         for a, b in walls:
             _cv2.line(self.walls, self.cell(*a)[::-1], self.cell(*b)[::-1], 255, 1)
         self.extra = np.zeros_like(self.walls)
-        yaw = math.radians(marker['normal_yaw_deg'])
-        self.marker = (marker['x_m'], marker['y_m'])
-        self.goal = (marker['x_m'] + self.VIEW_M * math.cos(yaw), marker['y_m'] + self.VIEW_M * math.sin(yaw))
         self._inflate()
+        self.set_goal(marker, point)
+
+    def set_goal(self, marker=None, point=None):
+        """A viewpoint VIEW_M in front of a marker (facing it), or a plain (x, y) point."""
+        if marker is not None:
+            yaw = math.radians(marker['normal_yaw_deg'])
+            self.marker = (marker['x_m'], marker['y_m'])
+            self.goal = (marker['x_m'] + self.VIEW_M * math.cos(yaw), marker['y_m'] + self.VIEW_M * math.sin(yaw))
+        else:
+            self.marker, self.goal = None, (float(point[0]), float(point[1]))
 
     def cell(self, x, y):
         return (min(self.ny - 1, max(0, int((y - self.y0) / self.GRID_M))),
@@ -365,6 +372,8 @@ class GoalPlanner:
         path, miss = self.plan(pose[:2])
         end = path[-1]
         if math.hypot(pose[0] - end[0], pose[1] - end[1]) <= self.REACHED_M:
+            if self.marker is None:
+                return ('done', round(miss, 2))
             bearing = math.atan2(self.marker[1] - pose[1], self.marker[0] - pose[0])
             err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
             if abs(err) <= self.ALIGN_DEG:
@@ -381,6 +390,23 @@ class GoalPlanner:
             return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
         remaining = len(path) * self.GRID_M
         return ('forward', remaining)
+
+
+def parse_goals(text, markers):
+    """'m23,m25,0.5:0.2' -> [('marker', 23), ('marker', 25), ('point', (0.5, 0.2))]."""
+    goals = []
+    for item in text.split(','):
+        item = item.strip()
+        if item.lower().startswith('m'):
+            if item[1:] not in markers:
+                raise ValueError('unknown marker %s' % item)
+            goals.append(('marker', int(item[1:])))
+        else:
+            x, y = item.split(':')
+            goals.append(('point', (float(x), float(y))))
+    if not goals:
+        raise ValueError('no patrol goals')
+    return goals
 
 
 class Rectifier:
@@ -635,6 +661,10 @@ def main():
                         help='height of the white partitions (m), for the floor-line wall model')
     parser.add_argument('--goal-marker', type=int, default=None,
                         help='drive to a viewpoint 0.8 m in front of this marker (room_walls.json markers)')
+    parser.add_argument('--patrol', default=None,
+                        help="goals in order, e.g. 'm24,m25,m22,m23,0.5:0.2' (mN: viewpoint of marker N; x:y)")
+    parser.add_argument('--laps', type=int, default=1, help='patrol rounds before stopping')
+    parser.add_argument('--goal-timeout', type=float, default=90., help='s before a goal is skipped')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
@@ -661,14 +691,41 @@ def main():
     node = rclpy.create_node('nano_autonomy')
     cmd_pub = node.create_publisher(Twist, '/cmd_vel', 1)
     status_pub = node.create_publisher(String, '/nano/autonomy_status', 10)
+    status_pub_patrol = node.create_publisher(String, '/nano/patrol_status', 10)
     enable = node.create_client(SetBool, '/jetbot/enable')
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
     walls = [] if str(args.room) == 'none' else load_room(args.room)
     planner = None
-    if args.goal_marker is not None:
-        markers = json.loads(Path(args.room).read_text())['markers']
-        planner = GoalPlanner(walls, markers[str(args.goal_marker)])
+    markers = json.loads(Path(args.room).read_text()).get('markers', {}) if str(args.room) != 'none' else {}
+    if args.goal_marker is not None and args.patrol:
+        raise SystemExit('--goal-marker or --patrol, not both')
+    goals = parse_goals(args.patrol, markers) if args.patrol else (
+        [('marker', args.goal_marker)] if args.goal_marker is not None else [])
+    patrol = dict(index=0, laps=0, since=None, snapshot=None)
+    photo_dir = args.log.parent / ('patrol-' + args.log.stem.split('-', 1)[-1])
+
+    def goal_target():
+        kind, value = goals[patrol['index']]
+        return dict(marker=markers[str(value)]) if kind == 'marker' else dict(point=value)
+
+    def next_goal(pose, result):
+        """Record the goal's result, move to the next one; True when the patrol is over."""
+        kind, value = goals[patrol['index']]
+        record('goal_' + result, goal=[kind, value], lap=patrol['laps'],
+               pose=None if pose is None else [round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
+        patrol['index'] += 1
+        patrol['since'] = None
+        if patrol['index'] == len(goals):
+            patrol['index'], patrol['laps'] = 0, patrol['laps'] + 1
+            if patrol['laps'] >= args.laps:
+                return True
+        planner.set_goal(**goal_target())
+        blocked_spots.clear()
+        return False
+
+    if goals:
+        planner = GoalPlanner(walls, **goal_target())
     blocked_spots = []
 
     def goal_advice(pose_report, pose_age, state):
@@ -677,10 +734,26 @@ def main():
         if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or pose_age > MAP_MAX_AGE_S:
             return ('search',)
         pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
-        target_seen = p.get('marker_id') == args.goal_marker and p.get('since_marker_s', 99.) < 2.
+        now = monotonic()
+        if patrol['since'] is None:
+            patrol['since'] = now
+        if now - patrol['since'] > args.goal_timeout:
+            if next_goal(pose, 'skipped_timeout'):
+                return ('done', None)
+            patrol['since'] = now
+        kind, value = goals[patrol['index']]
+        target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
         advice = planner.advise(pose)
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
+        if advice[0] == 'done':
+            patrol['snapshot'] = '%s%s-lap%d' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value,
+                                                  patrol['laps'])
+            if next_goal(pose, 'reached'):
+                return advice                        # patrol over: the policy ends the run
+            advice = planner.advise(pose)
+            if advice[0] == 'done':                  # the next goal is this same spot
+                advice = ('turn', 'left', .1)
         if advice[0] == 'forward' and state == 'blocked':
             blocked_spots.append(pose)
             near = [q for q in blocked_spots if math.hypot(q[0] - pose[0], q[1] - pose[1]) < .15]
@@ -790,6 +863,15 @@ def main():
         result = combine(stereo, wall, room)
         if planner is not None:
             result['goal'] = goal_advice(pose_now, pose_age, result['state'])
+            if patrol['snapshot']:
+                # Photo at the waypoint: the hook for later checks (fire, extinguisher).
+                photo_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(photo_dir / (patrol['snapshot'] + '.jpg')), color)
+                record('waypoint_photo', file=str(photo_dir / (patrol['snapshot'] + '.jpg')), pose=pose_now)
+                patrol['snapshot'] = None
+            status_pub_patrol.publish(String(data=json.dumps(dict(
+                goal=list(goals[patrol['index']]), index=patrol['index'], lap=patrol['laps'],
+                advice=list(result['goal'])))))
         result['ms'] = dict(stereo=round((t_stereo - t0) * 1000), wall=round((t_wall - t_stereo) * 1000),
                             rest=round((monotonic() - t_wall) * 1000))
         s['check_ms'].append((monotonic() - t0) * 1000)
