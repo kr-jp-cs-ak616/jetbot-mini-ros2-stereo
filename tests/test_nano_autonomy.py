@@ -270,3 +270,9 @@ def test_turns_are_one_long_pulse_with_a_shorter_settle():
     view(p, 'clear', .98)                       # 0.22 s after the turn: settled
     p.on_status(OK, 1.); p.on_image(1.)
     assert p.step(1.)[0] == 'forward'
+
+
+def test_fix_from_before_the_run_keeps_the_localizer_std():
+    pose = dict(x_m=.85, y_m=.53, yaw_deg=55., source='motor', since_marker_s=150., std_m=.27)
+    assert m.map_pose(pose, [], 100., started_at=90.)['std_m'] == .27
+    assert m.map_corridor(m.map_pose(pose, [], 100., 90.), ROOM, .5)['reason'] == 'pose_not_trusted'

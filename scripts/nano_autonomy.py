@@ -198,7 +198,7 @@ def driven_since_fix(pulses, now, since_marker_s):
     return forward, turn
 
 
-def map_pose(pose_report, pulses, now):
+def map_pose(pose_report, pulses, now, started_at=-math.inf):
     """The pose report with a position std that grows with forward driving only.
 
     nano_localizer grows std_m 0.05 m/s for any motion, turns included, so after a few
@@ -209,6 +209,10 @@ def map_pose(pose_report, pulses, now):
     """
     p = pose_report or {}
     if 'x_m' not in p or p.get('since_marker_s') is None:
+        return p
+    if now - p['since_marker_s'] < started_at:
+        # Fixed before this run: motion since then (a hand move, another program's turns)
+        # is not in pulses, so keep the localizer's own std.
         return p
     forward, turn = driven_since_fix(pulses, now, p['since_marker_s'])
     if turn > MAP_MAX_TURN_S:
@@ -565,7 +569,7 @@ def main():
         pose_now, pose_age = s['pose'], t0 - s.get('pose_time', -1e9)
         if pose_now and pose_now.get('since_marker_s') is not None:
             pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
-        pose_now = map_pose(pose_now, s['pulses'], t0)
+        pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf)
         color = s['rectifier']('left', to_color(left))
         gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
         disparity = s['checker'].disparity(gray[0], gray[1])
