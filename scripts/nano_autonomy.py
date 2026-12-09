@@ -731,6 +731,7 @@ def main():
         xyz, _, _ = so.points_from_disparity(disparity, s['geometry'])
         offset = s['geometry']['baseline'] / 2
         stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+        t_stereo = monotonic()
         info = s['infos']['left']
         # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
         # size found (2026-12-09 14:39), so full size is the default.
@@ -745,12 +746,15 @@ def main():
         except Exception as error:     # the experimental wall model raises on odd views
             walls = []
             s['wall_error'] = str(error)
+        t_wall = monotonic()
         wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
                              offset, args.check_distance)
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age)
         result = combine(stereo, wall, room)
         if planner is not None:
             result['goal'] = goal_advice(pose_now, pose_age, result['state'])
+        result['ms'] = dict(stereo=round((t_stereo - t0) * 1000), wall=round((t_wall - t_stereo) * 1000),
+                            rest=round((monotonic() - t_wall) * 1000))
         s['check_ms'].append((monotonic() - t0) * 1000)
         # Status messages queue up while a check runs; allow for that time.
         policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
@@ -808,6 +812,11 @@ def main():
                 # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
                 # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
                 run_check()
+                # A check can take 2-3 s when the view is cluttered (the TurtleBot, 17:26-17:29
+                # runs ended status_stale / camera_stale). Take in what arrived meanwhile so
+                # the stale checks judge the sources, not the check's length.
+                for _ in range(40):
+                    rclpy.spin_once(node, timeout_sec=0.)
             command, reason = policy.step(monotonic())
             if command != 'stop' and reason != 'pulse':
                 s['pulses'].append((monotonic(), command, max(0., policy.until - monotonic())))
@@ -820,7 +829,7 @@ def main():
                 result = s.get('result') or {}
                 record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
                        wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
-                       clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'),
+                       clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'), ms=result.get('ms'),
                        pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
             now = monotonic()
