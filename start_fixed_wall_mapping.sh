@@ -105,6 +105,10 @@ pids+=("$!")
 # grid (5 scans, merged within 6 cm), then frozen -> /confirmed_walls.
 python3 "$project_dir/scripts/wall_consolidator.py" --save "${database%.db}-walls.json" &
 pids+=("$!")
+# scripts/nano_pose_reseed.py: after stereo tracking is lost, reset it when stopped and re-seed
+# the map frame from the nano's own marker pose (/nano/pose_json).
+python3 "$project_dir/scripts/nano_pose_reseed.py" &
+pids+=("$!")
 python3 -m jetbot_stereo.global_pose_relay --ros-args -p out:=/fixedwall/global_pose &
 pids+=("$!")
 ros2 run rtabmap_sync stereo_sync --ros-args -r __ns:=/fixedwall --params-file "$params" \
