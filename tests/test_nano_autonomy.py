@@ -167,3 +167,13 @@ def test_combine_prefers_wall_evidence_and_falls_back_to_stereo():
     assert r['state'] == 'clear' and r['source'] == 'wall' and r['turn_hint'] == 'left'
     r = m.combine(dict(state='unknown', clearance_m=None), dict(state='unknown', clearance_m=None, coverage=.5))
     assert r['state'] == 'unknown' and r['source'] == 'stereo'
+
+
+def test_view_older_than_compute_time_is_still_used_when_limit_allows():
+    p = m.Policy(settle_s=.3, max_check_age_s=.5)
+    ready(p)
+    view(p, 'clear', .4)
+    p.on_status(OK, 1.1); p.on_image(1.1)
+    assert p.step(1.1) == ('stop', 'waiting_for_view')
+    p.max_check_age = .5 + 1.5 * .6
+    assert p.step(1.1) == ('forward', 'clear')

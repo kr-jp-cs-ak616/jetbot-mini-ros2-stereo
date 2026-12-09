@@ -449,6 +449,9 @@ def main():
         s['check_ms'].append((monotonic() - t0) * 1000)
         # Status messages queue up while a check runs; allow for that time.
         policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
+        # A check finishes ~0.6 s after its frames arrived on the Nano; with a fixed 0.5 s age
+        # limit no view was ever fresh and the 2026-12-09 14:25 run stood still for 50 s.
+        policy.max_check_age = .5 + 1.5 * s['check_ms'][-1] / 1000
         del s['check_ms'][:-50]
         # Capture time on this clock: arrival of the later frame of the pair.
         policy.on_check(result, min(ml, mr))
