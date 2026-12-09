@@ -358,3 +358,33 @@ def test_policy_follows_goal_advice():
     p.on_check(dict(state='clear', goal=('done', 0.)), 1.6)
     p.on_status(OK, 1.6); p.on_image(1.6)
     assert p.step(1.6) == ('stop', 'goal_reached')
+
+
+def test_reverses_only_along_the_stretch_just_driven():
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    view(p, 'blocked', .1)                              # nothing driven yet: turn, never reverse
+    p.on_status(OK, .1); p.on_image(.1)
+    assert p.step(.1)[0] in ('left', 'right')
+    p.on_status(OK, .5); assert p.step(.5) == ('stop', 'pulse_done')
+    p.on_check(dict(state='clear', clearance_m=.6), .6)
+    p.on_status(OK, .6); p.on_image(.6)
+    assert p.step(.6)[0] == 'forward'
+    t = .6 + p.until - .6 + .01
+    p.on_status(OK, t); assert p.step(t) == ('stop', 'pulse_done')
+    for i in range(2):                                  # at most two reverses in a row
+        t += .1
+        p.on_check(dict(state='blocked', clearance_m=.3), t)
+        p.on_status(OK, t); p.on_image(t)
+        assert p.step(t) == ('reverse', 'too_close')
+        assert p.until - t <= m.REVERSE_M / p.forward_speed + 1e-9
+        t = p.until + .01
+        p.on_status(OK, t); assert p.step(t) == ('stop', 'pulse_done')
+    t += .1
+    p.on_check(dict(state='blocked', clearance_m=.3), t)
+    p.on_status(OK, t); p.on_image(t)
+    assert p.step(t)[0] in ('left', 'right')
+
+
+def test_reverse_twist_is_backwards():
+    assert m.twist_values('reverse')[0] < 0 and m.twist_values('reverse')[1] == 0

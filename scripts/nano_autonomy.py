@@ -201,7 +201,7 @@ def driven_since_fix(pulses, now, since_marker_s):
     forward = turn = 0.
     for start, command, seconds in pulses:
         overlap = max(0., min(start + seconds, now) - max(start, fix))
-        if command == 'forward':
+        if command in ('forward', 'reverse'):
             forward += overlap
         elif command in ('left', 'right'):
             turn += overlap
@@ -419,6 +419,10 @@ def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_dist
     return max(0., min(max_s, wanted, limit))
 
 
+REVERSE_BELOW_M = .35       # blocked nearer than this right after a forward pulse: back up
+REVERSE_M, MAX_REVERSES = .08, 2
+
+
 class Policy:
     """Stop-and-go decisions. Pure logic: feed it times and observations, read commands."""
 
@@ -446,6 +450,7 @@ class Policy:
         self.ended = None
         self.counts = dict(forward=0, left=0, right=0, blocked=0, unknown=0)
         self.goal_turns, self.max_goal_turns = 0, 200
+        self.last_forward_s, self.reverses = 0., 0
 
     def begin(self, now):
         self.start, self.stopped_at, self.image_time = now, now, now
@@ -486,6 +491,7 @@ class Policy:
                 # A pair taken during the pulse may stop a forward move, never start one.
                 if (self.command == 'forward' and self.check_time > self.until - self.forward_pulse
                         and self.check and self.check['state'] == 'blocked'):
+                    self.last_forward_s -= self.until - now      # only what was driven
                     self.command, self.stopped_at = 'stop', now
                     return 'stop', 'blocked_while_moving'
                 return self.command, 'pulse'
@@ -497,6 +503,16 @@ class Policy:
         if not fresh:
             return 'stop', 'waiting_for_view'
         state = self.check['state']
+        clearance = self.check.get('clearance_m')
+        if (state == 'blocked' and self.last_pulse in ('forward', 'reverse') and self.last_forward_s > 0
+                and clearance is not None and clearance < REVERSE_BELOW_M and self.reverses < MAX_REVERSES):
+            # Stuck close in front right after driving forward: back out along the stretch just
+            # driven (it was clear; there is no camera behind), at most 5-10 cm.
+            self.reverses += 1
+            self.counts['reverse'] = self.counts.get('reverse', 0) + 1
+            seconds = min(self.last_forward_s, REVERSE_M / self.forward_speed)
+            self.last_forward_s -= seconds
+            return self._pulse('reverse', seconds, now, 'too_close')
         goal = self.check.get('goal')
         if goal is not None:
             if goal[0] == 'done':
@@ -530,6 +546,10 @@ class Policy:
         return self._pulse(self.turn_dir, self.turn_pulse, now, state)
 
     def _pulse(self, command, seconds, now, reason):
+        if command == 'forward':
+            self.last_forward_s, self.reverses = seconds, 0
+        elif command in ('left', 'right'):
+            self.last_forward_s = 0.          # turned: the stretch behind is no longer straight back
         self.command, self.until = command, now + seconds
         self.last_pulse = command
         self.check = None
@@ -538,7 +558,8 @@ class Policy:
 
 def twist_values(command, linear=.04, angular=.5):
     """(linear.x, angular.z) for a command; same magnitudes the PC wall visits used."""
-    return {'forward': (linear, 0.), 'left': (0., angular), 'right': (0., -angular)}.get(command, (0., 0.))
+    return {'forward': (linear, 0.), 'reverse': (-linear, 0.), 'left': (0., angular),
+            'right': (0., -angular)}.get(command, (0., 0.))
 
 
 # ---- replay (no ROS) ---------------------------------------------------------------------
