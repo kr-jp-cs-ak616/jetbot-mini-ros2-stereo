@@ -41,3 +41,19 @@ def test_single_wall_does_not_verify_large_parallel_motion():
     guard = ReferenceMotionGuard()
     assert check(guard, .91, 0.) is None
     assert check(guard, .91, 0., .25) == 'wall_cannot_verify_parallel_motion'
+
+
+def side_panel(distance):
+    # a wall to the side in the optical frame: runs along z at x = distance
+    return {'floor_endpoints_optical': [[distance, .099, .3], [distance, .099, .9]]}
+
+
+def test_new_confirmed_wall_becomes_the_reference_after_turning_away():
+    guard = ReferenceMotionGuard()
+    assert check(guard, .91, 0.) is None
+    # turned away: the first wall is gone, an unconfirmed other wall is not enough
+    other = [side_panel(.6)]
+    assert guard.check(other, [], np.eye(3), np.zeros(3)) == 'waiting_for_same_wall'
+    # once that wall is confirmed it is the new reference, checked from then on
+    assert guard.check(other, other, np.eye(3), np.zeros(3)) is None
+    assert guard.check(other, other, np.eye(3), np.array([0., .05, 0.])) is None
