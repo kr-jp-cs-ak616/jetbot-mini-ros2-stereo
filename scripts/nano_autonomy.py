@@ -35,6 +35,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import stereo_obstacle as so  # noqa: E402
+try:
+    import boundary_walls as bw  # noqa: E402  (copied next to this file on the Nano)
+except ImportError:
+    from jetbot_stereo import boundary_walls as bw  # noqa: E402
 
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
@@ -91,6 +95,73 @@ def drop_floating(points, camera_height_m, pitch_deg, bin_m=.03, min_grounded=5)
             grounded.update((b - 1, b, b + 1))
     keep = (height <= GROUNDED_HEIGHT_M) | np.isin(bins, list(grounded))
     return points[keep]
+
+
+WALL_CORRIDOR_HALF_WIDTH_M = .12   # robot corridor (+-9 cm) plus margin
+WALL_BIN_M = .02
+
+
+def floor_points(walls, projection, rectification, height_m, pitch_deg, step_px=2):
+    """Level-frame floor contact points (x right, z forward) along each detected wall's floor line."""
+    p = np.asarray(projection, float).reshape(3, 4)
+    r = np.asarray(rectification, float).reshape(3, 3)
+    c, s = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    camera_to_level = np.array([[1, 0, 0], [0, c, s], [0, -s, c]])
+    out = []
+    for wall in walls:
+        u = np.arange(wall['x0'], wall['x1'] + 1, step_px, dtype=float)
+        v = wall['bottom']['m'] * u + wall['bottom']['b']
+        rays = (np.column_stack(((u - p[0, 2]) / p[0, 0], (v - p[1, 2]) / p[1, 1], np.ones_like(u))) @ r) @ camera_to_level.T
+        ok = rays[:, 1] > .015
+        foot = rays[ok] * (height_m / rays[ok, 1:2])
+        out.append(foot[:, [0, 2]])
+    return np.vstack(out) if out else np.zeros((0, 2))
+
+
+def wall_corridor(points, lens_offset_m, check_distance_m, half_width_m=WALL_CORRIDOR_HALF_WIDTH_M):
+    """Corridor state from wall floor lines: positive evidence only.
+
+    'clear'   - the floor line of a wall spans the whole corridor and is farther than the
+                check distance everywhere (nothing can stand in front of it unseen: an object
+                in between would hide part of the line)
+    'blocked' - some part of a floor line inside the corridor is within the check distance
+    'unknown' - the corridor is not fully covered by a floor line (glare, no wall, occlusion)
+    """
+    if not len(points):
+        return dict(state='unknown', clearance_m=None, coverage=0.)
+    lateral = points[:, 0] - lens_offset_m
+    depth = points[:, 1]
+    inside = np.abs(lateral) <= half_width_m
+    edges = np.arange(-half_width_m, half_width_m + 1e-9, WALL_BIN_M)
+    nearest = np.full(len(edges) - 1, np.inf)
+    index = np.clip(np.digitize(lateral[inside], edges) - 1, 0, len(nearest) - 1)
+    np.minimum.at(nearest, index, depth[inside])
+    covered = np.isfinite(nearest)
+    coverage = float(covered.mean())
+    clearance = float(nearest[covered].min()) if covered.any() else None
+    if clearance is not None and clearance <= check_distance_m:
+        state = 'blocked'
+    elif coverage == 1.:
+        state = 'clear'
+    else:
+        state = 'unknown'
+    return dict(state=state, clearance_m=clearance, coverage=round(coverage, 2))
+
+
+def combine(stereo, wall):
+    """Wall floor lines decide when they say something; stereo only fills in when they do not.
+
+    On the glossy floor stereo finds little depth and reports false near obstacles, so a
+    wall line that spans the corridor overrides it. With no usable line, only a stereo
+    'clear' (free floor seen) allows a forward step.
+    """
+    if wall['state'] in ('clear', 'blocked'):
+        result = dict(stereo, state=wall['state'], clearance_m=wall['clearance_m'], source='wall')
+    else:
+        result = dict(stereo, source='stereo')
+    result['wall'] = wall
+    result['stereo_state'] = stereo['state']
+    return result
 
 
 class Rectifier:
@@ -257,6 +328,8 @@ def main():
     parser.add_argument('--settle', type=float, default=.3)
     parser.add_argument('--min-battery', type=float, default=10.9)
     parser.add_argument('--camera-height', type=float, default=.094)
+    parser.add_argument('--partition-height', type=float, default=.2,
+                        help='height of the white partitions (m), for the floor-line wall model')
     parser.add_argument('--camera-pitch', type=float, default=so.DEFAULT_PITCH_DEG)
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
     parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
@@ -297,6 +370,15 @@ def main():
         if side not in s['infos']:
             s['infos'][side] = dict(k=list(message.k), d=list(message.d), r=list(message.r), p=list(message.p),
                                     size=(message.width, message.height))
+
+    def to_color(message):
+        if isinstance(message, CompressedImage):
+            return cv2.imdecode(np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR)
+        rows = np.frombuffer(message.data, np.uint8).reshape(message.height, message.step)
+        if message.encoding == 'mono8':
+            return cv2.cvtColor(rows[:, :message.width], cv2.COLOR_GRAY2BGR)
+        color = rows[:, :message.width * 3].reshape(message.height, message.width, 3)
+        return color if message.encoding == 'bgr8' else cv2.cvtColor(color, cv2.COLOR_RGB2BGR)
 
     def to_gray(message):
         if isinstance(message, CompressedImage):
@@ -340,12 +422,30 @@ def main():
             s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
             s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
         t0 = monotonic()
-        gray = [s['rectifier'](side, to_gray(m)) for side, m in (('left', left), ('right', right))]
+        color = s['rectifier']('left', to_color(left))
+        gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
         disparity = s['checker'].disparity(gray[0], gray[1])
         xyz, _, _ = so.points_from_disparity(disparity, s['geometry'])
-        result = assess(xyz, args.camera_height, s['geometry']['baseline'] / 2, args.check_distance,
-                        args.camera_pitch)
+        offset = s['geometry']['baseline'] / 2
+        stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+        info = s['infos']['left']
+        # The wall model runs on a half-size image (~4x faster on the Nano).
+        small = cv2.resize(color, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+        p_small = np.asarray(info['p'], float).reshape(3, 4).copy()
+        p_small[:2] *= .5
+        try:
+            walls = bw.model_partitions(small, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch,
+                                        partition_height_m=args.partition_height, min_panel_luma=75.,
+                                        mask_markers=True, floor_only=True)['walls']
+        except Exception as error:     # the experimental wall model raises on odd views
+            walls = []
+            s['wall_error'] = str(error)
+        wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
+                             offset, args.check_distance)
+        result = combine(stereo, wall)
         s['check_ms'].append((monotonic() - t0) * 1000)
+        # Status messages queue up while a check runs; allow for that time.
+        policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
         del s['check_ms'][:-50]
         # Capture time on this clock: arrival of the later frame of the pair.
         policy.on_check(result, min(ml, mr))
@@ -397,7 +497,8 @@ def main():
                 cmd_pub.publish(twist)
             if (command, reason) != s['decision'] and reason not in ('pulse', 'waiting_for_view'):
                 result = s.get('result') or {}
-                record('decision', command=command, reason=reason, corridor=result.get('state'),
+                record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
+                       wall=result.get('wall'), stereo=result.get('stereo_state'),
                        clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'),
                        pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
