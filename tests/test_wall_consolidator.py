@@ -81,3 +81,12 @@ def test_detections_far_from_room_map_walls_are_never_fixed():
     loaded = m.WallCells(min_hits=2, reference_xy=room)
     loaded.load(dict(frame_id='map', resolution_m=.02, confirmed_cells=[[10, 5], [10, 68]]))
     assert loaded.prune_outside_reference() == 1 and loaded.confirmed == {(10, 68)}
+
+
+def test_fresh_nano_marker_fix_confirms_but_stale_or_uncertain_does_not():
+    fresh = dict(x_m=.87, y_m=.23, yaw_deg=-87., source='marker', since_marker_s=.4, std_m=.03)
+    assert m.nano_fix_confirms(fresh)
+    assert not m.nano_fix_confirms(dict(fresh, since_marker_s=5.))
+    assert not m.nano_fix_confirms(dict(fresh, std_m=.2))
+    assert not m.nano_fix_confirms(dict(source='none'))
+    assert not m.nano_fix_confirms(None)

@@ -124,6 +124,25 @@ def extrude(xy, base=PANEL_BASE_M, top=PANEL_TOP_M, step=.02):
     return out
 
 
+NANO_FIX_MAX_AGE_S = 2.     # since_marker_s of a /nano/pose_json report
+NANO_FIX_MAX_STD_M = .10
+
+
+def nano_fix_confirms(report):
+    """True when a /nano/pose_json report is a fresh marker fix of the nano's own localizer.
+
+    The nano locates itself from the same surveyed markers (map frame), so a fresh fix
+    confirms the map position as well as the laptop's marker relocalizer does; while the
+    robot turns the laptop often has no steady marker view (2026-12-09 15:52: all 12 wall
+    scans of a run held for want of a laptop confirmation).
+    """
+    if not isinstance(report, dict) or 'x_m' not in report:
+        return False
+    age = report.get('since_marker_s')
+    return (age is not None and age <= NANO_FIX_MAX_AGE_S
+            and report.get('std_m', 1.) <= NANO_FIX_MAX_STD_M)
+
+
 def main():
     project = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -234,12 +253,25 @@ def main():
             publish()
         node.get_logger().info(
             f"고정된 벽 칸 {len(walls.confirmed)}개 (후보 {len(walls.hits)}), 사용한 스캔 {state['used']}, "
-            f"마커 확인 없어 건너뜀 {state['skipped_no_marker']}, TF 없음 {state['skipped_tf']}")
+            f"마커 확인 없어 건너뜀 {state['skipped_no_marker']}, TF 없음 {state['skipped_tf']}, "
+            f"nano 마커 확인 {state.get('nano_fixes', 0)}")
 
     node.create_subscription(LaserScan, args.scan, on_scan, qos_profile_sensor_data)
     node.create_subscription(String, '/marker_relocalize/status', on_status, 10)
     # scripts/nano_pose_reseed.py: the nano's marker pose re-seeds the laptop after lost tracking.
     node.create_subscription(String, '/nano_pose_reseed/status', on_status, 10)
+
+    def on_nano_pose(message):
+        try:
+            report = json.loads(message.data)
+        except ValueError:
+            return
+        if nano_fix_confirms(report):
+            state['last_fix'] = monotonic()
+            state['nano_fixes'] = state.get('nano_fixes', 0) + 1
+
+    # scripts/nano_localizer.py on the nano: its own marker fixes confirm too.
+    node.create_subscription(String, '/nano/pose_json', on_nano_pose, 10)
     node.create_timer(2., report)
     publish()
     try:
