@@ -292,6 +292,7 @@ def test_map2_walls_cover_the_area_west_of_the_partition(tmp_path):
 
 
 import math  # noqa: E402
+import pytest  # noqa: E402
 
 
 def _room():
@@ -407,3 +408,21 @@ def test_battery_stop_averages_out_motor_dips_but_not_a_low_pack():
         q.on_status(dict(battery_voltage=v), .1 + .5 * i); q.on_image(.1 + .5 * i)
         command, reason = q.step(.1 + .5 * i)
     assert reason.startswith('battery')
+
+
+def test_parse_patrol_goals():
+    markers = {'23': {}, '25': {}}
+    assert m.parse_goals('m23, m25,0.5:0.2', markers) == [('marker', 23), ('marker', 25), ('point', (.5, .2))]
+    with pytest.raises(ValueError):
+        m.parse_goals('m99', markers)
+
+
+def test_planner_point_goal_is_done_when_reached_whatever_the_heading():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, point=(.5, .2))
+        assert g.advise((.5, .2, 1.))[0] == 'done'
+        g.set_goal(markers['25'])
+        assert g.advise((.5, .2, 1.))[0] in ('turn', 'forward')
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
