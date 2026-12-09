@@ -237,3 +237,19 @@ def test_policy_uses_clearance_for_the_pulse_length():
     assert p.step(.9) == ('forward', 'pulse')
     p.on_status(OK, 1.11)
     assert p.step(1.11) == ('stop', 'pulse_done')
+
+
+def test_in_place_turns_do_not_grow_the_map_position_std():
+    pose = dict(x_m=.9, y_m=.2, yaw_deg=-85., source='motor', since_marker_s=4., std_m=.15)
+    pulses = [(97., 'left', .12), (98., 'right', .12), (99., 'forward', .5)]
+    p = m.map_pose(pose, pulses, 100.)
+    assert abs(p['std_m'] - (.03 + .05 * .5)) < 1e-9
+    # a pulse before the fix does not count
+    assert m.driven_since_fix([(90., 'forward', 1.)], 100., 4.) == (0., 0.)
+
+
+def test_long_turning_since_the_fix_makes_the_map_pose_untrusted():
+    pose = dict(x_m=.9, y_m=.2, yaw_deg=-85., source='motor', since_marker_s=10., std_m=.2)
+    pulses = [(91. + .2 * i, 'left', .12) for i in range(30)]       # 3.6 s of turning
+    p = m.map_pose(pose, pulses, 100.)
+    assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
