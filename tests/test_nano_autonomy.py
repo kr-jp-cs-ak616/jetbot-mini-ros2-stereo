@@ -139,3 +139,31 @@ def test_floating_and_too_near_points_do_not_block():
     assert result['state'] == 'clear'
     wall = np.column_stack((rng.uniform(-.3, .3, 3000), rng.uniform(-.1, .09, 3000), np.full(3000, .45)))
     assert m.assess(np.vstack((floor[floor[:, 2] < .45], wall)), .094, 0., .5, 0.)['state'] == 'blocked'
+
+
+def line(x0, x1, z, n=60):
+    return np.column_stack((np.linspace(x0, x1, n), np.full(n, z)))
+
+
+def test_wall_line_across_corridor_beyond_check_is_clear():
+    r = m.wall_corridor(line(-.5, .5, 1.2), 0., .5)
+    assert r['state'] == 'clear' and abs(r['clearance_m'] - 1.2) < 1e-9
+
+
+def test_wall_line_within_check_is_blocked():
+    assert m.wall_corridor(line(-.5, .5, .45), 0., .5)['state'] == 'blocked'
+
+
+def test_gap_in_line_inside_corridor_is_unknown():
+    # something in front hides part of the floor line: never 'clear'
+    points = np.vstack((line(-.5, -.03, 1.2, 40), line(.05, .5, 1.2, 40)))
+    assert m.wall_corridor(points, 0., .5)['state'] == 'unknown'
+    assert m.wall_corridor(np.zeros((0, 2)), 0., .5)['state'] == 'unknown'
+
+
+def test_combine_prefers_wall_evidence_and_falls_back_to_stereo():
+    stereo = dict(state='blocked', clearance_m=.41, turn_hint='left')
+    r = m.combine(stereo, dict(state='clear', clearance_m=1.2, coverage=1.))
+    assert r['state'] == 'clear' and r['source'] == 'wall' and r['turn_hint'] == 'left'
+    r = m.combine(dict(state='unknown', clearance_m=None), dict(state='unknown', clearance_m=None, coverage=.5))
+    assert r['state'] == 'unknown' and r['source'] == 'stereo'
