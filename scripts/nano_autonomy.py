@@ -330,6 +330,7 @@ def main():
     parser.add_argument('--camera-height', type=float, default=.094)
     parser.add_argument('--partition-height', type=float, default=.2,
                         help='height of the white partitions (m), for the floor-line wall model')
+    parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
     parser.add_argument('--camera-pitch', type=float, default=so.DEFAULT_PITCH_DEG)
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
     parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
@@ -429,14 +430,16 @@ def main():
         offset = s['geometry']['baseline'] / 2
         stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
         info = s['infos']['left']
-        # The wall model runs on a half-size image (~4x faster on the Nano).
-        small = cv2.resize(color, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+        # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
+        # size found (2026-12-09 14:39), so full size is the default.
+        sc = args.wall_scale
+        small = color if sc == 1 else cv2.resize(color, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
         p_small = np.asarray(info['p'], float).reshape(3, 4).copy()
-        p_small[:2] *= .5
+        p_small[:2] *= sc
         try:
             walls = bw.model_partitions(small, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch,
                                         partition_height_m=args.partition_height, min_panel_luma=75.,
-                                        mask_markers=True, floor_only=True)['walls']
+                                        mask_markers=True, floor_only=False)['walls']
         except Exception as error:     # the experimental wall model raises on odd views
             walls = []
             s['wall_error'] = str(error)
