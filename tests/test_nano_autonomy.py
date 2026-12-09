@@ -56,7 +56,7 @@ def test_stale_view_is_not_used():
 
 
 def test_blocked_and_unknown_turn_toward_hint_and_keep_direction():
-    p = m.Policy(settle_s=0.)
+    p = m.Policy(settle_s=0., turn_settle_s=0., turn_pulse_s=.12)
     ready(p)
     view(p, 'blocked', .1, hint='right')
     p.on_status(OK, .1)
@@ -99,7 +99,7 @@ def test_ends_on_limits():
 
 
 def test_gives_up_after_a_full_turn_without_a_clear_way():
-    p = m.Policy(settle_s=0., max_turns_without_clear=3, turn_pulse_s=.1)
+    p = m.Policy(settle_s=0., turn_settle_s=0., max_turns_without_clear=3, turn_pulse_s=.1)
     ready(p)
     t = 0.
     for _ in range(3):
@@ -253,3 +253,20 @@ def test_long_turning_since_the_fix_makes_the_map_pose_untrusted():
     pulses = [(91. + .2 * i, 'left', .12) for i in range(30)]       # 3.6 s of turning
     p = m.map_pose(pose, pulses, 100.)
     assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
+
+
+def test_turns_are_one_long_pulse_with_a_shorter_settle():
+    p = m.Policy(settle_s=.3)
+    assert p.turn_pulse >= .3 and p.turn_settle < p.settle
+    ready(p)
+    view(p, 'blocked', .4)
+    p.on_status(OK, .4); p.on_image(.4)
+    assert p.step(.4)[0] == 'left'
+    for t in (.5, .6, .7):                      # republished all through the pulse
+        p.on_status(OK, t)
+        assert p.step(t) == ('left', 'pulse')
+    p.on_status(OK, .76)
+    assert p.step(.76) == ('stop', 'pulse_done')
+    view(p, 'clear', .98)                       # 0.22 s after the turn: settled
+    p.on_status(OK, 1.); p.on_image(1.)
+    assert p.step(1.)[0] == 'forward'

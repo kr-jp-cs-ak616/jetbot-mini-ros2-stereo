@@ -309,9 +309,14 @@ def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_dist
 class Policy:
     """Stop-and-go decisions. Pure logic: feed it times and observations, read commands."""
 
-    def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.12, settle_s=.3,
+    # Turns: one ~30 deg pulse with /cmd_vel republished throughout, then a short settle.
+    # 0.12 s pulses (~10 deg, mostly motor spin-up) each followed by a 0.3 s settle and a
+    # check made turning stutter (2026-12-09: 46 such pulses per minute).
+    def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.35, settle_s=.3,
                  max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.9,
-                 max_turns_without_clear=36, max_forward_pulse_s=1., forward_speed_mps=.15):
+                 max_turns_without_clear=13, max_forward_pulse_s=1., forward_speed_mps=.15,
+                 turn_settle_s=.2):
+        self.turn_settle = turn_settle_s
         self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
         self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
         self.settle, self.max_check_age = settle_s, max_check_age_s
@@ -321,6 +326,7 @@ class Policy:
         self.command, self.until = 'stop', -math.inf
         self.stopped_at = -math.inf
         self.turn_dir, self.turns = 'left', 0
+        self.last_pulse = None
         self.status, self.status_time = None, -math.inf
         self.check, self.check_time = None, -math.inf
         self.image_time = -math.inf
@@ -371,7 +377,8 @@ class Policy:
                 return self.command, 'pulse'
             self.command, self.stopped_at = 'stop', now
             return 'stop', 'pulse_done'
-        fresh = (self.check is not None and self.check_time >= self.stopped_at + self.settle
+        settle = self.turn_settle if self.last_pulse in ('left', 'right') else self.settle
+        fresh = (self.check is not None and self.check_time >= self.stopped_at + settle
                  and now - self.check_time <= self.max_check_age)
         if not fresh:
             return 'stop', 'waiting_for_view'
@@ -392,6 +399,7 @@ class Policy:
 
     def _pulse(self, command, seconds, now, reason):
         self.command, self.until = command, now + seconds
+        self.last_pulse = command
         self.check = None
         return command, reason
 
@@ -450,7 +458,7 @@ def main():
     parser.add_argument('--duration', type=float, default=60.)
     parser.add_argument('--check-distance', type=float, default=.5)
     parser.add_argument('--forward-pulse', type=float, default=.25)
-    parser.add_argument('--turn-pulse', type=float, default=.12, help='s per turn pulse (~10 deg)')
+    parser.add_argument('--turn-pulse', type=float, default=.35, help='s per turn pulse (~30 deg)')
     parser.add_argument('--settle', type=float, default=.3)
     parser.add_argument('--min-battery', type=float, default=10.9)
     parser.add_argument('--camera-height', type=float, default=.094)
