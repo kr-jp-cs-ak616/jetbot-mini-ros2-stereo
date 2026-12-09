@@ -18,8 +18,8 @@
   "deployment_sha256_verified_host": true,
   "last_recorded_distance_m": 0.6723563487515096,
   "last_recorded_distance_reference": "left optical center to checkerboard center, selected frame 395 of the 30-second recording",
-  "camera_pitch_deg": 2.0,
-  "camera_pitch_note": "2026-12-08: tape-measured left lens height 9.4 cm (was assumed 9.9). Down-tilt 2.0 deg: live floor lines solve to 2.01-2.04 deg with nano placed 80 cm from the wall ahead (marker 24 range 0.809 m); the earlier 109 cm position agrees within ~3 cm. 2.7 deg came from fitting walls to the 0.203 m partition height, but the marker-24 room wall is taller (~0.26 m), which shortened distances 10-25 cm; pitch is no longer fitted to partition height (partition_pitch_tolerance_deg 0). Partitions: top 20.3 cm above floor, panel 19.9-20.0 cm.",
+  "camera_pitch_deg": 2.8,
+  "camera_pitch_note": "2026-12-09: down-tilt 2.8 deg. Floor line at the marker-24 wall (row 268-273, the real panel foot, not a shadow) gave 1.22 m at 2.0 deg vs 1.02-1.07 m from the marker pose; 2.7-2.85 deg fits. After restarting at 2.8 deg the confirmed walls are 3.3 cm median from map2_room (marker-24 wall 15 cells, median 3 cm, max 7 cm). The mount likely tilted ~0.8 deg overnight; re-measure when the new fixed mount is fitted. Height 9.4 cm unchanged. Previous note: 2026-12-08: tape-measured left lens height 9.4 cm (was assumed 9.9). Down-tilt 2.0 deg: live floor lines solve to 2.01-2.04 deg with nano placed 80 cm from the wall ahead (marker 24 range 0.809 m); the earlier 109 cm position agrees within ~3 cm. 2.7 deg came from fitting walls to the 0.203 m partition height, but the marker-24 room wall is taller (~0.26 m), which shortened distances 10-25 cm; pitch is no longer fitted to partition height (partition_pitch_tolerance_deg 0). Partitions: top 20.3 cm above floor, panel 19.9-20.0 cm.",
   "camera_height_m": 0.094,
   "partition_top_m": 0.203,
   "partition_panel_height_m": [
