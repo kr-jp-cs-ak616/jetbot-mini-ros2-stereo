@@ -419,6 +419,9 @@ def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_dist
     return max(0., min(max_s, wanted, limit))
 
 
+# 3-cell pack: stop on a 2 s average below min_battery_v (10.7 V, 3.57 V a cell), at once
+# below 10.5 V. The single reading sags 0.1-0.2 V under motor load.
+BATTERY_AVERAGE_S, BATTERY_HARD_STOP_V = 2., 10.5
 REVERSE_BELOW_M = .35       # blocked nearer than this right after a forward pulse: back up
 REVERSE_M, MAX_REVERSES = .08, 2
 
@@ -430,7 +433,7 @@ class Policy:
     # 0.12 s pulses (~10 deg, mostly motor spin-up) each followed by a 0.3 s settle and a
     # check made turning stutter (2026-12-09: 46 such pulses per minute).
     def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.35, settle_s=.3,
-                 max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.9,
+                 max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.7,
                  max_turns_without_clear=13, max_forward_pulse_s=1., forward_speed_mps=.15,
                  turn_settle_s=.2):
         self.turn_settle = turn_settle_s
@@ -451,6 +454,7 @@ class Policy:
         self.counts = dict(forward=0, left=0, right=0, blocked=0, unknown=0)
         self.goal_turns, self.max_goal_turns = 0, 200
         self.last_forward_s, self.reverses = 0., 0
+        self.battery_samples = []
 
     def begin(self, now):
         self.start, self.stopped_at, self.image_time = now, now, now
@@ -482,8 +486,12 @@ class Policy:
         if self.status.get('fault'):
             return self._end('fault %s' % self.status['fault'])
         battery = self.status.get('battery_voltage')
-        if battery is not None and battery < self.min_battery:
-            return self._end('battery %.2f V' % battery)
+        if battery is not None:
+            if battery < BATTERY_HARD_STOP_V:
+                return self._end('battery %.2f V' % battery)
+            average = self._battery_average(now, battery)
+            if average < self.min_battery:
+                return self._end('battery %.2f V' % average)
         if now - self.image_time > self.image_timeout:
             return self._end('camera_stale')
         if self.command != 'stop':
@@ -544,6 +552,14 @@ class Policy:
         self.turns += 1
         self.counts[self.turn_dir] += 1
         return self._pulse(self.turn_dir, self.turn_pulse, now, state)
+
+    def _battery_average(self, now, battery):
+        """Mean over BATTERY_AVERAGE_S: motor load dips the reading for a moment."""
+        if not self.battery_samples or self.battery_samples[-1][0] != self.status_time:
+            self.battery_samples.append((self.status_time, battery))
+        while self.battery_samples and self.battery_samples[0][0] < now - BATTERY_AVERAGE_S:
+            self.battery_samples.pop(0)
+        return sum(v for _, v in self.battery_samples) / len(self.battery_samples)
 
     def _pulse(self, command, seconds, now, reason):
         if command == 'forward':
@@ -613,7 +629,7 @@ def main():
     parser.add_argument('--forward-pulse', type=float, default=.25)
     parser.add_argument('--turn-pulse', type=float, default=.35, help='s per turn pulse (~30 deg)')
     parser.add_argument('--settle', type=float, default=.3)
-    parser.add_argument('--min-battery', type=float, default=10.9)
+    parser.add_argument('--min-battery', type=float, default=10.7)
     parser.add_argument('--camera-height', type=float, default=.094)
     parser.add_argument('--partition-height', type=float, default=.2,
                         help='height of the white partitions (m), for the floor-line wall model')
