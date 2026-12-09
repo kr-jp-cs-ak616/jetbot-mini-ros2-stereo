@@ -86,8 +86,8 @@ def test_ends_on_limits():
         assert p.step(1.) == ('stop', reason)
         assert p.step(1.1) == ('stop', reason)
     p = m.Policy(); ready(p)
-    p.on_status(dict(battery_voltage=10.8), .1)
-    assert p.step(.1) == ('stop', 'battery 10.80 V')
+    p.on_status(dict(battery_voltage=10.6), .1)
+    assert p.step(.1) == ('stop', 'battery 10.60 V')
     p = m.Policy(status_timeout_s=1.); ready(p)
     assert p.step(1.5) == ('stop', 'status_stale')
     p = m.Policy(image_timeout_s=1.); ready(p)
@@ -388,3 +388,22 @@ def test_reverses_only_along_the_stretch_just_driven():
 
 def test_reverse_twist_is_backwards():
     assert m.twist_values('reverse')[0] < 0 and m.twist_values('reverse')[1] == 0
+
+
+def test_battery_stop_averages_out_motor_dips_but_not_a_low_pack():
+    p = m.Policy(settle_s=0.)
+    ready(p)
+    t = .1
+    for v in (11.0, 10.6, 11.0, 10.6):              # dips under load, mean 10.8
+        p.on_status(dict(battery_voltage=v), t); p.on_image(t)
+        assert p.step(t)[1] != 'battery'
+        assert not p.ended
+        t += .25
+    p.on_status(dict(battery_voltage=10.45), t)
+    assert p.step(t) == ('stop', 'battery 10.45 V')  # below 10.5 V: at once
+    q = m.Policy(settle_s=0.)
+    ready(q)
+    for i, v in enumerate((10.68, 10.66, 10.65)):
+        q.on_status(dict(battery_voltage=v), .1 + .5 * i); q.on_image(.1 + .5 * i)
+        command, reason = q.step(.1 + .5 * i)
+    assert reason.startswith('battery')
