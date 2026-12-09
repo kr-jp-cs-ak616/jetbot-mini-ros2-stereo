@@ -799,6 +799,11 @@ def main():
         policy.begin(monotonic())
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.01)
+            # spin_once runs one callback; after a long check images, status and pose have
+            # queued up, and one per loop let /jetbot/status go stale (2026-12-09 17:26
+            # goal runs ended status_stale). Drain what is waiting.
+            for _ in range(20):
+                rclpy.spin_once(node, timeout_sec=0.)
             if policy.command == 'stop':
                 # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
                 # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
