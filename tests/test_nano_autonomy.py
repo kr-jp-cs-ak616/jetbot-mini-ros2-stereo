@@ -1,0 +1,141 @@
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+spec = importlib.util.spec_from_file_location('nano_autonomy', ROOT / 'scripts/nano_autonomy.py')
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+
+OK = dict(battery_voltage=11.8, enabled=True)
+
+
+def ready(policy, now=0.):
+    policy.begin(now)
+    policy.on_status(OK, now)
+    policy.on_image(now)
+
+
+def view(policy, state, at, hint=None):
+    policy.on_check(dict(state=state, turn_hint=hint), at)
+
+
+def test_waits_for_a_view_taken_after_stopping():
+    p = m.Policy(settle_s=.3)
+    ready(p)
+    view(p, 'clear', .1)                    # before stop + settle
+    p.on_status(OK, .2); p.on_image(.2)
+    assert p.step(.2) == ('stop', 'waiting_for_view')
+    view(p, 'clear', .35)
+    p.on_status(OK, .4); p.on_image(.4)
+    assert p.step(.4) == ('forward', 'clear')
+
+
+def test_forward_pulse_then_stop_and_look_again():
+    p = m.Policy(forward_pulse_s=.25, settle_s=.3)
+    ready(p)
+    view(p, 'clear', .4)
+    p.on_status(OK, .5); p.on_image(.5)
+    assert p.step(.5)[0] == 'forward'
+    p.on_status(OK, .6)
+    assert p.step(.6) == ('forward', 'pulse')
+    p.on_status(OK, .8)
+    assert p.step(.8) == ('stop', 'pulse_done')
+    view(p, 'clear', .9)                    # too soon after stopping
+    p.on_status(OK, .95); p.on_image(.95)
+    assert p.step(.95) == ('stop', 'waiting_for_view')
+
+
+def test_stale_view_is_not_used():
+    p = m.Policy(settle_s=.3, max_check_age_s=.5)
+    ready(p)
+    view(p, 'clear', .4)
+    p.on_status(OK, 1.); p.on_image(1.)
+    assert p.step(1.) == ('stop', 'waiting_for_view')
+
+
+def test_blocked_and_unknown_turn_toward_hint_and_keep_direction():
+    p = m.Policy(settle_s=0.)
+    ready(p)
+    view(p, 'blocked', .1, hint='right')
+    p.on_status(OK, .1)
+    assert p.step(.1) == ('right', 'blocked')
+    p.on_status(OK, .3)
+    assert p.step(.3) == ('stop', 'pulse_done')
+    view(p, 'unknown', .35, hint='left')    # keep turning the same way while blocked
+    p.on_status(OK, .4); p.on_image(.4)
+    assert p.step(.4) == ('right', 'unknown')
+
+
+def test_forward_aborts_when_view_during_pulse_is_blocked():
+    p = m.Policy(forward_pulse_s=.25, settle_s=0.)
+    ready(p)
+    view(p, 'clear', .1)
+    assert p.step(.1)[0] == 'forward'
+    view(p, 'blocked', .2)
+    p.on_status(OK, .2)
+    assert p.step(.2) == ('stop', 'blocked_while_moving')
+
+
+def test_ends_on_limits():
+    for setup, reason in ((lambda p: None, 'time_limit'),):
+        p = m.Policy(duration_s=1.)
+        ready(p)
+        p.on_status(OK, 1.); p.on_image(1.)
+        assert p.step(1.) == ('stop', reason)
+        assert p.step(1.1) == ('stop', reason)
+    p = m.Policy(); ready(p)
+    p.on_status(dict(battery_voltage=10.8), .1)
+    assert p.step(.1) == ('stop', 'battery 10.80 V')
+    p = m.Policy(status_timeout_s=1.); ready(p)
+    assert p.step(1.5) == ('stop', 'status_stale')
+    p = m.Policy(image_timeout_s=1.); ready(p)
+    p.on_status(OK, 1.5)
+    assert p.step(1.5) == ('stop', 'camera_stale')
+    p = m.Policy(); ready(p)
+    p.on_status(dict(OK, fault='overcurrent'), .1)
+    assert p.step(.1) == ('stop', 'fault overcurrent')
+
+
+def test_gives_up_after_a_full_turn_without_a_clear_way():
+    p = m.Policy(settle_s=0., max_turns_without_clear=3, turn_pulse_s=.1)
+    ready(p)
+    t = 0.
+    for _ in range(3):
+        t += .2; view(p, 'blocked', t); p.on_status(OK, t); p.on_image(t)
+        assert p.step(t)[0] in ('left', 'right')
+        t += .2; p.on_status(OK, t)
+        assert p.step(t) == ('stop', 'pulse_done')
+    t += .1; view(p, 'blocked', t); p.on_status(OK, t)
+    assert p.step(t) == ('stop', 'no_clear_way')
+
+
+def test_assess_hints_away_from_the_side_with_obstacles():
+    rng = np.random.default_rng(1)
+    # flat floor 9.4 cm below the lens, plus a box 0.3 m to the right at 0.7 m
+    floor = np.column_stack((rng.uniform(-.5, .5, 6000), np.full(6000, .094), rng.uniform(.4, 1.5, 6000)))
+    box = np.column_stack((rng.uniform(.2, .4, 400), rng.uniform(-.05, .05, 400), rng.uniform(.65, .75, 400)))
+    result = m.assess(np.vstack((floor, box)), .094, 0., .5, 0.)
+    assert result['state'] == 'clear'
+    assert result['side_points'][1] > result['side_points'][0]
+    assert result['turn_hint'] == 'left'
+
+
+def test_twist_values():
+    assert m.twist_values('forward') == (.04, 0.)
+    assert m.twist_values('left')[1] > 0 > m.twist_values('right')[1]
+    assert m.twist_values('stop') == (0., 0.)
+
+
+def test_floating_and_too_near_points_do_not_block():
+    rng = np.random.default_rng(2)
+    floor = np.column_stack((rng.uniform(-.5, .5, 6000), np.full(6000, .094), rng.uniform(.4, 1.5, 6000)))
+    # mismatched background: 16 cm above the floor at 0.39 m, nothing below it
+    floating = np.column_stack((rng.uniform(-.05, .05, 300), np.full(300, -.066), rng.uniform(.385, .395, 300)))
+    # false floor matches at the SGBM search limit
+    near = np.column_stack((rng.uniform(-.05, .05, 300), rng.uniform(.0, .05, 300), rng.uniform(.33, .36, 300)))
+    result = m.assess(np.vstack((floor, floating, near)), .094, 0., .5, 0.)
+    assert result['state'] == 'clear'
+    wall = np.column_stack((rng.uniform(-.3, .3, 3000), rng.uniform(-.1, .09, 3000), np.full(3000, .45)))
+    assert m.assess(np.vstack((floor[floor[:, 2] < .45], wall)), .094, 0., .5, 0.)['state'] == 'blocked'
