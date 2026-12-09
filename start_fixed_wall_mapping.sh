@@ -42,6 +42,15 @@ walls_json="${database%.db}-walls.json"
 consolidator_args=(--save "$walls_json")
 if [[ -s "$database" ]]; then
     echo "기존 지도 DB를 이어서 씁니다: $database"
+    # A database left by a crashed RTAB-Map keeps every node (also the weight -9 ones it had
+    # dropped) in working memory; continuing it then dies in Memory::addLink (weight >= 0
+    # assertion, 2026-12-09 11:42, reproduced offline). rtabmap-recovery rebuilds it cleanly
+    # cleanly; the database as it was is kept next to it with a timestamp.
+    cp -p -- "$database" "${database%.db}-before-$(date +%H%M%S).db"
+    if ! rtabmap-recovery -d "$database"; then
+        echo "rtabmap-recovery 실패: $database" >&2
+        exit 1
+    fi
     [[ -s "$walls_json" ]] && consolidator_args+=(--load "$walls_json")
 fi
 # scripts/room_reference.py: known ArUco marker poses from the 3d-marker room model. RTAB-Map
