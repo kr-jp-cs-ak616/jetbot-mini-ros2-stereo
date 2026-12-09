@@ -205,7 +205,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--reference', type=Path, required=True, help='Reference occupancy YAML')
     parser.add_argument('--height', type=float, default=.094)
-    parser.add_argument('--pitch', type=float, default=2.0)
+    parser.add_argument('--pitch', type=float, default=2.8)
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     camera = tuple(map(float, (args.frames / 'camera.txt').read_text().split()))

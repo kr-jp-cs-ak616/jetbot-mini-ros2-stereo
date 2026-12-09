@@ -22,7 +22,7 @@ unset ROS_LOCALHOST_ONLY
 bash "$project_dir/ros_cameras.sh" start
 exec ros2 launch jetbot_stereo reference_localization.launch.py \
     map_yaml:="$map_yaml" calibration_dir:="$project_dir/calibration" \
-    camera_height_m:=0.094 camera_pitch_deg:="${JETBOT_CAMERA_PITCH_DEG:-2.0}" partition_height_m:=0.203 \
+    camera_height_m:=0.094 camera_pitch_deg:="${JETBOT_CAMERA_PITCH_DEG:-2.8}" partition_height_m:=0.203 \
     partition_pitch_tolerance_deg:="${JETBOT_PITCH_FIT_DEG:-0.0}" min_panel_luma:=100.0 \
     floor_only_walls:="${JETBOT_FLOOR_ONLY_WALLS:-true}" \
     guard_odometry:="${JETBOT_GUARD_ODOMETRY:-true}" show_view:=true rviz_config:="$project_dir/assets/reference-map.rviz"

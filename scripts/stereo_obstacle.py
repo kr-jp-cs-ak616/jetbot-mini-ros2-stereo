@@ -24,7 +24,7 @@ FLOOR_TOLERANCE_M = .02
 MIN_OBSTACLE_POINTS = 25
 MIN_FLOOR_FRACTION = .25   # share of the floor strip that must be confirmed floor
 NEAREST_FLOOR_M = .40      # the camera cannot see the floor closer than ~0.37 m
-DEFAULT_PITCH_DEG = 2.0    # same downward tilt start_reference_localization.sh assumes
+DEFAULT_PITCH_DEG = 2.8    # same downward tilt start_reference_localization.sh assumes
 FLOOR_FIT_MIN_POINTS = 200
 
 

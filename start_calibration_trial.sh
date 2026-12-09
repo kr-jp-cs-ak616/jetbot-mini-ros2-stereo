@@ -10,7 +10,7 @@ calibration="${JETBOT_TRIAL_CALIBRATION_DIR:-$project_dir/calibration/trial-106m
 map="${JETBOT_MAP_YAML:-$project_dir/maps/map2-room-reference-20261118/map2_room.yaml}"
 target="${JETBOT_SSH_TARGET:-ros2}"
 socket="${JETBOT_SSH_CONTROL_PATH:-/tmp/jetbot-small-area}"
-pitch="${JETBOT_CAMERA_PITCH_DEG:-2.0}"
+pitch="${JETBOT_CAMERA_PITCH_DEG:-2.8}"
 
 stop_trial() {
     for unit in "$localization" "$rviz" "$bridge"; do

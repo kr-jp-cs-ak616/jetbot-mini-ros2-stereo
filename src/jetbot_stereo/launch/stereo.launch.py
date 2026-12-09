@@ -109,7 +109,7 @@ def generate_launch_description():
                 right_sensor_id='1', sensor_mode='-1', flip_method='0',
                 sync_tolerance='0.02', topic_queue_size='5', sync_queue_size='5',
                 max_disparity='256', viz='false', rtabmap_cfg='', wall_scan='false',
-                camera_height_m='0.094', camera_pitch_deg='2.0',
+                camera_height_m='0.094', camera_pitch_deg='2.8',
                 database_path='/data/maps/jetbot.db')
     return LaunchDescription([DeclareLaunchArgument(k, default_value=v) for k, v in args.items()]
                              + [OpaqueFunction(function=setup)])
