@@ -276,3 +276,16 @@ def test_fix_from_before_the_run_keeps_the_localizer_std():
     pose = dict(x_m=.85, y_m=.53, yaw_deg=55., source='motor', since_marker_s=150., std_m=.27)
     assert m.map_pose(pose, [], 100., started_at=90.)['std_m'] == .27
     assert m.map_corridor(m.map_pose(pose, [], 100., 90.), ROOM, .5)['reason'] == 'pose_not_trusted'
+
+
+def test_map2_walls_cover_the_area_west_of_the_partition(tmp_path):
+    import json as _json
+    walls = m.load_room(ROOT / 'docker/nano_autonomy/room_walls.json')
+    try:
+        pose = dict(x_m=-.785, y_m=-.142, yaw_deg=3.5, std_m=.03)     # behind marker 23
+        r = m.map_corridor(pose, walls, .5)
+        assert r.get('reason') != 'outside_survey'
+        # facing +x the partition at x=-0.425 is 0.36 m ahead: blocked
+        assert r['state'] == 'blocked' and abs(r['clearance_m'] - .36) < .06
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
