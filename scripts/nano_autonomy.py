@@ -148,17 +148,88 @@ def wall_corridor(points, lens_offset_m, check_distance_m, half_width_m=WALL_COR
     return dict(state=state, clearance_m=clearance, coverage=round(coverage, 2))
 
 
-def combine(stereo, wall):
-    """Wall floor lines decide when they say something; stereo only fills in when they do not.
+MAP_MAX_STD_M = .10        # nano pose std (grows with motion since the last marker fix)
+MAP_MAX_AGE_S = 1.         # pose report age
+MAP_MAX_RANGE_M = 3.       # a ray that meets no surveyed wall within this is 'unknown'
+ROOM_BOUNDS = (-.45, 1.38, -.43, 1.43)   # x0, x1, y0, y1: inside the surveyed partitions
 
-    On the glossy floor stereo finds little depth and reports false near obstacles, so a
-    wall line that spans the corridor overrides it. With no usable line, only a stereo
-    'clear' (free floor seen) allows a forward step.
+
+def ray_hit(origin, direction, walls, max_range=MAP_MAX_RANGE_M):
+    """Distance along a 2D ray to the nearest wall segment, or inf."""
+    ox, oy = origin
+    dx, dy = direction
+    best = math.inf
+    for (ax, ay), (bx, by) in walls:
+        ex, ey = bx - ax, by - ay
+        den = dx * ey - dy * ex
+        if abs(den) < 1e-12:
+            continue
+        t = ((ax - ox) * ey - (ay - oy) * ex) / den
+        u = ((ax - ox) * dy - (ay - oy) * dx) / den
+        if 0 < t <= max_range and -1e-9 <= u <= 1 + 1e-9:
+            best = min(best, t)
+    return best
+
+
+def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=WALL_CORRIDOR_HALF_WIDTH_M):
+    """Free distance along the heading (+offset) for a corridor of the robot width, from the
+    surveyed walls. inf when a ray meets no wall (outside the survey)."""
+    x, y, yaw = pose
+    yaw += heading_offset_rad
+    d = (math.cos(yaw), math.sin(yaw))
+    n = (-d[1], d[0])
+    return min(ray_hit((x + k * n[0], y + k * n[1]), d, walls) for k in (-half_width_m, 0., half_width_m))
+
+
+def map_corridor(pose_report, walls, check_distance_m, now_age_s=0.):
+    """'clear'/'blocked' from the room map with a trusted pose, else 'unknown'."""
+    p = pose_report or {}
+    if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or now_age_s > MAP_MAX_AGE_S:
+        return dict(state='unknown', clearance_m=None, reason='pose_not_trusted')
+    x0, x1, y0, y1 = ROOM_BOUNDS
+    if not (x0 <= p['x_m'] <= x1 and y0 <= p['y_m'] <= y1):
+        return dict(state='unknown', clearance_m=None, reason='outside_survey')
+    pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+    ahead = map_clearance(pose, walls)
+    margin = 2 * p.get('std_m', .05)
+    sides = [map_clearance(pose, walls, math.radians(a)) for a in (30, -30)]
+    hint = None
+    if all(math.isfinite(v) for v in sides) and abs(sides[0] - sides[1]) > .1:
+        hint = 'left' if sides[0] > sides[1] else 'right'
+    if not math.isfinite(ahead):
+        return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint)
+    state = 'clear' if ahead - margin > check_distance_m else 'blocked'
+    return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint)
+
+
+def combine(stereo, wall, room=None):
+    """Corridor state from the wall floor lines, stereo and the room map, camera first.
+
+    1. A wall floor line inside the check distance: blocked. A floor line spanning the
+       corridor beyond it: clear (on the glossy floor stereo reports false obstacles at
+       0.38-0.46 m, and anything really in between would hide part of the line).
+    2. Otherwise a stereo obstacle: blocked.
+    3. Otherwise the room map (trusted nano pose + surveyed 3d-marker walls) may say
+       blocked, and turns a camera 'unknown' into 'clear' when its corridor is free.
+    4. Otherwise stereo decides ('clear' only on free floor seen).
+    The map's turn hint (side with more room) is used when the camera gives none.
     """
+    room = room or dict(state='unknown', clearance_m=None)
     if wall['state'] in ('clear', 'blocked'):
         result = dict(stereo, state=wall['state'], clearance_m=wall['clearance_m'], source='wall')
+    elif stereo['state'] == 'blocked':
+        result = dict(stereo, source='stereo')
+    elif room['state'] == 'blocked':
+        result = dict(stereo, state='blocked', clearance_m=room['clearance_m'], source='map')
+    elif stereo['state'] == 'clear':
+        result = dict(stereo, source='stereo')
+    elif room['state'] == 'clear':
+        result = dict(stereo, state='clear', clearance_m=room['clearance_m'], source='map')
     else:
         result = dict(stereo, source='stereo')
+    if not result.get('turn_hint') and room.get('turn_hint'):
+        result['turn_hint'] = room['turn_hint']
+    result['map'] = room
     result['wall'] = wall
     result['stereo_state'] = stereo['state']
     return result
@@ -330,6 +401,8 @@ def main():
     parser.add_argument('--camera-height', type=float, default=.094)
     parser.add_argument('--partition-height', type=float, default=.2,
                         help='height of the white partitions (m), for the floor-line wall model')
+    parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
+                        help='surveyed walls (map frame) for the map clearance check; "none" to skip')
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
     parser.add_argument('--camera-pitch', type=float, default=so.DEFAULT_PITCH_DEG)
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
@@ -357,7 +430,8 @@ def main():
     enable = node.create_client(SetBool, '/jetbot/enable')
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
-    s = dict(infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None,
+    walls = [] if str(args.room) == 'none' else json.loads(Path(args.room).read_text())['walls']
+    s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None,
              check_ms=[], decision=None)
 
     def record(event, **fields):
@@ -406,6 +480,7 @@ def main():
     def on_pose(message):
         try:
             s['pose'] = json.loads(message.data)
+            s['pose_time'] = monotonic()
         except ValueError:
             pass
 
@@ -445,7 +520,8 @@ def main():
             s['wall_error'] = str(error)
         wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
                              offset, args.check_distance)
-        result = combine(stereo, wall)
+        room = map_corridor(s['pose'], s['walls'], args.check_distance, monotonic() - s.get('pose_time', -1e9))
+        result = combine(stereo, wall, room)
         s['check_ms'].append((monotonic() - t0) * 1000)
         # Status messages queue up while a check runs; allow for that time.
         policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
@@ -504,7 +580,7 @@ def main():
             if (command, reason) != s['decision'] and reason not in ('pulse', 'waiting_for_view'):
                 result = s.get('result') or {}
                 record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
-                       wall=result.get('wall'), stereo=result.get('stereo_state'),
+                       wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
                        clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'),
                        pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
