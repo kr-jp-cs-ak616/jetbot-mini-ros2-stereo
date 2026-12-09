@@ -139,6 +139,9 @@ def main():
     parser.add_argument('--reference-map', type=Path,
                         default=project / 'maps/map2-room-reference-20261118/map2_room.yaml',
                         help='room map YAML; only detections near its walls are fixed (missing file = no filter)')
+    parser.add_argument('--reference-mesh', type=Path, default=None,
+                        help='3d-marker room model (scripts/room_reference.py MESH by default when it exists); '
+                             'used instead of --reference-map; "none" = use --reference-map')
     parser.add_argument('--max-reference-distance', type=float, default=.15,
                         help='max distance from a room-map wall for a detection to count (m)')
     parser.add_argument('--load', type=Path, help='fixed walls from an earlier session')
@@ -148,9 +151,16 @@ def main():
     if not (.005 <= args.resolution <= .1 and args.min_hits >= 2 and 0 <= args.merge_radius <= .3):
         parser.error('값이 범위를 벗어났습니다.')
     reference_xy = None
-    if args.reference_map and args.reference_map.exists():
-        import sys
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import room_reference
+    mesh = room_reference.MESH if args.reference_mesh is None else args.reference_mesh
+    if str(mesh) != 'none' and Path(mesh).exists():
+        # The 3d-marker model is the most accurate room reference (markers lie on its panels within 2 mm).
+        reference_xy = room_reference.reference_points(
+            room_reference.wall_segments(room_reference.read_mesh_vertices(mesh)), step=args.resolution / 2)
+        print(f'3d-marker 벽 {len(reference_xy)}점 기준, {args.max_reference_distance:.2f} m 안의 감지만 확정')
+    elif args.reference_map and args.reference_map.exists():
         import cv2
         import yaml
         from fixed_walls import occupied_cells

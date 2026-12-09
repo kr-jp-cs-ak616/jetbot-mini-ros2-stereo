@@ -36,6 +36,17 @@ if [[ "$(ros2 param get /reference_odometry publish_tf 2>/dev/null)" != *True* ]
     exit 1
 fi
 mkdir -p "$(dirname -- "$database")"
+# An existing database is continued: RTAB-Map keeps its nodes (new nodes link to them by loop
+# closure and by the marker/global-pose priors) and the walls confirmed with it are loaded again.
+walls_json="${database%.db}-walls.json"
+consolidator_args=(--save "$walls_json")
+if [[ -s "$database" ]]; then
+    echo "기존 지도 DB를 이어서 씁니다: $database"
+    [[ -s "$walls_json" ]] && consolidator_args+=(--load "$walls_json")
+fi
+# scripts/room_reference.py: known ArUco marker poses from the 3d-marker room model. RTAB-Map
+# detects the markers itself and pins the graph (and so the 3D walls) to these poses.
+IFS=$'\t' read -r marker_priors marker_lengths < <(python3 "$project_dir/scripts/room_reference.py" --rtabmap)
 params="$(mktemp /tmp/jetbot-fixedwall-XXXXXX.yaml)"
 cat > "$params" <<YAML
 /fixedwall/rtabmap:
@@ -56,6 +67,16 @@ cat > "$params" <<YAML
     qos_scan: 2
     database_path: "$database"
     Optimizer/PriorsIgnored: "false"
+    RGBD/MarkerDetection: "true"
+    Marker/Dictionary: "0"
+    Marker/Lengths: "$marker_lengths"
+    Marker/Priors: "$marker_priors"
+    Marker/MaxRange: "1.8"
+    Marker/VarianceLinear: "0.002"
+    # Position only: an obliquely seen marker has two PnP solutions and RTAB-Map's own pick was
+    # ~12 deg off. Reprocessing 2026-12-09 (1303 nodes) vs marker fixes: position-only 3.3 cm /
+    # 2.8 deg median, with orientation 8.2 cm / 9.7 deg, no markers 41 deg.
+    Marker/VarianceOrientationIgnored: "true"
     Grid/Sensor: "0"
     Grid/RangeMax: "1.7"
     Grid/NormalsSegmentation: "false"
@@ -103,7 +124,7 @@ python3 "$project_dir/scripts/marker_map_anchor.py" &
 pids+=("$!")
 # scripts/wall_consolidator.py (commit 3be89ab): detected walls confirmed once on a 2 cm map
 # grid (5 scans, merged within 6 cm), then frozen -> /confirmed_walls.
-python3 "$project_dir/scripts/wall_consolidator.py" --save "${database%.db}-walls.json" &
+python3 "$project_dir/scripts/wall_consolidator.py" "${consolidator_args[@]}" &
 pids+=("$!")
 # scripts/nano_pose_reseed.py: after stereo tracking is lost, reset it when stopped and re-seed
 # the map frame from the nano's own marker pose (/nano/pose_json).
