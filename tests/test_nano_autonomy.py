@@ -163,7 +163,7 @@ def test_gap_in_line_inside_corridor_is_unknown():
 
 def test_combine_prefers_wall_evidence_and_falls_back_to_stereo():
     stereo = dict(state='blocked', clearance_m=.41, turn_hint='left')
-    r = m.combine(stereo, dict(state='clear', clearance_m=1.2, coverage=1.))
+    r = m.combine(stereo, dict(state='clear', clearance_m=1.2, coverage=1.))  # floor line beats false stereo
     assert r['state'] == 'clear' and r['source'] == 'wall' and r['turn_hint'] == 'left'
     r = m.combine(dict(state='unknown', clearance_m=None), dict(state='unknown', clearance_m=None, coverage=.5))
     assert r['state'] == 'unknown' and r['source'] == 'stereo'
@@ -177,3 +177,43 @@ def test_view_older_than_compute_time_is_still_used_when_limit_allows():
     assert p.step(1.1) == ('stop', 'waiting_for_view')
     p.max_check_age = .5 + 1.5 * .6
     assert p.step(1.1) == ('forward', 'clear')
+
+
+ROOM = [[[-.425, -.403], [-.425, .453]], [[-.4235, -.4015], [1.3545, -.4015]],
+        [[-.4235, .4515], [.4765, .4515]], [[1.356, -.403], [1.356, 2.31]], [[-.4385, 1.4035], [1.3545, 1.4035]]]
+
+
+def pose(x, y, yaw, std=.03):
+    return dict(x_m=x, y_m=y, yaw_deg=yaw, std_m=std, source='marker')
+
+
+def test_map_clearance_toward_marker_24_wall():
+    r = m.map_corridor(pose(.93, .81, -90), ROOM, .5)
+    assert r['state'] == 'clear' and abs(r['clearance_m'] - 1.2115) < .01
+    assert m.map_corridor(pose(.93, -.05, -90), ROOM, .5)['state'] == 'blocked'
+
+
+def test_map_needs_a_trusted_pose_inside_the_survey():
+    assert m.map_corridor(pose(.93, .81, -90, std=.2), ROOM, .5)['reason'] == 'pose_not_trusted'
+    assert m.map_corridor(pose(.93, .81, -90), ROOM, .5, now_age_s=2.)['reason'] == 'pose_not_trusted'
+    assert m.map_corridor(pose(-1.2, 0., 0.), ROOM, .5)['reason'] == 'outside_survey'
+    assert m.map_corridor(None, ROOM, .5)['state'] == 'unknown'
+
+
+def test_map_turn_hint_points_to_more_room():
+    # facing the top wall with the right wall close on the right: turn left
+    r = m.map_corridor(pose(1.25, .9, 90), ROOM, .5)
+    assert r['state'] == 'blocked' and r['turn_hint'] == 'left'
+
+
+def test_map_fills_camera_unknown_but_camera_wins():
+    unknown = dict(state='unknown', clearance_m=None)
+    room_clear = dict(state='clear', clearance_m=1.2, turn_hint='right')
+    r = m.combine(dict(unknown), dict(unknown, coverage=0.), room_clear)
+    assert r['state'] == 'clear' and r['source'] == 'map'
+    r = m.combine(dict(state='blocked', clearance_m=.3, turn_hint=None), dict(unknown, coverage=0.), room_clear)
+    assert r['state'] == 'blocked' and r['source'] == 'stereo' and r['turn_hint'] == 'right'
+    r = m.combine(dict(unknown), dict(state='blocked', clearance_m=.4, coverage=.5), room_clear)
+    assert r['state'] == 'blocked' and r['source'] == 'wall'
+    r = m.combine(dict(unknown), dict(unknown, coverage=0.), dict(state='blocked', clearance_m=.45))
+    assert r['state'] == 'blocked' and r['source'] == 'map'
