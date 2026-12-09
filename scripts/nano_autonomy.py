@@ -253,12 +253,31 @@ class Rectifier:
 
 
 # ---- behaviour ---------------------------------------------------------------------------
+STOP_MARGIN_M = .4          # a forward pulse never ends nearer than this to the seen clearance
+
+
+def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_distance_m=.5):
+    """Longer forward pulses when it is clearly open ahead.
+
+    base_s just past the check distance, growing with the room beyond it up to max_s, and
+    never longer than it takes (at speed_mps, an upper estimate: the 2026-12-09 run covered
+    ~0.37 m in 2.5 s of pulses) to come within STOP_MARGIN_M of the clearance.
+    Unknown clearance (stereo free floor without a far surface): base_s.
+    """
+    if clearance_m is None or not math.isfinite(clearance_m):
+        return base_s
+    wanted = max(base_s, (clearance_m - check_distance_m) / speed_mps)
+    limit = (clearance_m - STOP_MARGIN_M) / speed_mps
+    return max(0., min(max_s, wanted, limit))
+
+
 class Policy:
     """Stop-and-go decisions. Pure logic: feed it times and observations, read commands."""
 
     def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.12, settle_s=.3,
                  max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.9,
-                 max_turns_without_clear=36):
+                 max_turns_without_clear=36, max_forward_pulse_s=1., forward_speed_mps=.15):
+        self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
         self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
         self.settle, self.max_check_age = settle_s, max_check_age_s
         self.status_timeout, self.image_timeout = status_timeout_s, image_timeout_s
@@ -325,7 +344,8 @@ class Policy:
         if state == 'clear':
             self.turns = 0
             self.counts['forward'] += 1
-            return self._pulse('forward', self.forward_pulse, now, 'clear')
+            return self._pulse('forward', forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
+                                                          self.max_forward_pulse, self.forward_speed), now, 'clear')
         self.counts['blocked' if state == 'blocked' else 'unknown'] += 1
         if self.turns >= self.max_turns:
             return self._end('no_clear_way')
@@ -570,7 +590,9 @@ def main():
         policy.begin(monotonic())
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.01)
-            if policy.command == 'stop' or policy.command == 'forward':
+            if policy.command == 'stop':
+                # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
+                # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
                 run_check()
             command, reason = policy.step(monotonic())
             if args.execute:

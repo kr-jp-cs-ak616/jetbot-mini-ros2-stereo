@@ -217,3 +217,23 @@ def test_map_fills_camera_unknown_but_camera_wins():
     assert r['state'] == 'blocked' and r['source'] == 'wall'
     r = m.combine(dict(unknown), dict(unknown, coverage=0.), dict(state='blocked', clearance_m=.45))
     assert r['state'] == 'blocked' and r['source'] == 'map'
+
+
+def test_forward_pulse_grows_with_clearance_but_keeps_the_margin():
+    assert m.forward_pulse_s(.52) == .25
+    assert m.forward_pulse_s(None) == .25
+    assert abs(m.forward_pulse_s(.6) - 2 / 3) < 1e-9          # (0.6-0.5)/0.15
+    assert m.forward_pulse_s(1.2) == 1.
+    for c in (.51, .55, .6, .7, .9, 1.5):
+        assert c - .15 * m.forward_pulse_s(c) >= m.STOP_MARGIN_M - 1e-9
+
+
+def test_policy_uses_clearance_for_the_pulse_length():
+    p = m.Policy(settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=1.2), .1)
+    assert p.step(.1) == ('forward', 'clear')
+    p.on_status(OK, .9)
+    assert p.step(.9) == ('forward', 'pulse')
+    p.on_status(OK, 1.11)
+    assert p.step(1.11) == ('stop', 'pulse_done')
