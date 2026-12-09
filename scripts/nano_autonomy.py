@@ -181,6 +181,41 @@ def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=WALL_CORRIDOR
     return min(ray_hit((x + k * n[0], y + k * n[1]), d, walls) for k in (-half_width_m, 0., half_width_m))
 
 
+MAP_MAX_TURN_S = 3.          # turning since the last marker fix (~85 deg at 0.5 rad/s)
+POSE_BASE_STD_M, POSE_STD_PER_FORWARD_S = .03, .05
+
+
+def driven_since_fix(pulses, now, since_marker_s):
+    """(forward_s, turn_s) of the pulses issued since the nano's last marker fix."""
+    fix = now - since_marker_s
+    forward = turn = 0.
+    for start, command, seconds in pulses:
+        overlap = max(0., min(start + seconds, now) - max(start, fix))
+        if command == 'forward':
+            forward += overlap
+        elif command in ('left', 'right'):
+            turn += overlap
+    return forward, turn
+
+
+def map_pose(pose_report, pulses, now):
+    """The pose report with a position std that grows with forward driving only.
+
+    nano_localizer grows std_m 0.05 m/s for any motion, turns included, so after a few
+    in-place turns the map was never used (2026-12-09 runs: 154 of 219 decisions
+    pose_not_trusted while the robot mostly turned on the spot). Turning moves the
+    position little but costs heading: past MAP_MAX_TURN_S of turning the pose is not
+    used at all.
+    """
+    p = pose_report or {}
+    if 'x_m' not in p or p.get('since_marker_s') is None:
+        return p
+    forward, turn = driven_since_fix(pulses, now, p['since_marker_s'])
+    if turn > MAP_MAX_TURN_S:
+        return dict(p, std_m=max(p.get('std_m', 1.), 1.))
+    return dict(p, std_m=min(p.get('std_m', 1.), POSE_BASE_STD_M + POSE_STD_PER_FORWARD_S * forward))
+
+
 def map_corridor(pose_report, walls, check_distance_m, now_age_s=0.):
     """'clear'/'blocked' from the room map with a trusted pose, else 'unknown'."""
     p = pose_report or {}
@@ -451,7 +486,7 @@ def main():
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
     walls = [] if str(args.room) == 'none' else json.loads(Path(args.room).read_text())['walls']
-    s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None,
+    s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
              check_ms=[], decision=None)
 
     def record(event, **fields):
@@ -518,6 +553,11 @@ def main():
             s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
             s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
         t0 = monotonic()
+        # The pose as it was when these frames were taken, not after the ~0.3-0.6 s check.
+        pose_now, pose_age = s['pose'], t0 - s.get('pose_time', -1e9)
+        if pose_now and pose_now.get('since_marker_s') is not None:
+            pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
+        pose_now = map_pose(pose_now, s['pulses'], t0)
         color = s['rectifier']('left', to_color(left))
         gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
         disparity = s['checker'].disparity(gray[0], gray[1])
@@ -540,7 +580,7 @@ def main():
             s['wall_error'] = str(error)
         wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
                              offset, args.check_distance)
-        room = map_corridor(s['pose'], s['walls'], args.check_distance, monotonic() - s.get('pose_time', -1e9))
+        room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age)
         result = combine(stereo, wall, room)
         s['check_ms'].append((monotonic() - t0) * 1000)
         # Status messages queue up while a check runs; allow for that time.
@@ -595,6 +635,9 @@ def main():
                 # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
                 run_check()
             command, reason = policy.step(monotonic())
+            if command != 'stop' and reason != 'pulse':
+                s['pulses'].append((monotonic(), command, max(0., policy.until - monotonic())))
+                del s['pulses'][:-200]
             if args.execute:
                 twist = Twist()
                 twist.linear.x, twist.angular.z = twist_values(command)
