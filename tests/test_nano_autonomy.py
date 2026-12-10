@@ -721,9 +721,9 @@ def test_fixed_extinguisher_is_a_closed_obstacle_the_route_to_24_avoids():
     ring = m.obstacle_walls(data)
     assert len(ring) == 8 and ring[0][0] == ring[-1][1]
     assert m.ray_hit((-.6, .77), (1., 0.), ring) == pytest.approx(.32, abs=.01)
-    walls, markers = _room(obstacles=True)
+    walls, markers = _room()
     try:
-        g = m.GoalPlanner(walls, markers['24'])
+        g = m.GoalPlanner(walls + ring, markers['24'])
         path, miss = g.plan((-1.129, .094))
         assert miss < .05
         assert min(math.hypot(x + .18, y - .77) for x, y in path) > .25
