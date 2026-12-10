@@ -613,6 +613,13 @@ def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_dist
 # 3-cell pack: stop on a 2 s average below min_battery_v (10.7 V, 3.57 V a cell), at once
 # below 10.5 V. The single reading sags 0.1-0.2 V under motor load.
 BATTERY_AVERAGE_S, BATTERY_HARD_STOP_V = 2., 10.5
+# --continuous: the check runs in a thread on the newest pair while a forward pulse goes on;
+# a fresh 'clear' view taken during the pulse extends it, at most CONTINUOUS_EXTEND_S ahead,
+# so the robot stops within that time when views stop coming. Turns stay stop-and-look
+# (2026-12-10 06:26: a pair blurred by a turn gave a false stereo block).
+CONTINUOUS_EXTEND_S = .8
+CONTINUOUS_MAX_AGE_S = .8   # a view older than this extends nothing
+CONTINUOUS_STOP_M = .3      # keep this much of the seen clearance in front at the extension's end
 REVERSE_BELOW_M = .35       # blocked nearer than this right after a forward pulse: back up
 REVERSE_M, MAX_REVERSES = .08, 2
 
@@ -626,8 +633,9 @@ class Policy:
     def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.35, settle_s=.3,
                  max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.7,
                  max_turns_without_clear=13, max_forward_pulse_s=1., forward_speed_mps=.15,
-                 turn_settle_s=.2):
+                 turn_settle_s=.2, continuous=False):
         self.turn_settle = turn_settle_s
+        self.continuous, self.pulse_start, self.extended_by = continuous, -math.inf, -math.inf
         self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
         self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
         self.settle, self.max_check_age = settle_s, max_check_age_s
@@ -699,11 +707,22 @@ class Policy:
         if self.command != 'stop':
             if now < self.until:
                 # A pair taken during the pulse may stop a forward move, never start one.
-                if (self.command == 'forward' and self.check_time > self.until - self.forward_pulse
+                taken_in_pulse = self.check_time > (self.pulse_start if self.continuous
+                                                    else self.until - self.forward_pulse)
+                if (self.command == 'forward' and taken_in_pulse
                         and self.check and self.check['state'] == 'blocked'):
                     self.last_forward_s -= self.until - now      # only what was driven
                     self.command, self.stopped_at = 'stop', now
                     return 'stop', 'blocked_while_moving'
+                if (self.continuous and self.command == 'forward' and taken_in_pulse and self.check
+                        and self.check_time > self.extended_by):
+                    self.extended_by = self.check_time
+                    seconds = self._continue_s(now)
+                    if seconds is not None and now + seconds > self.until:
+                        self.until = now + seconds
+                        self.last_forward_s = self.until - self.pulse_start
+                        self.counts['continued'] = self.counts.get('continued', 0) + 1
+                        return self.command, 'continued'
                 return self.command, 'pulse'
             self.command, self.stopped_at = 'stop', now
             return 'stop', 'pulse_done'
@@ -761,6 +780,23 @@ class Policy:
         self.counts[self.turn_dir] += 1
         return self._pulse(self.turn_dir, self.turn_pulse, now, state)
 
+    def _continue_s(self, now):
+        """Seconds more of forward motion a view taken during the pulse allows, or None."""
+        c, age = self.check, now - self.check_time
+        goal = c.get('goal')
+        if c['state'] != 'clear' or age > CONTINUOUS_MAX_AGE_S:
+            return None
+        if goal is not None and goal[0] != 'forward':
+            return None                       # a turn is due: finish the pulse, stop, look, turn
+        moved = self.forward_speed * age      # driven since the pair was taken
+        room = [(c.get('clearance_m') or 1.) - CONTINUOUS_STOP_M]
+        if c.get('path_forward_m') is not None:
+            room.append(c['path_forward_m'])
+        if goal is not None:
+            room.append(goal[1])
+        seconds = min(CONTINUOUS_EXTEND_S, (min(room) - moved) / self.forward_speed)
+        return seconds if seconds >= .1 else None
+
     def _battery_average(self, now, battery):
         """Mean over BATTERY_AVERAGE_S: motor load dips the reading for a moment."""
         if not self.battery_samples or self.battery_samples[-1][0] != self.status_time:
@@ -772,6 +808,7 @@ class Policy:
     def _pulse(self, command, seconds, now, reason):
         if command == 'forward':
             self.last_forward_s, self.reverses = seconds, 0
+            self.pulse_start = now
         elif command in ('left', 'right'):
             self.last_forward_s = 0.          # turned: the stretch behind is no longer straight back
         self.command, self.until = command, now + seconds
@@ -855,6 +892,8 @@ def main():
                         help="'x,y,yaw_deg' where the robot was put by hand: stands in for a marker fix from "
                              "before the run (std %.1f m + %.1f/m, at most %.1f m driven) until a new fix"
                              % (HINT_STD_M, HINT_STD_PER_M, HINT_BUDGET_M))
+    parser.add_argument('--continuous', action='store_true',
+                        help='check in a thread while driving; clear views extend forward pulses')
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
     parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
     parser.add_argument('--replay-limit', type=int, default=1000)
@@ -872,7 +911,10 @@ def main():
     from std_msgs.msg import String
     from std_srvs.srv import SetBool
 
-    policy = Policy(args.duration, args.forward_pulse, args.turn_pulse, args.settle, min_battery_v=args.min_battery)
+    policy = Policy(args.duration, args.forward_pulse, args.turn_pulse, args.settle, min_battery_v=args.min_battery,
+                    continuous=args.continuous)
+    import threading
+    policy_lock = threading.Lock()
     rclpy.init()
     node = rclpy.create_node('nano_autonomy')
     cmd_pub = node.create_publisher(Twist, '/cmd_vel', 1)
@@ -983,7 +1025,13 @@ def main():
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
              check_ms=[], decision=None, blocked_saved=0)
 
+    record_lock = threading.Lock()
+
     def record(event, **fields):
+        with record_lock:
+            _record(event, **fields)
+
+    def _record(event, **fields):
         line = json.dumps(dict(time_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
                                event=event, **fields), ensure_ascii=False)
         log.write(line + '\n')
@@ -1107,7 +1155,8 @@ def main():
         policy.max_check_age = .5 + 1.5 * s['check_ms'][-1] / 1000
         del s['check_ms'][:-50]
         # Capture time on this clock: arrival of the later frame of the pair.
-        policy.on_check(result, min(ml, mr))
+        with policy_lock:
+            policy.on_check(result, min(ml, mr))
         s['result'] = result
         if result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES:
             # Keep the pair so a blocked view can be checked later (scripts/annotate_check.py);
@@ -1147,6 +1196,7 @@ def main():
     record('start', execute=args.execute, duration_s=args.duration, check_distance_m=args.check_distance)
     reason, last_report = 'not_started', 0.
     enabled = False
+    worker_stop = threading.Event()
     try:
         end = monotonic() + 8
         while monotonic() < end and (policy.status is None or len(s['frames']) < 2):
@@ -1159,6 +1209,20 @@ def main():
             call_enable(True)
             enabled = True
         policy.begin(monotonic())
+        if args.continuous:
+            def check_worker():
+                # OpenCV releases the GIL: the main loop keeps spinning and refreshing /cmd_vel.
+                while not worker_stop.is_set() and not policy.ended:
+                    before = s['last']
+                    try:
+                        run_check()
+                    except Exception as error:      # never leave the robot driving on a dead check
+                        record('check_error', error=repr(error))
+                        with policy_lock:
+                            policy._end('check_error')
+                    if s['last'] == before:
+                        worker_stop.wait(.01)
+            threading.Thread(target=check_worker, daemon=True).start()
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.01)
             # spin_once runs one callback; after a long check images, status and pose have
@@ -1166,7 +1230,7 @@ def main():
             # goal runs ended status_stale). Drain what is waiting.
             for _ in range(20):
                 rclpy.spin_once(node, timeout_sec=0.)
-            if policy.command == 'stop':
+            if policy.command == 'stop' and not args.continuous:
                 # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
                 # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
                 run_check()
@@ -1175,10 +1239,14 @@ def main():
                 # the stale checks judge the sources, not the check's length.
                 for _ in range(40):
                     rclpy.spin_once(node, timeout_sec=0.)
-            command, reason = policy.step(monotonic())
-            if command != 'stop' and reason != 'pulse':
+            with policy_lock:
+                command, reason = policy.step(monotonic())
+            if command != 'stop' and reason not in ('pulse', 'continued'):
                 s['pulses'].append((monotonic(), command, max(0., policy.until - monotonic())))
                 del s['pulses'][:-200]
+            elif reason == 'continued' and s['pulses']:
+                start, kind, _ = s['pulses'][-1]       # the forward pulse just got longer
+                s['pulses'][-1] = (start, kind, max(0., policy.until - start))
             if args.execute:
                 twist = Twist()
                 twist.linear.x, twist.angular.z = twist_values(command)
@@ -1208,6 +1276,7 @@ def main():
     except Exception as error:
         reason = 'error %s' % error
     finally:
+        worker_stop.set()
         try:
             cmd_pub.publish(Twist())
             if enabled:
