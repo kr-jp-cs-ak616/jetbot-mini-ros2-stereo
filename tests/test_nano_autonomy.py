@@ -597,3 +597,25 @@ def test_marker_to_look_at_on_the_hint_route():
         assert m.marker_to_look_at((-.6, 1.6, -math.pi / 2), {'23': markers['23']}, walls) is None
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_pose_limit_is_looser_near_the_goal():
+    """06:25 run: 0.2-0.3 m from the viewpoint, std 0.11-0.13 m caused full search turns."""
+    goal = (-1.2265, -.055)
+    near = dict(x_m=-1.078, y_m=.094, yaw_deg=-128., std_m=.112, source='imu')
+    assert m.pose_std_limit(near, goal) == m.NEAR_GOAL_MAX_STD_M
+    assert m.pose_trusted(near, 0., m.pose_std_limit(near, goal))
+    assert m.map_corridor(near, ROOM, .5, 0., m.pose_std_limit(near, goal))['reason'] != 'pose_not_trusted'
+    far = dict(near, x_m=-.6, y_m=.9)
+    assert m.pose_std_limit(far, goal) == m.MAP_MAX_STD_M
+    assert not m.pose_trusted(far, 0., m.pose_std_limit(far, goal))
+    assert not m.pose_trusted(dict(near, std_m=.2), 0., m.pose_std_limit(near, goal))
+    assert m.pose_std_limit(near, None) == m.MAP_MAX_STD_M
+
+
+def test_goal_timeout_ends_with_its_own_reason():
+    """06:26 run: a goal skipped on timeout was logged as goal_reached."""
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=1., goal=('end', 'goal_skipped_timeout')), .1)
+    assert p.step(.1) == ('stop', 'goal_skipped_timeout')
