@@ -407,5 +407,16 @@
    1.4,
    2.3
   ]
- ]
+ ],
+ "obstacles": {
+  "extinguishers": [
+   {
+    "name": "extinguisher-1",
+    "x_m": -0.18,
+    "y_m": 0.77,
+    "radius_m": 0.1,
+    "note": "2026-12-10 estimate from 14 stereo blocks (m24 run, pose std <= 0.05 m) and m23c hint-run blocks; correct by hand if needed"
+   }
+  ]
+ }
 }
