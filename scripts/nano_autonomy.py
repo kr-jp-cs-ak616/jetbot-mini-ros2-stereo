@@ -238,6 +238,7 @@ HINT_STD_PER_M = .1         # ... growing with the distance driven on it (IMU ru
                             # median ~4 cm, straight stretches up to 18 cm)
 HINT_BUDGET_M = 2.          # at most this far on the hint; then search for a marker and stop
 SPENT_STD_M = 1.
+STALE_FIX_S = 120.          # a fix older than this at the start of a run is not used (search first)
 
 
 class HintPose:
@@ -375,6 +376,10 @@ def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
         # in this run (HintPose).
         if hint is not None:
             return hint(p)
+        if now - p['since_marker_s'] < started_at - STALE_FIX_S:
+            # 17:22 m22 run started on a 10-min-old fix carried through many turns; marker 25
+            # then put the robot ~0.45 m east of it. Look for a marker before using the map.
+            return dict(p, std_m=max(p.get('std_m', 1.), SPENT_STD_M), source='stale')
         return p
     forward, turn = driven_since_fix(pulses, now, p['since_marker_s'])
     if turn > MAP_MAX_TURN_S:

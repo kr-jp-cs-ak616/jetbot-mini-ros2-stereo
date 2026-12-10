@@ -326,7 +326,7 @@ def main():
     json_pub = node.create_publisher(String, '/nano/pose_json', 10)
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
-    state = dict(info=None, last_detect=0., last_status=None, windows={}, up=None, imu_seen=False)
+    state = dict(info=None, last_detect=0., last_status=None, windows={}, up=None, imu_seen=False, rejects={})
 
     def record(event, **fields):
         line = json.dumps(dict(time_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
@@ -335,6 +335,14 @@ def main():
         log.flush()
         if event != 'pose':
             print(line, flush=True)
+
+    def reject(marker_id, why, now, **fields):
+        """Why a seen marker gave no fix, at most once per 2 s per marker and reason
+        (2026-12-10 17:22: marker 25 was in view at 1.3 m and no fix came, reason unknown)."""
+        key = (marker_id, why.split('_')[0])
+        if now - state['rejects'].get(key, -1e9) >= 2.:
+            state['rejects'][key] = now
+            record('marker_reject', marker_id=marker_id, reason=why, **fields)
 
     def on_info(message):
         if message.distortion_model == 'plumb_bob' and min(message.k[0], message.k[4]) > 0:
@@ -345,6 +353,7 @@ def main():
         pixels = quad.reshape(4, 2).astype(np.float64)
         h, w = gray.shape
         if pixels.min() < 5 or pixels[:, 0].max() > w - 6 or pixels[:, 1].max() > h - 6:
+            state['why'] = 'at_image_edge'
             return None
         half = side / 2
         target = np.array([[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]])
@@ -360,11 +369,13 @@ def main():
         previous_yaw = tracker.pose[2] if tracker.pose is not None else None
         chosen = choose_solution(candidates, markers[marker_id], previous_yaw)
         if chosen is None or chosen[0] > 2:
+            state['why'] = 'ambiguous_flip' if chosen is None else 'reprojection_%.1fpx' % chosen[0]
             return None
         _, rvec, tvec, _ = chosen
         tvec = tvec.reshape(3, 1)
         rng = float(np.linalg.norm(tvec))
         if rng > args.max_marker_range:
+            state['why'] = 'too_far_%.2fm' % rng
             return None
         return dict(corners_px=pixels.tolist(), center_optical_m=tvec.ravel().tolist(),
                     rotation_vector_rad=np.asarray(rvec).ravel().tolist(), range_m=rng)
@@ -399,6 +410,8 @@ def main():
                 obs = observe(gray, k, d, marker_id, quad)
                 if obs is not None:
                     state['windows'].setdefault(marker_id, deque()).append((now, obs))
+                else:
+                    reject(marker_id, state.pop('why', 'unknown'), now)
         best = None
         for marker_id, window in list(state['windows'].items()):
             while window and now - window[0][0] > args.window:
@@ -406,7 +419,10 @@ def main():
             if not window:
                 del state['windows'][marker_id]
                 continue
-            fix, _ = stable_fix([o for _, o in window], markers[marker_id])
+            fix, why = stable_fix([o for _, o in window], markers[marker_id])
+            if fix is None and why != 'too_few_observations':
+                reject(marker_id, why, now, samples=len(window),
+                       range_m=round(float(np.median([o['range_m'] for _, o in window])), 3))
             if fix is not None and (best is None or fix['range_m'] < best[1]['range_m']):
                 best = (marker_id, fix)
         if best is not None:

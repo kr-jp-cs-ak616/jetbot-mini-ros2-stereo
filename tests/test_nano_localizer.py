@@ -177,3 +177,9 @@ def test_std_grows_with_driving_not_with_turns():
     assert .06 <= t.std() - turned + t.base_std <= .10
     t.fix(23, dict(x=0., y=0., yaw=0.), 9.)
     assert t.std() == t.base_std
+
+
+def test_localizer_logs_why_a_seen_marker_gave_no_fix():
+    src = (ROOT / 'scripts/nano_localizer.py').read_text()
+    for reason in ("'at_image_edge'", "'ambiguous_flip'", "'too_far_%.2fm'", "'marker_reject'"):
+        assert reason in src
