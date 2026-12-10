@@ -736,3 +736,17 @@ def test_map_pose_std_matches_the_refix_errors_seen_on_2026_12_10():
     pose = dict(x_m=0., y_m=0., yaw_deg=0., source='imu', since_marker_s=5., std_m=.3)
     p = m.map_pose(pose, [(96., 'forward', 1.), (98., 'forward', 1.)], 100.)
     assert .06 <= p['std_m'] <= m.MAP_MAX_STD_M
+
+
+def test_open_floor_allows_a_looser_pose_but_narrow_corridors_do_not():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['22'])
+        open_floor = dict(x_m=-.977, y_m=.375)       # 0.53 m from the nearest wall
+        corridor = dict(x_m=-.481, y_m=.697)          # 0.22 m from the partition
+        assert m.pose_std_limit(open_floor, g.goal, walls) > .18
+        assert m.pose_std_limit(corridor, g.goal, walls) == m.MAP_MAX_STD_M
+        assert m.pose_std_limit(open_floor, g.goal) == m.MAP_MAX_STD_M     # no walls given
+        assert m.nearest_wall_m((0., 0.), [[[1., -1.], [1., 1.]]]) == pytest.approx(1.)
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
