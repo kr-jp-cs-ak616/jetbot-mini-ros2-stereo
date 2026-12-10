@@ -72,3 +72,66 @@ def test_ambiguous_marker_solution_follows_the_tracked_yaw():
     clear = [(.3, good['rotation_vector_rad'], good['center_optical_m']),
              (1.5, flip['rotation_vector_rad'], flip['center_optical_m'])]
     assert m.choose_solution(clear, anchor)[3][:2] == pytest.approx((.99, .41), abs=1e-6)
+
+
+def test_vertical_rate_follows_tilted_and_upside_down_mounting():
+    up = m.update_up(None, (1.02, -.55, 9.82))                  # BNO055 as mounted, ~6 deg tilt
+    w = math.radians(90)
+    gyro = tuple(w * u for u in up)                             # turning 90 deg/s about the vertical
+    assert m.vertical_rate(gyro, up) == pytest.approx(w)
+    down = m.update_up(None, (0., 0., -9.8))                    # board upside down
+    assert m.vertical_rate((0., 0., -w), down) == pytest.approx(w)
+    assert m.update_up(up, (0., 0., 30.)) == up                 # a bump does not move the vertical
+
+
+def test_imu_turns_the_heading_and_motor_gives_only_speed():
+    t = m.PoseTracker(RATES)
+    t.fix(24, dict(x=0., y=0., yaw=0.), now=0.)
+    t.set_motion('left')
+    w = math.radians(45)                                        # real turn slower than the 90 deg/s rate
+    now = 0.
+    for _ in range(101):
+        t.imu_rate(w, now)
+        t.advance(.02, now)
+        now += .02
+    assert math.degrees(t.pose[2]) == pytest.approx(90., abs=1.)
+    assert t.pose[:2] == pytest.approx((0., 0.))
+    assert t.report(now)['source'] == 'imu' and t.report(now)['imu']
+    t.set_motion('forward')
+    t.advance(.2, now)
+    assert t.pose[:2] == pytest.approx((0., .02), abs=1e-3)
+    assert t.report(now + 1.)['imu'] is False                   # IMU stale: motor turn rates again
+    t.set_motion('left')
+    t.advance(.1, now + 1.)
+    assert math.degrees(t.pose[2]) == pytest.approx(99., abs=1.)
+
+
+def test_gyro_bias_is_learned_while_stopped_and_not_from_real_turns():
+    t = m.PoseTracker(RATES)
+    t.fix(24, dict(x=0., y=0., yaw=0.), now=0.)
+    bias = math.radians(.3)
+    now = 0.
+    for _ in range(3000):                                        # 60 s still at 50 Hz
+        t.imu_rate(bias, now)
+        now += .02
+    assert math.degrees(t.gyro_bias) == pytest.approx(.3, abs=.01)
+    assert abs(math.degrees(t.pose[2])) < 3.                    # drift held to the learning transient
+    yaw = t.pose[2]
+    for _ in range(50):                                          # pushed by hand: 30 deg/s while stopped
+        t.imu_rate(math.radians(30) + bias, now)
+        now += .02
+    assert math.degrees(t.pose[2] - yaw) == pytest.approx(30., abs=.5)
+    assert math.degrees(t.gyro_bias) == pytest.approx(.3, abs=.01)
+
+
+def test_bno055_block_decoding():
+    spec2 = importlib.util.spec_from_file_location('nano_imu', ROOT / 'scripts/nano_imu.py')
+    imu = importlib.util.module_from_spec(spec2)
+    spec2.loader.exec_module(imu)
+    import struct
+    words = [102, -55, 982, 0, 0, 0, 16 * 90, 0, -16, 0, 0, 0, 16384, 0, 0, 0] + [0] * 6
+    r = imu.decode(struct.pack('<22h', *words))
+    assert r['accel'] == pytest.approx((1.02, -.55, 9.82))
+    assert r['gyro'] == pytest.approx((math.radians(90), 0., math.radians(-1)))
+    assert r['quat'] == pytest.approx((0., 0., 0., 1.))
+    assert imu.DATA_LEN == 44
