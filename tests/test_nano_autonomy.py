@@ -798,6 +798,24 @@ def test_map_wall_end_nearer_than_the_seen_floor_line_blocks():
         r = m.combine(stereo, dict(state='clear', clearance_m=wall_m),
                       dict(state='blocked', clearance_m=map_m))
         assert (r['state'], r['source']) == ('blocked', 'map')
-    # map about as far as the floor line: the camera's line stays in charge
-    r = m.combine(stereo, dict(state='clear', clearance_m=.59), dict(state='blocked', clearance_m=.58))
-    assert (r['state'], r['source']) == ('clear', 'wall')
+    # the camera never clears a map block, whatever it sees
+    for wall in (dict(state='clear', clearance_m=.59), dict(state='unknown', clearance_m=None)):
+        for st in ('clear', 'unknown'):
+            r = m.combine(dict(stereo, state=st), wall, dict(state='blocked', clearance_m=.3))
+            assert (r['state'], r['source']) == ('blocked', 'map')
+    # a nearer camera block keeps its own distance
+    r = m.combine(stereo, dict(state='blocked', clearance_m=.2), dict(state='blocked', clearance_m=.4))
+    assert (r['state'], r['source'], r['clearance_m']) == ('blocked', 'wall', .2)
+
+
+def test_partition_end_approach_from_the_north_is_blocked_by_the_map():
+    """m22e: heading south past the partition's east end (0.48, 0.45)."""
+    walls = m.load_room(ROOT / 'docker/nano_autonomy/room_walls.json')
+    for x, y, yaw in ((.472, .76, -67.4), (.6, .687, -100.7), (.579, .563, -98.), (.561, .445, -100.6)):
+        pose = dict(x_m=x, y_m=y, yaw_deg=yaw, std_m=.05, source='imu', since_marker_s=5.)
+        room = m.map_corridor(pose, walls, .5)
+        r = m.combine(dict(state='unknown', clearance_m=None, turn_hint=None),
+                      dict(state='clear', clearance_m=.8), room)
+        assert r['state'] == 'blocked', (x, y, room)
+        if (x, y) != (.472, .76):      # heading south-east, clear of the end on the route corridor
+            assert m.path_forward(r, ('forward', 1., .5), .04)['state'] == 'blocked', (x, y, room)
