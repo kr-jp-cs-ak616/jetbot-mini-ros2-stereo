@@ -211,8 +211,9 @@ def driven_since_fix(pulses, now, since_marker_s):
 
 
 HINT_STD_M = .2             # a hand-placed pose hint (--pose-hint) starts with this std
-HINT_STD_PER_M = .2         # ... growing with the distance driven on it
-HINT_BUDGET_M = 1.          # at most this far on the hint; then search for a marker and stop
+HINT_STD_PER_M = .1         # ... growing with the distance driven on it (IMU runs: re-fix corrections
+                            # median ~4 cm, straight stretches up to 18 cm)
+HINT_BUDGET_M = 2.          # at most this far on the hint; then search for a marker and stop
 SPENT_STD_M = 1.
 
 
@@ -251,6 +252,33 @@ class HintPose:
         if self.travel > self.budget:
             return dict(out, std_m=SPENT_STD_M, source='hint_spent')
         return dict(out, std_m=round(HINT_STD_M + HINT_STD_PER_M * self.travel, 3))
+
+
+LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2., 55., 15., .3
+
+
+def marker_to_look_at(pose, markers, walls):
+    """(marker id, heading error deg) of the nearest marker the camera could read from pose
+    (within LOOK_MAX_M, within LOOK_MAX_OFF_NORMAL_DEG of its normal, no surveyed wall in
+    between), else None. On the hint the route to marker 23 arrives with the marker to the
+    side, so it never came into view (simulated 2026-12-10); turning to it gets a fix."""
+    x, y, yaw = pose
+    best = None
+    for mid, mk in markers.items():
+        dx, dy = mk['x_m'] - x, mk['y_m'] - y
+        dist = math.hypot(dx, dy)
+        if not .2 < dist <= LOOK_MAX_M:
+            continue
+        normal = math.radians(mk['normal_yaw_deg'])
+        off = math.degrees(math.acos(max(-1., min(1., (-dx * math.cos(normal) - dy * math.sin(normal)) / dist))))
+        # the marker sits on a wall (two wall copies ~3 cm apart there): stop the ray short of it
+        if off > LOOK_MAX_OFF_NORMAL_DEG or ray_hit((x, y), (dx / dist, dy / dist), walls) < dist - .08:
+            continue
+        bearing = math.atan2(dy, dx)
+        err = math.degrees(math.atan2(math.sin(bearing - yaw), math.cos(bearing - yaw)))
+        if best is None or dist < best[2]:
+            best = (int(mid), err, dist)
+    return None if best is None else best[:2]
 
 
 def pose_trusted(p, age_s=0.):
@@ -844,6 +872,7 @@ def main():
         [('marker', args.goal_marker)] if args.goal_marker is not None else [])
     patrol = dict(index=0, laps=0, since=None, snapshot=None)
     hint_pose = HintPose(args.pose_hint) if args.pose_hint else None
+    hint_look = {}
     photo_dir = args.log.parent / ('patrol-' + args.log.stem.split('-', 1)[-1])
 
     def goal_target():
@@ -891,6 +920,16 @@ def main():
             if next_goal(pose, 'skipped_timeout'):
                 return ('done', None)
             patrol['since'] = now
+        if p.get('source') == 'hint':
+            # On the hint: turn to a marker the camera could read, once per LOOK_AGAIN_M.
+            look = marker_to_look_at(pose, markers, s['walls'])
+            spot = hint_look.get('spot')
+            if look and (spot is None or math.hypot(pose[0] - spot[0], pose[1] - spot[1]) > LOOK_AGAIN_M):
+                if abs(look[1]) > LOOK_FACING_DEG:
+                    return ('turn', 'left' if look[1] > 0 else 'right',
+                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)))
+                hint_look['spot'] = pose[:2]
+                record('hint_look', marker=look[0], pose=[round(v, 3) for v in pose[:2]])
         kind, value = goals[patrol['index']]
         target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
         advice = planner.advise(pose)
