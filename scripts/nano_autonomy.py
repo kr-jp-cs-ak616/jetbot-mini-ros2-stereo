@@ -917,7 +917,14 @@ def main():
                     continuous=args.continuous)
     import threading
     policy_lock = threading.Lock()
-    rclpy.init()
+    try:
+        # Keep the context alive on Ctrl+C / SIGINT so the finally block can still send a
+        # zero /cmd_vel and disable the motors (with rclpy's handler both failed:
+        # "publisher's context is invalid", 2026-12-10 16:11 stop test).
+        from rclpy.signals import SignalHandlerOptions
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    except (ImportError, TypeError):
+        rclpy.init()
     node = rclpy.create_node('nano_autonomy')
     cmd_pub = node.create_publisher(Twist, '/cmd_vel', 1)
     status_pub = node.create_publisher(String, '/nano/autonomy_status', 10)

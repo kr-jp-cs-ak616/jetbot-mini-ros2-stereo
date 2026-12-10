@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Laptop: run the nano's autonomy yourself (guide: docs/nano-self-run.md).
+#   ./nano_drive.sh connect                 SSH connection (asks the Nano password once)
+#   ./nano_drive.sh start                   after power-on: driver, cameras, IMU, localizer
+#   ./nano_drive.sh status                  battery, motors, pose
+#   ./nano_drive.sh dry  24 [options]       decisions only, motors stay off (20 s)
+#   ./nano_drive.sh go   24 [options]       drive to marker 24's viewpoint (max 180 s)
+#   ./nano_drive.sh go   m24,m25,m22,m23    patrol in that order
+#   ./nano_drive.sh stop                    emergency stop: end autonomy, motors off
+#   ./nano_drive.sh logs                    copy the Nano's run logs and photos to captures/nano-logs/
+# Options go to nano_autonomy.py, e.g. --continuous, --duration 120, --pose-hint=0.2,1.85,180
+# Ctrl+C during dry/go also stops the robot.
+set -euo pipefail
+target="${JETBOT_SSH_TARGET:-ros2}"
+control="${JETBOT_SSH_CONTROL_PATH:-/tmp/jetbot-small-area}"
+project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+ssh_options=(-o "ControlPath=$control" -o ConnectTimeout=10)
+container=jetbot-mini-ros2
+ros='source /opt/ros/humble/setup.bash; export ROS_DOMAIN_ID=16'
+
+nano() { ssh "${ssh_options[@]}" "$target" "$@"; }
+in_container() { nano "docker exec $container bash -c '$1'"; }
+need_connection() {
+    ssh "${ssh_options[@]}" -O check "$target" 2>/dev/null || {
+        echo 'Nano 연결이 없습니다. 먼저: ./nano_drive.sh connect' >&2; exit 1; }
+}
+stop_robot() {
+    nano "docker exec $container pkill -INT -f nano_autonomy.py; sleep 2; ~/jetbot_ros2/jetbotctl halt" >/dev/null 2>&1 || true
+    echo '정지: 자율주행 종료, 모터 정지 명령 보냄.'
+}
+goal_args() {
+    if [[ "$1" =~ ^[0-9]+$ ]]; then echo "--goal-marker $1"; else echo "--patrol $1"; fi
+}
+run_autonomy() {   # $1 dry|go, $2 goal, rest options
+    local mode="$1" goal="${2:?목표를 주세요: 예) 24 또는 m24,m25}"; shift 2
+    local log="/tmp/jetbot-home/nano_autonomy_logs/autonomy-$mode-$(date +%Y%m%d-%H%M%S).jsonl"
+    local extra=(--duration 20)
+    [[ "$mode" == go ]] && extra=(--execute --duration 180)
+    trap 'echo; stop_robot; exit 130' INT TERM
+    echo "로그: Nano $log"
+    nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") ${extra[*]} $* --log $log" \
+        2> >(grep -v 'sequence size' >&2) | python3 -u -c '
+import json, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_IGN)     # Ctrl+C is for the robot, not this printer
+for line in sys.stdin:
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    t = e.get("time_utc", "")[11:19]
+    if e.get("event") == "decision" and e.get("reason") != "pulse_done":
+        p = e.get("pose_used") or {}
+        print(t, e["command"], e["reason"], "| 앞:", e.get("corridor"), e.get("source"),
+              "| 위치:", p.get("x_m"), p.get("y_m"), p.get("source"), "| 배터리:", round(e.get("battery_v") or 0, 2))
+    elif e.get("event") in ("start", "stop", "goal_reached", "goal_skipped_timeout", "goal_skipped", "check_error"):
+        print(t, e["event"], {k: v for k, v in e.items() if k not in ("time_utc", "event", "pose")})
+'
+    trap - INT TERM
+}
+
+case "${1:-help}" in
+connect)
+    ssh -M -S "$control" -o ControlPersist=3600 -fnNT "$target" && echo '연결됨 (1시간 유지).'
+    ;;
+start)
+    need_connection
+    nano "~/jetbot_ros2/jetbotctl start" >/dev/null
+    sleep 5
+    JETBOT_SSH_CONTROL_PATH="$control" bash "$project/ros_cameras.sh" start 2>&1 | tail -1
+    for service in nano_imu nano_localizer; do
+        if nano "docker exec $container pgrep -f $service.py" >/dev/null; then
+            echo "$service: 이미 실행 중"
+        else
+            nano "docker exec -d $container bash /config/$service/run.sh" && echo "$service: 시작"
+            sleep 3
+        fi
+    done
+    sleep 5
+    "$0" status
+    ;;
+status)
+    need_connection
+    in_container "$ros; timeout 6 ros2 topic echo --once /jetbot/status 2>/dev/null | head -1 | cut -c1-200; timeout 6 ros2 topic echo --once /nano/pose_json 2>/dev/null | head -1 | cut -c1-200" \
+        || echo '드라이버가 꺼져 있습니다: ./nano_drive.sh start'
+    ;;
+dry|go)
+    need_connection
+    mode="$1"; shift
+    run_autonomy "$mode" "$@"
+    ;;
+stop)
+    need_connection
+    stop_robot
+    ;;
+logs)
+    need_connection
+    mkdir -p "$project/captures/nano-logs"
+    nano "docker exec $container tar -C /tmp/jetbot-home -cf - nano_autonomy_logs" | tar -C "$project/captures/nano-logs" -xf -
+    echo "복사됨: $project/captures/nano-logs/nano_autonomy_logs"
+    ;;
+*)
+    sed -n 2,12p "$0" | sed 's/^# \{0,1\}//'
+    ;;
+esac
