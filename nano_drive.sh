@@ -75,6 +75,12 @@ start)
             sleep 3
         fi
     done
+    if nano 'pgrep -f nano_camera_watchdog.sh' >/dev/null; then
+        echo 'camera watchdog: 이미 실행 중'
+    elif nano 'test -x ~/jetbot_camera_watchdog/nano_camera_watchdog.sh'; then
+        nano 'nohup ~/jetbot_camera_watchdog/nano_camera_watchdog.sh >> ~/jetbot_camera_watchdog/watchdog.log 2>&1 < /dev/null &' \
+            && echo 'camera watchdog: 시작 (카메라가 멈추면 자동 재시작)'
+    fi
     sleep 5
     "$0" status
     ;;
