@@ -97,3 +97,79 @@ def test_tilted_camera_floor_is_not_an_obstacle(true_pitch, assumed_pitch):
     blocked = classify(g, render(g, wall_m=.5, pitch_deg=true_pitch), pitch_deg=assumed_pitch)
     assert blocked['state'] == 'blocked'
     assert blocked['clearance_m'] == pytest.approx(.5, abs=.05)
+
+
+def render_box(g, disparity, depth_m, top_m, half_width_m=.04, bottom_m=0., pitch_deg=0.):
+    """Paint a box face at depth_m (level frame), bottom_m..top_m above the floor, centred on
+    the robot corridor, into a half-resolution disparity map."""
+    scale = m.SCALE
+    h, w = disparity.shape
+    rows, cols = np.indices((h, w))
+    rays = np.stack(((cols - g['cx'] * scale) / (g['fx'] * scale),
+                     (rows - g['cy'] * scale) / (g['fy'] * scale), np.ones((h, w))), axis=-1)
+    physical = m.level_points((rays @ g['rotation']).reshape(-1, 3), pitch_deg).reshape(h, w, 3)
+    t = depth_m / physical[..., 2]
+    x, height = physical[..., 0] * t - g['baseline'] / 2, HEIGHT - physical[..., 1] * t
+    face = (np.abs(x) <= half_width_m) & (height >= bottom_m) & (height <= top_m)
+    out = disparity.copy()
+    out[face] = g['fx'] * scale * g['baseline'] / t[face]
+    return out
+
+
+def filtered(g, disparity, pitch_deg=0., info=None):
+    return m.ground_connected(disparity, g, HEIGHT, pitch_deg, info=info)
+
+
+def test_box_standing_on_the_floor_still_blocks():
+    g = geometry()
+    disparity = render_box(g, render(g), .45, .08)
+    result = classify(g, filtered(g, disparity))
+    assert result['state'] == 'blocked'
+    assert result['clearance_m'] == pytest.approx(.45, abs=.04)
+
+
+def test_floating_false_match_does_not_block():
+    """2026-12-10: a fire extinguisher ~2 m away matched as 0.48 m, 5-20 cm up, with no
+    pixels reaching the floor line for 0.48 m."""
+    g = geometry()
+    disparity = render_box(g, render(g), .48, .20, bottom_m=.10)
+    assert classify(g, disparity)['state'] == 'blocked'       # what the old check said
+    info = []
+    result = classify(g, filtered(g, disparity, info=info))
+    assert result['state'] == 'clear'
+    blob = max(info, key=lambda b: b['pixels'])
+    assert not blob['grounded'] and blob['bottom_row'] < blob['floor_row'] - 5
+
+
+def test_box_floating_a_little_above_the_floor_is_kept():
+    """SGBM often loses the bottom few cm of a real object; within the tolerance it still counts."""
+    g = geometry()
+    disparity = render_box(g, render(g), .45, .12, bottom_m=.04)
+    assert classify(g, filtered(g, disparity))['state'] == 'blocked'
+
+
+def test_ground_connected_with_camera_pitch():
+    g = geometry()
+    floor = render(g, pitch_deg=3.)
+    box = render_box(g, floor, .45, .08, pitch_deg=3.)
+    assert classify(g, filtered(g, box, 3.), pitch_deg=3.)['state'] == 'blocked'
+    floating = render_box(g, floor, .48, .2, bottom_m=.1, pitch_deg=3.)
+    assert classify(g, filtered(g, floating, 3.), pitch_deg=3.)['state'] == 'clear'
+
+
+def test_left_right_check_keeps_consistent_and_drops_unmatched_texture():
+    import cv2
+    rng = np.random.default_rng(1)
+    h, w, shift = 480, 640, 40          # 40 px at full size = 20 px at the matching scale
+    scene = cv2.GaussianBlur(rng.integers(0, 255, (h, w + shift)).astype(np.uint8), (3, 3), 0)
+    left, right = scene[:, :w].copy(), scene[:, shift:].copy()
+    # A patch only the left camera sees (like a reflection that moves between the views).
+    left[200:280, 300:380] = cv2.GaussianBlur(rng.integers(0, 255, (80, 80)).astype(np.uint8), (3, 3), 0)
+    g = geometry()
+    plain = m.StereoObstacle(g, HEIGHT, lr_check=False).disparity(left, right)
+    checked = m.StereoObstacle(g, HEIGHT).disparity(left, right)
+    ok = np.isfinite(checked[20:80, 100:300])
+    assert ok.mean() > .8
+    assert np.nanmedian(checked[20:80, 100:300]) == pytest.approx(20, abs=.5)
+    patch = (slice(105, 135), slice(155, 185))
+    assert np.isfinite(checked[patch]).mean() < np.isfinite(plain[patch]).mean()

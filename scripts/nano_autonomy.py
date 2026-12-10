@@ -5,8 +5,9 @@ The Nano looks with its own stereo camera, decides, and drives; Wi-Fi only carri
 status report out. Each step:
 
 1. Stand still until a stereo pair taken after the robot stopped (plus --settle s) is in.
-2. Check the corridor ahead (stereo_obstacle.py: SGBM depth, fitted floor, +-9 cm corridor,
-   3-30 cm obstacles). 'unknown' (too little depth) counts as blocked.
+2. Check the corridor ahead (stereo_obstacle.py: SGBM depth with a left-right consistency
+   check, fitted floor, +-9 cm corridor, 3-30 cm obstacle blobs that stand on the floor).
+   'unknown' (too little depth) counts as blocked.
 3. Clear out to --check-distance: one short forward pulse (--forward-pulse s).
    Otherwise one short turn pulse (~10 deg) toward the side with fewer obstacle points,
    keeping the same direction while it stays blocked.
@@ -646,7 +647,7 @@ def replay(folder, args):
             continue
         left, right = (cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in (path, right_path))
         t0 = monotonic()
-        disparity = checker.disparity(left, right)
+        disparity = checker.filtered_disparity(left, right)
         xyz, _, _ = so.points_from_disparity(disparity, geometry)
         result = assess(xyz, args.camera_height, geometry['baseline'] / 2, args.check_distance, args.camera_pitch)
         times.append(monotonic() - t0)
@@ -858,10 +859,12 @@ def main():
         pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf)
         color = s['rectifier']('left', to_color(left))
         gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
-        disparity = s['checker'].disparity(gray[0], gray[1])
+        blobs = []
+        disparity = s['checker'].filtered_disparity(gray[0], gray[1], info=blobs)
         xyz, _, _ = so.points_from_disparity(disparity, s['geometry'])
         offset = s['geometry']['baseline'] / 2
         stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+        stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
         t_stereo = monotonic()
         info = s['infos']['left']
         # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
@@ -984,7 +987,7 @@ def main():
                 record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
                        wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
                        clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'), ms=result.get('ms'),
-                       pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
+                       floating_blobs=result.get('floating_blobs'), pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
             now = monotonic()
             if now - last_report >= .5:

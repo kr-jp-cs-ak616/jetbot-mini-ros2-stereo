@@ -26,6 +26,8 @@ MIN_FLOOR_FRACTION = .25   # share of the floor strip that must be confirmed flo
 NEAREST_FLOOR_M = .40      # the camera cannot see the floor closer than ~0.37 m
 DEFAULT_PITCH_DEG = 2.8    # same downward tilt start_reference_localization.sh assumes
 FLOOR_FIT_MIN_POINTS = 200
+LR_MAX_DIFF_PX = 1.        # left-right consistency: left and right disparity agree within this
+GROUND_TOLERANCE_M = .06   # an obstacle blob's lowest pixel must come this close to the floor
 
 
 def stereo_geometry(p_left, p_right, r_left):
@@ -72,11 +74,21 @@ def floor_heights(points, camera_height_m, iterations=80):
     and the foot of a wall does not drag the fit. Falls back to the flat floor at
     camera_height_m when too little floor is visible. Returns (heights, fitted).
     """
+    plane = floor_plane(points, camera_height_m, iterations)
+    x, y, z = points[:, 0], points[:, 1], points[:, 2]
+    if plane is None:
+        return camera_height_m - y, False
+    a, b, c = plane
+    return a * z + b * x + c - y, True
+
+
+def floor_plane(points, camera_height_m, iterations=80):
+    """(a, b, c) of the floor y = a*z + b*x + c fitted to level-frame points, or None."""
     x, y, z = points[:, 0], points[:, 1], points[:, 2]
     flat = camera_height_m - y
     near = np.flatnonzero((np.abs(flat) < .06) & (z > .3) & (z < 1.6) & (np.abs(x) < .6))
     if near.size < FLOOR_FIT_MIN_POINTS:
-        return flat, False
+        return None
     rng = np.random.default_rng(0)
     sample = near if near.size <= 4000 else rng.choice(near, 4000, replace=False)
     design = np.column_stack((z[sample], x[sample], np.ones(sample.size)))
@@ -94,12 +106,63 @@ def floor_heights(points, camera_height_m, iterations=80):
         if count > best_count:
             best, best_count = (a, b, c), count
     if best is None or best_count < FLOOR_FIT_MIN_POINTS * sample.size / near.size:
-        return flat, False
+        return None
     inliers = np.abs(design @ best - target) < .012
     a, b, c = np.linalg.lstsq(design[inliers], target[inliers], rcond=None)[0]
     if abs(a) > .2 or abs(b) > .2 or abs(c - camera_height_m) > .04:
-        return flat, False
-    return a * z + b * x + c - y, True
+        return None
+    return float(a), float(b), float(c)
+
+
+def ground_connected(disparity, geometry, camera_height_m, pitch_deg=DEFAULT_PITCH_DEG, scale=SCALE,
+                     tolerance_m=GROUND_TOLERANCE_M, info=None):
+    """Disparity with obstacle blobs that do not stand on the floor removed (set to NaN).
+
+    Standing pixels (OBSTACLE_MIN_HEIGHT_M..OBSTACLE_MAX_HEIGHT_M above the floor) are
+    grouped into connected blobs in the image. A real object stands on the floor, so at the
+    blob's depth (median disparity) its lowest pixel row must reach the floor line: the point
+    at that row is at most tolerance_m above the floor. A false match floating in the image
+    does not: on 2026-12-10 a fire extinguisher ~2 m away matched as 0.48 m, 12 cm up, with
+    the floor line for 0.48 m some 200 px lower. info, if a list, gets one dict per blob.
+    """
+    import cv2
+    disparity = np.asarray(disparity, dtype=np.float32)
+    xyz, rows, cols = points_from_disparity(disparity, geometry, scale)
+    if not len(xyz):
+        return disparity
+    level = level_points(xyz, pitch_deg)
+    plane = floor_plane(level, camera_height_m)
+    a, b, c = plane if plane is not None else (0., 0., camera_height_m)
+    height = a * level[:, 2] + b * level[:, 0] + c - level[:, 1]
+    standing = (height >= OBSTACLE_MIN_HEIGHT_M) & (height <= OBSTACLE_MAX_HEIGHT_M)
+    mask = np.zeros(disparity.shape, np.uint8)
+    mask[rows[standing], cols[standing]] = 1
+    count, labels = cv2.connectedComponents(mask, connectivity=8)
+    g = geometry
+    fx, fy, cx, cy = g['fx'] * scale, g['fy'] * scale, g['cx'] * scale, g['cy'] * scale
+    cosp, sinp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    out = disparity.copy()
+    for label in range(1, count):
+        r, q = np.nonzero(labels == label)
+        d = float(np.median(disparity[r, q]))
+        z = fx * g['baseline'] / d
+        bottom = r.max()
+        u = float(q[r == bottom].mean())
+        cam = np.array([(u - cx) * z / fx, (bottom - cy) * z / fy, z]) @ g['rotation']
+        lx, ly, lz = cam[0], cam[1] * cosp + cam[2] * sinp, -cam[1] * sinp + cam[2] * cosp
+        lowest = a * lz + b * lx + c - ly
+        grounded = lowest <= tolerance_m
+        if info is not None:
+            # floor line row for this depth, for logs and the annotated view
+            floor_y = a * lz + b * lx + c
+            floor_cam = np.array([lx, floor_y * cosp - lz * sinp, floor_y * sinp + lz * cosp]) @ g['rotation'].T
+            info.append(dict(pixels=int(r.size), depth_m=round(z, 2), bottom_row=int(bottom),
+                             floor_row=int(round(fy * floor_cam[1] / floor_cam[2] + cy)),
+                             lowest_m=round(float(lowest), 3), grounded=bool(grounded),
+                             col=int(round(u))))
+        if not grounded:
+            out[r, q] = np.nan
+    return out
 
 
 def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m,
@@ -159,10 +222,10 @@ def newest_pair(lefts, rights, tolerance_s=.04):
 class StereoObstacle:
     """Compute disparity with OpenCV SGBM and classify the corridor."""
 
-    def __init__(self, geometry, camera_height_m=.094, pitch_deg=DEFAULT_PITCH_DEG):
+    def __init__(self, geometry, camera_height_m=.094, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True):
         import cv2
         self.cv2, self.geometry, self.camera_height = cv2, geometry, camera_height_m
-        self.pitch_deg = pitch_deg
+        self.pitch_deg, self.lr_check = pitch_deg, lr_check
         self.matcher = cv2.StereoSGBM_create(
             minDisparity=0, numDisparities=NUM_DISPARITIES, blockSize=5, P1=8 * 25, P2=32 * 25,
             disp12MaxDiff=1, uniquenessRatio=12, speckleWindowSize=60, speckleRange=2,
@@ -175,6 +238,8 @@ class StereoObstacle:
         pad = NUM_DISPARITIES
         padded = [cv2.copyMakeBorder(im, 0, 0, pad, 0, cv2.BORDER_REPLICATE) for im in small]
         disparity = self.matcher.compute(*padded)[:, pad:].astype(np.float32) / 16
+        if self.lr_check:
+            disparity = self._left_right_consistent(disparity, small)
         # Reject matches on flat, textureless pixels: they are guesses.
         image = small[0].astype(np.float32)
         variance = cv2.boxFilter(image ** 2, -1, (7, 7)) - cv2.boxFilter(image, -1, (7, 7)) ** 2
@@ -183,8 +248,30 @@ class StereoObstacle:
         disparity[(variance < 25) | (disparity <= 0) | (disparity >= NUM_DISPARITIES - 10)] = np.nan
         return disparity
 
+    def _left_right_consistent(self, disparity, small):
+        """Keep left disparities that the right-image match points back to (within LR_MAX_DIFF_PX).
+
+        The right disparity map is the same matcher run on the mirrored pair. SGBM's own
+        disp12MaxDiff check let a ~2 m fire extinguisher through as 0.48 m (2026-12-10).
+        """
+        cv2, pad = self.cv2, NUM_DISPARITIES
+        mirrored = [cv2.copyMakeBorder(cv2.flip(im, 1), 0, 0, pad, 0, cv2.BORDER_REPLICATE)
+                    for im in (small[1], small[0])]
+        right = cv2.flip(self.matcher.compute(*mirrored)[:, pad:], 1).astype(np.float32) / 16
+        rows, cols = np.indices(disparity.shape)
+        target = np.rint(cols - disparity).astype(int)
+        ok = (disparity > 0) & (target >= 0) & (target < disparity.shape[1])
+        consistent = np.zeros(disparity.shape, bool)
+        consistent[ok] = np.abs(right[rows[ok], target[ok]] - disparity[ok]) <= LR_MAX_DIFF_PX
+        return np.where(consistent, disparity, -1.).astype(np.float32)
+
+    def filtered_disparity(self, left_gray, right_gray, info=None):
+        """Disparity after the texture, left-right and ground-connected blob filters."""
+        return ground_connected(self.disparity(left_gray, right_gray), self.geometry, self.camera_height,
+                                self.pitch_deg, info=info)
+
     def check(self, left_gray, right_gray, check_distance_m):
-        disparity = self.disparity(left_gray, right_gray)
+        disparity = self.filtered_disparity(left_gray, right_gray)
         xyz, _, _ = points_from_disparity(disparity, self.geometry)
         result = corridor_clearance(xyz, self.camera_height, self.geometry['baseline'] / 2,
                                     check_distance_m, self.pitch_deg)
