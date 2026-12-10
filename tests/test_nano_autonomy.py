@@ -535,16 +535,16 @@ def test_pose_hint_replaces_an_old_fix_until_a_new_one():
     assert m.map_pose(fresh, [], 300., started_at=200., hint=hint)['x_m'] == -.228
 
 
-def test_hint_pose_is_spent_after_one_metre_then_search():
+def test_hint_pose_is_spent_after_two_metres_then_search():
     hint = m.HintPose((.2, 1.85, 180.))
     base = dict(x_m=0., y_m=0., yaw_deg=0., std_m=.03, since_marker_s=500.)
-    for x in np.arange(0., 1.01, .1):
+    for x in np.arange(0., 2.01, .1):
         p = hint(dict(base, x_m=float(x)))
     assert p['source'] == 'hint' and m.pose_trusted(p)
-    p = hint(dict(base, x_m=1.05))
+    assert p['std_m'] == pytest.approx(m.HINT_STD_M + m.HINT_STD_PER_M * 2., abs=.01)   # 0.4 m at 2 m
+    p = hint(dict(base, x_m=2.05))
     assert p['source'] == 'hint_spent' and not m.pose_trusted(p)
     assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
-
 
 def test_hint_mode_map_check_keeps_two_std_and_camera_still_stops():
     walls, markers = _room()
@@ -577,5 +577,23 @@ def test_route_to_marker_23_from_north_of_the_upper_partition():
         assert path[west_end][0] < -.5                                         # past the partition's tip
         assert all(p[1] > 1.6 for p in path[:10])                              # west first, then south
         assert g.advise((.2, 1.85, math.pi))[0] == 'forward'
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+
+def test_marker_to_look_at_on_the_hint_route():
+    """Hint mode turns to a marker the camera could read: 25 across the room from the
+    partition's west end, 23 from in front of it, nothing through a wall."""
+    walls, markers = _room()
+    try:
+        look = m.marker_to_look_at((-.62, 1.33, math.radians(-51)), markers, walls)
+        assert look[0] == 25 and look[1] == pytest.approx(42, abs=2)          # turn ~42 deg left
+        look = m.marker_to_look_at((-.87, .34, math.radians(-124)), markers, walls)
+        assert look[0] == 23 and abs(look[1]) > 60
+        # east of the partition, marker 23 (facing -x) is behind its wall
+        assert m.marker_to_look_at((.2, 1.85, math.pi), markers, walls) is None
+        # too far round the side of marker 23 (~84 deg off its normal)
+        assert m.marker_to_look_at((-.6, 1.6, -math.pi / 2), {'23': markers['23']}, walls) is None
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
