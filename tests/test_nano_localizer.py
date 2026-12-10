@@ -160,3 +160,20 @@ def test_gyro_scale_corrects_the_turn():
     for i in range(101):
         t.imu_rate(math.radians(100), i * .01)
     assert math.degrees(t.imu_turn) == pytest.approx(97.)
+
+
+def test_std_grows_with_driving_not_with_turns():
+    """2026-12-10: re-fixes 0.02-0.04 m off after ~0.26 m forward; turns barely move the robot."""
+    t = m.PoseTracker(dict(forward=.13, backward=.13, left=88., right=89.7))
+    t.fix(23, dict(x=0., y=0., yaw=0.), 0.)
+    t.set_motion('left')
+    for _ in range(40):
+        t.advance(.1)
+    assert t.std() < .06                                 # 4 s of turning
+    turned = t.std()
+    t.set_motion('forward')
+    for _ in range(20):
+        t.advance(.1)                                    # 2 s, ~0.26 m
+    assert .06 <= t.std() - turned + t.base_std <= .10
+    t.fix(23, dict(x=0., y=0., yaw=0.), 9.)
+    assert t.std() == t.base_std
