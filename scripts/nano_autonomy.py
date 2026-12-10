@@ -52,6 +52,38 @@ MIN_DEPTH_M = .38          # nearer depth is mostly false floor matches (see ass
 
 
 # ---- perception --------------------------------------------------------------------------
+STEREO_MAX_ROW_OFFSET_PX = 4.   # rectified rows of the two cameras must line up (12-08 calibration: 0.14 px)
+STEREO_MIN_MATCHES = 20
+
+
+def stereo_row_offset(cv2, left, right):
+    """Median vertical offset (px) of ORB matches between rectified left/right grays.
+
+    Returns (offset_px, matches); offset None when too few consistent matches. 2026-12-10:
+    the right camera image sat 43 px (raw) / 50 px (rectified) lower than the left all day,
+    SGBM found almost no disparity and stereo stayed 'unknown' in every run.
+    """
+    orb = cv2.ORB_create(1500)
+    k1, d1 = orb.detectAndCompute(left, None)
+    k2, d2 = orb.detectAndCompute(right, None)
+    if d1 is None or d2 is None:
+        return None, 0
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(d1, d2)
+    dy = np.array([k2[m.trainIdx].pt[1] - k1[m.queryIdx].pt[1] for m in matches])
+    dx = np.array([k1[m.queryIdx].pt[0] - k2[m.trainIdx].pt[0] for m in matches])
+    if len(dy) < STEREO_MIN_MATCHES:
+        return None, len(dy)
+    plausible = (dx > -2) & (dx < 200)          # a real match lies left of the left-image point
+    dy = dy[plausible]
+    if len(dy) < STEREO_MIN_MATCHES:
+        return None, len(dy)
+    offset = float(np.median(dy))
+    agree = int((np.abs(dy - offset) < 3).sum())
+    if agree < STEREO_MIN_MATCHES:
+        return None, agree
+    return offset, agree
+
+
 def assess(points, camera_height_m, lens_offset_m, check_distance_m, pitch_deg):
     """Corridor result plus a turn hint ('left'/'right'/None) from obstacle points to each side.
 
@@ -970,6 +1002,8 @@ def main():
                         help="'x,y,yaw_deg' where the robot was put by hand: stands in for a marker fix from "
                              "before the run (std %.1f m + %.1f/m, at most %.1f m driven) until a new fix"
                              % (HINT_STD_M, HINT_STD_PER_M, HINT_BUDGET_M))
+    parser.add_argument('--skip-stereo-check', action='store_true',
+                        help='drive although the startup stereo row alignment check fails')
     parser.add_argument('--continuous', action='store_true',
                         help='check in a thread while driving; clear views extend forward pulses')
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
@@ -1302,6 +1336,29 @@ def main():
             rclpy.spin_once(node, timeout_sec=.05)
         if policy.status is None:
             raise RuntimeError('no /jetbot/status')
+        if not args.skip_stereo_check:
+            offsets = []
+            end = monotonic() + 6
+            while monotonic() < end and len(offsets) < 3:
+                rclpy.spin_once(node, timeout_sec=.05)
+                if {'left', 'right'} - set(s['frames']) or {'left', 'right'} - set(s['infos']):
+                    continue
+                (tl, _, left), (tr, _, right) = s['frames']['left'], s['frames']['right']
+                if abs(tl - tr) > .04 or s.get('aligned_pair') == (tl, tr):
+                    continue
+                s['aligned_pair'] = (tl, tr)
+                rect = Rectifier(cv2, s['infos'], s['infos']['left']['size'])
+                offset, n = stereo_row_offset(cv2, rect('left', to_gray(left)), rect('right', to_gray(right)))
+                if offset is not None:
+                    offsets.append(offset)
+            row = float(np.median(offsets)) if offsets else None
+            record('stereo_alignment', row_offset_px=row, samples=len(offsets))
+            if row is not None and abs(row) > STEREO_MAX_ROW_OFFSET_PX:
+                print('STEREO MISALIGNED: rows %.0f px apart (limit %.0f)' % (row, STEREO_MAX_ROW_OFFSET_PX), flush=True)
+            if args.execute and row is not None and abs(row) > STEREO_MAX_ROW_OFFSET_PX:
+                raise RuntimeError('stereo cameras misaligned: rows %.0f px apart (limit %.0f); '
+                                   'stereo cannot see obstacles. Fix the camera mount / recalibrate, '
+                                   'or pass --skip-stereo-check' % (row, STEREO_MAX_ROW_OFFSET_PX))
         if args.execute:
             if policy.status.get('enabled'):
                 raise RuntimeError('motors already enabled by something else')
