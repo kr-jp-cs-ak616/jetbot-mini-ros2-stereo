@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import math
 from pathlib import Path
 import sys
@@ -135,3 +136,18 @@ def test_bno055_block_decoding():
     assert r['gyro'] == pytest.approx((math.radians(90), 0., math.radians(-1)))
     assert r['quat'] == pytest.approx((0., 0., 0., 1.))
     assert imu.DATA_LEN == 44
+
+
+def test_turn_test_analysis_compares_imu_and_motor(tmp_path):
+    spec3 = importlib.util.spec_from_file_location('imu_turn_test', ROOT / 'scripts/imu_turn_test.py')
+    tt = importlib.util.module_from_spec(spec3)
+    spec3.loader.exec_module(tt)
+    log = tmp_path / 'pose.jsonl'
+    log.write_text('\n'.join(json.dumps(r) for r in (
+        dict(event='marker_fix', time_utc='a', marker_id=24, yaw_deg=-82.),
+        dict(event='pose'),
+        dict(event='marker_fix', time_utc='b', marker_id=24, yaw_deg=-80., predicted_yaw_deg=-83.,
+             imu_turn_deg=359., motion_s=dict(left=4.)))) + '\n')
+    (row,) = tt.analyse(log)
+    assert row['imu_error_deg'] == -3. and row['motor_turn_deg'] == 352.
+    assert row['motor_error_deg'] == pytest.approx(-10.)
