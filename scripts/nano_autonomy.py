@@ -44,6 +44,7 @@ SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the tur
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
 SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
+MAX_BLOCKED_FRAMES = 40    # stereo pairs kept per run when the check says 'blocked'
 MIN_DEPTH_M = .38          # nearer depth is mostly false floor matches (see assess)
 
 
@@ -481,6 +482,17 @@ class Policy:
         self.goal_turns, self.max_goal_turns = 0, 200
         self.last_forward_s, self.reverses = 0., 0
         self.battery_samples = []
+        # Patrol: called with 'no_clear_way' / 'goal_turns_exhausted'; True when the goal was
+        # skipped and the run goes on (2026-12-10: no_clear_way before m23 ended the whole lap).
+        self.on_stuck = None
+
+    def _stuck(self, reason, now):
+        """Skip the current goal through on_stuck, else end the run."""
+        if self.on_stuck is not None and self.on_stuck(reason):
+            self.turns = self.goal_turns = 0
+            self.check, self.stopped_at = None, now
+            return 'stop', 'goal_skipped'
+        return self._end(reason)
 
     def begin(self, now):
         self.start, self.stopped_at, self.image_time = now, now, now
@@ -554,7 +566,7 @@ class Policy:
             if goal[0] == 'turn':
                 self.goal_turns += 1
                 if self.goal_turns > self.max_goal_turns:
-                    return self._end('goal_turns_exhausted')
+                    return self._stuck('goal_turns_exhausted', now)
                 self.counts[goal[1]] += 1
                 return self._pulse(goal[1], goal[2], now, 'goal_turn')
             if goal[0] == 'forward' and state == 'clear':
@@ -572,7 +584,7 @@ class Policy:
                                                           self.max_forward_pulse, self.forward_speed), now, 'clear')
         self.counts['blocked' if state == 'blocked' else 'unknown'] += 1
         if self.turns >= self.max_turns:
-            return self._end('no_clear_way')
+            return self._stuck('no_clear_way', now)
         if self.turns == 0 and self.check.get('turn_hint'):
             self.turn_dir = self.check['turn_hint']
         self.turns += 1
@@ -728,6 +740,15 @@ def main():
         planner = GoalPlanner(walls, **goal_target())
     blocked_spots = []
 
+    def skip_goal(reason):
+        """Policy.on_stuck: skip the goal that could not be reached; False ends the run."""
+        if not goals:
+            return False
+        p = s['pose'] or {}
+        pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg'])) if 'x_m' in p else None
+        return not next_goal(pose, 'skipped_' + reason)
+    policy.on_stuck = skip_goal
+
     def goal_advice(pose_report, pose_age, state):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
         p = pose_report or {}
@@ -764,7 +785,7 @@ def main():
         return advice
 
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
-             check_ms=[], decision=None)
+             check_ms=[], decision=None, blocked_saved=0)
 
     def record(event, **fields):
         line = json.dumps(dict(time_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
@@ -884,6 +905,20 @@ def main():
         # Capture time on this clock: arrival of the later frame of the pair.
         policy.on_check(result, min(ml, mr))
         s['result'] = result
+        if result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES:
+            # Keep the pair so a blocked view can be checked later (scripts/annotate_check.py);
+            # the 2026-12-10 patrol stopped on 'blocked' views nobody could look at.
+            s['blocked_saved'] += 1
+            name = 'blocked-%s' % datetime.now().strftime('%H%M%S-%f')[:10]
+            photo_dir.mkdir(parents=True, exist_ok=True)
+            for side, raw in (('left', left), ('right', right)):
+                path = photo_dir / ('%s-%s.jpg' % (name, side))
+                if isinstance(raw, CompressedImage):
+                    path.write_bytes(bytes(raw.data))
+                else:
+                    cv2.imwrite(str(path), to_color(raw))
+            record('blocked_frames', file=str(photo_dir / name), source=result.get('source'),
+                   clearance_m=result.get('clearance_m'), pose=pose_now)
 
     def call_enable(value):
         if not enable.wait_for_service(timeout_sec=3):
