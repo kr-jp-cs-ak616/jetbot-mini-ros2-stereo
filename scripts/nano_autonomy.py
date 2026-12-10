@@ -304,6 +304,7 @@ def marker_to_look_at(pose, markers, walls):
 
 
 NEAR_GOAL_M, NEAR_GOAL_MAX_STD_M = .3, .15
+OPEN_MAX_STD_M = .2         # pose std usable on open floor (see pose_std_limit)
 RELOOK_MAX_STD_M = .3       # a little past MAP_MAX_STD_M: turn to a readable marker, not a full search turn
 
 
@@ -316,16 +317,35 @@ def pose_trusted(p, age_s=0., max_std_m=MAP_MAX_STD_M):
     return p.get('std_m', 1.) <= max_std_m
 
 
-def pose_std_limit(p, goal):
+def pose_std_limit(p, goal, walls=None):
     """MAP_MAX_STD_M, or NEAR_GOAL_MAX_STD_M within NEAR_GOAL_M of the goal point.
 
     2026-12-10 06:25 run: 0.2-0.3 m from the marker-23 viewpoint two forward steps took
     the std past 0.10 m, and each time the robot made a full search turn (~13 s) before
     the goal timed out 23 cm short.
     """
+    limit = MAP_MAX_STD_M
     if goal is not None and 'x_m' in (p or {}) and math.hypot(p['x_m'] - goal[0], p['y_m'] - goal[1]) <= NEAR_GOAL_M:
-        return NEAR_GOAL_MAX_STD_M
-    return MAP_MAX_STD_M
+        limit = NEAR_GOAL_MAX_STD_M
+    if walls and 'x_m' in (p or {}):
+        # Open floor: the walls are far enough that a pose off by 2 std still keeps the
+        # robot (GoalPlanner.RADIUS_M) off them. 17:11 m22 run: no marker was readable in
+        # the corridor north of the partition and every ~0.4 m the robot spun searching.
+        room = nearest_wall_m((p['x_m'], p['y_m']), walls) - GoalPlanner.RADIUS_M
+        limit = max(limit, min(OPEN_MAX_STD_M, room / 2))
+    return limit
+
+
+def nearest_wall_m(point, walls):
+    """Distance from a point to the nearest wall segment."""
+    px, py = point
+    best = math.inf
+    for (ax, ay), (bx, by) in walls:
+        ex, ey = bx - ax, by - ay
+        length2 = ex * ex + ey * ey
+        t = 0. if length2 == 0 else min(1., max(0., ((px - ax) * ex + (py - ay) * ey) / length2))
+        best = min(best, math.hypot(px - ax - t * ex, py - ay - t * ey))
+    return best
 
 
 def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
@@ -1008,7 +1028,7 @@ def main():
     def goal_advice(pose_report, pose_age, state, camera_blocked=None):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
         p = pose_report or {}
-        if not pose_trusted(p, pose_age, pose_std_limit(p, planner.goal)):
+        if not pose_trusted(p, pose_age, pose_std_limit(p, planner.goal, s['walls'])):
             if 'x_m' in p and p.get('std_m', 1.) <= RELOOK_MAX_STD_M and pose_age <= MAP_MAX_AGE_S:
                 # Just past the limit after a fix: turn to a marker the camera could read
                 # instead of a full search turn.
@@ -1165,7 +1185,7 @@ def main():
         t_wall = monotonic()
         wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
                              offset, args.check_distance)
-        std_limit = pose_std_limit(pose_now, planner.goal if planner is not None else None)
+        std_limit = pose_std_limit(pose_now, planner.goal if planner is not None else None, s['walls'])
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age, std_limit)
         result = combine(stereo, wall, room)
         if planner is not None:
