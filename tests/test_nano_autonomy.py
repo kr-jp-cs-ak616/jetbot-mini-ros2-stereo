@@ -243,7 +243,7 @@ def test_in_place_turns_do_not_grow_the_map_position_std():
     pose = dict(x_m=.9, y_m=.2, yaw_deg=-85., source='motor', since_marker_s=4., std_m=.15)
     pulses = [(97., 'left', .12), (98., 'right', .12), (99., 'forward', .5)]
     p = m.map_pose(pose, pulses, 100.)
-    assert abs(p['std_m'] - (.03 + .05 * .5)) < 1e-9
+    assert abs(p['std_m'] - (m.POSE_BASE_STD_M + m.POSE_STD_PER_FORWARD_S * .5)) < 1e-9
     # a pulse before the fix does not count
     assert m.driven_since_fix([(90., 'forward', 1.)], 100., 4.) == (0., 0.)
 
@@ -729,3 +729,10 @@ def test_fixed_extinguisher_is_a_closed_obstacle_the_route_to_24_avoids():
         assert min(math.hypot(x + .18, y - .77) for x, y in path) > .25
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_map_pose_std_matches_the_refix_errors_seen_on_2026_12_10():
+    """Re-fixes after ~0.26 m forward (2 s) were 0.02-0.04 m off; std stays ~2x that, under the map limit."""
+    pose = dict(x_m=0., y_m=0., yaw_deg=0., source='imu', since_marker_s=5., std_m=.3)
+    p = m.map_pose(pose, [(96., 'forward', 1.), (98., 'forward', 1.)], 100.)
+    assert .06 <= p['std_m'] <= m.MAP_MAX_STD_M
