@@ -789,3 +789,15 @@ def test_a_fix_older_than_two_minutes_at_the_start_is_not_used():
     assert m.map_pose(recent, [], 1000., started_at=1000.)['std_m'] == .14
     hinted = m.map_pose(old, [], 1000., started_at=1000., hint=m.HintPose((.2, 1.85, 180.)))
     assert hinted['source'] == 'hint'
+
+
+def test_map_wall_end_nearer_than_the_seen_floor_line_blocks():
+    """17:28 m22e run: wall line clear at 0.67-0.88 m, map 0.28 -> 0.02 m to the partition end."""
+    stereo = dict(state='unknown', clearance_m=None, turn_hint=None)
+    for wall_m, map_m in ((.88, .284), (.81, .262), (.71, .129), (.67, .016)):
+        r = m.combine(stereo, dict(state='clear', clearance_m=wall_m),
+                      dict(state='blocked', clearance_m=map_m))
+        assert (r['state'], r['source']) == ('blocked', 'map')
+    # map about as far as the floor line: the camera's line stays in charge
+    r = m.combine(stereo, dict(state='clear', clearance_m=.59), dict(state='blocked', clearance_m=.58))
+    assert (r['state'], r['source']) == ('clear', 'wall')
