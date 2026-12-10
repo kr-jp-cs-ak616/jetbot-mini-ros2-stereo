@@ -194,8 +194,9 @@ def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
 class PoseTracker:
     """Marker fixes reset the pose; the IMU (heading) and motor states carry it on in between."""
 
-    def __init__(self, rates, base_std=.03, std_per_second_moving=.05):
+    def __init__(self, rates, base_std=.03, std_per_second_moving=.05, gyro_scale=1.):
         self.rates, self.base_std, self.growth = rates, base_std, std_per_second_moving
+        self.gyro_scale = gyro_scale
         self.imu_time = None
         self.gyro_bias = 0.
         self.imu_turn = 0.        # radians integrated from the IMU since the last fix
@@ -221,7 +222,7 @@ class PoseTracker:
             self.gyro_bias += min(dt / BIAS_TIME_CONSTANT_S, 1.) * (rate - self.gyro_bias)
         if self.pose is None or dt == 0.:
             return
-        turn = (rate - self.gyro_bias) * dt
+        turn = (rate - self.gyro_bias) * self.gyro_scale * dt
         x, y, yaw = self.pose
         yaw += turn
         self.pose = (x, y, math.atan2(math.sin(yaw), math.cos(yaw)))
@@ -277,13 +278,16 @@ def main():
     parser.add_argument('--backward-speed', type=float, default=.12)
     parser.add_argument('--turn-left-rate', type=float, default=90., help='deg/s at full PWM (calibrate)')
     parser.add_argument('--turn-right-rate', type=float, default=90.)
+    parser.add_argument('--gyro-scale', type=float, default=.97,
+                        help='IMU turn x this (2026-12-10 full turns, both ways: the BNO055 read ~3%% too much)')
     parser.add_argument('--no-imu', action='store_true', help='ignore /nano/imu (motor-state turn rates only)')
     parser.add_argument('--log', type=Path, default=Path.home() / 'nano_pose_logs' /
                         ('nano-pose-%s.jsonl' % datetime.now().strftime('%Y%m%d-%H%M%S')))
     args = parser.parse_args()
     markers = load_markers(args.markers)
     tracker = PoseTracker(dict(forward=args.forward_speed, backward=args.backward_speed,
-                               left=args.turn_left_rate, right=args.turn_right_rate))
+                               left=args.turn_left_rate, right=args.turn_right_rate),
+                          gyro_scale=args.gyro_scale)
 
     import cv2
     import rclpy

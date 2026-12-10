@@ -151,3 +151,12 @@ def test_turn_test_analysis_compares_imu_and_motor(tmp_path):
     (row,) = tt.analyse(log)
     assert row['imu_error_deg'] == -3. and row['motor_turn_deg'] == 352.
     assert row['motor_error_deg'] == pytest.approx(-10.)
+
+
+def test_gyro_scale_corrects_the_turn():
+    t = m.PoseTracker(RATES, gyro_scale=.97)
+    t.fix(24, dict(x=0., y=0., yaw=0.), now=0.)
+    t.set_motion('left')
+    for i in range(101):
+        t.imu_rate(math.radians(100), i * .01)
+    assert math.degrees(t.imu_turn) == pytest.approx(97.)
