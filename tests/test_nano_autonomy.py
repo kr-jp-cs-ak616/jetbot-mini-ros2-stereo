@@ -455,3 +455,71 @@ def test_battery_still_ends_a_patrol():
     ready(p)
     p.on_status(dict(OK, battery_voltage=10.2), .1); p.on_image(.1)
     assert p.step(.1)[1].startswith('battery') and p.ended
+
+
+def test_path_forward_lets_a_planned_step_through_a_map_only_block():
+    """m23 run: the route ran 14-24 cm off a wall but the map check wanted 0.5 m free ahead."""
+    room = dict(state='blocked', clearance_m=.40, margin_m=.06, path_clearance_m=.40)
+    stereo = dict(state='unknown', clearance_m=None)
+    wall = dict(state='unknown', clearance_m=None)
+    result = m.combine(stereo, wall, room)
+    assert result['state'] == 'blocked' and result['source'] == 'map'
+    step = m.path_forward(result, ('forward', 1.5, .5), .04)
+    assert step['state'] == 'clear' and step['source'] == 'map_path'
+    assert step['path_forward_m'] == pytest.approx(.40 - .06 - m.ROBOT_FRONT_M - m.PATH_MARGIN_M)
+    # too little room in front: stays blocked
+    tight = m.combine(stereo, wall, dict(room, clearance_m=.25, path_clearance_m=.25))
+    assert m.path_forward(tight, ('forward', 1.5, .5), .04)['state'] == 'blocked'
+    # a turn, or a camera block, is never changed
+    assert m.path_forward(result, ('turn', 'left', .3), .04)['state'] == 'blocked'
+    camera = m.combine(dict(state='blocked', clearance_m=.45), wall, room)
+    assert m.path_forward(camera, ('forward', 1.5, .5), .04)['state'] == 'blocked'
+    walled = m.combine(stereo, dict(state='blocked', clearance_m=.45), room)
+    assert m.path_forward(walled, ('forward', 1.5, .5), .04)['state'] == 'blocked'
+
+
+def test_policy_caps_a_map_path_pulse_to_the_free_room():
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', source='map_path', clearance_m=.4, path_forward_m=.03,
+                    goal=('forward', 1.5, .5)), .1)
+    assert p.step(.1) == ('forward', 'goal_forward')
+    assert p.until == pytest.approx(.1 + .03 / .15)
+
+
+def test_planner_drops_a_camera_block_where_the_robot_now_stands():
+    """m23 run: a person marked as blocked around the robot left it no route."""
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        g.block_ahead((.038, .835, math.radians(-146.7)))
+        assert g.advise((-.206, .775, math.radians(-100)))[0] == 'turn'      # not 'done' in place
+        path, miss = g.plan((-.206, .775))
+        assert miss < .05
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_planner_keeps_wider_off_the_partition_where_the_room_allows():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        path, miss = g.plan((-.206, .775))
+        assert miss < .05
+        assert all(not g.wide[g.cell(*p)] for p in path[15:-15])
+        # the forward advice carries the distance to the next waypoint
+        advice = g.advise((-.206, .775, math.atan2(path[25][1] - .775, path[25][0] + .206)))
+        assert advice[0] == 'forward' and 0 < advice[2] <= .6
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_pose_hint_replaces_an_old_fix_until_a_new_one():
+    """Carried by hand to (0, 1.5): the localizer still said (-0.23, 0.82) with std 0.03."""
+    old = dict(x_m=-.228, y_m=.821, yaw_deg=-176.7, std_m=.03, since_marker_s=185.)
+    p = m.map_pose(old, [], 300., started_at=200., hint=(0., 1.5, 180.))
+    assert (p['x_m'], p['y_m'], p['yaw_deg'], p['source']) == (0., 1.5, 180., 'hint')
+    assert p['std_m'] >= m.HINT_STD_M
+    assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
+    fresh = dict(old, since_marker_s=.5)
+    assert m.map_pose(fresh, [], 300., started_at=200., hint=(0., 1.5, 180.))['x_m'] == -.228

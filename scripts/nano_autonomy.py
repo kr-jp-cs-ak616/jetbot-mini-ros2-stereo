@@ -210,7 +210,10 @@ def driven_since_fix(pulses, now, since_marker_s):
     return forward, turn
 
 
-def map_pose(pose_report, pulses, now, started_at=-math.inf):
+HINT_STD_M = .2             # a hand-placed pose hint: never trusted for the map or the planner
+
+
+def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
     """The pose report with a position std that grows with forward driving only.
 
     nano_localizer grows std_m 0.05 m/s for any motion, turns included, so after a few
@@ -224,7 +227,12 @@ def map_pose(pose_report, pulses, now, started_at=-math.inf):
         return p
     if now - p['since_marker_s'] < started_at:
         # Fixed before this run: motion since then (a hand move, another program's turns)
-        # is not in pulses, so keep the localizer's own std.
+        # is not in pulses, so keep the localizer's own std. With a hint (the robot was
+        # carried, --pose-hint) the old fix is wrong: report the hint, untrusted, until a
+        # marker fix in this run.
+        if hint is not None:
+            return dict(p, x_m=hint[0], y_m=hint[1], yaw_deg=hint[2], std_m=max(HINT_STD_M, p.get('std_m', 0.)),
+                        source='hint')
         return p
     forward, turn = driven_since_fix(pulses, now, p['since_marker_s'])
     if turn > MAP_MAX_TURN_S:
@@ -249,7 +257,38 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0.):
     if not math.isfinite(ahead):
         return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint)
     state = 'clear' if ahead - margin > check_distance_m else 'blocked'
-    return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint)
+    path = map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M)
+    return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint, margin_m=round(margin, 3),
+                path_clearance_m=round(path, 3) if math.isfinite(path) else None)
+
+
+ROBOT_FRONT_M = .07        # robot front ahead of the pose point
+PATH_HALF_WIDTH_M = .09    # robot half width (6.5 cm) plus 2.5 cm, for steps along a planned route
+PATH_MARGIN_M = .15        # map room kept in front of the robot when following a planned route
+
+
+def path_forward(result, goal, pulse_m):
+    """Let a planned forward step through when only the room map says 'blocked'.
+
+    The planner keeps GoalPlanner.RADIUS_M (14 cm) off the walls, but the map check wanted
+    the check distance (0.5 m) free along the heading, so a route past a wall corner or along
+    a wall could never be driven (2026-12-10 m23 run). With a route to follow, the map only
+    has to leave min(distance to the next waypoint, one pulse) plus ROBOT_FRONT_M +
+    PATH_MARGIN_M (and the pose margin) free, in a +-PATH_HALF_WIDTH_M corridor: the route runs
+    14 cm off a wall, where the usual +-12 cm corridor left 2 cm for heading error.
+    path_forward_m caps the pulse. Camera 'blocked' (stereo or wall lines) is never overridden.
+    """
+    if not (goal and goal[0] == 'forward' and result.get('state') == 'blocked' and result.get('source') == 'map'):
+        return result
+    room = result.get('map') or {}
+    ahead = room.get('path_clearance_m', room.get('clearance_m'))
+    if ahead is None:
+        return result
+    free_m = ahead - room.get('margin_m', 0.) - ROBOT_FRONT_M - PATH_MARGIN_M
+    waypoint_m = goal[2] if len(goal) > 2 else goal[1]
+    if free_m < min(waypoint_m, pulse_m):
+        return dict(result, path_free_m=round(free_m, 3))
+    return dict(result, state='clear', source='map_path', path_forward_m=round(min(free_m, waypoint_m), 3))
 
 
 def combine(stereo, wall, room=None):
@@ -327,10 +366,15 @@ class GoalPlanner:
     def point(self, c):
         return (self.x0 + (c[1] + .5) * self.GRID_M, self.y0 + (c[0] + .5) * self.GRID_M)
 
+    CORE_M = .07                  # robot half width: never plan through this close to an obstacle
+    WIDE_M = .24                  # preferred distance off walls where the room allows
+
     def _inflate(self):
-        r = int(round(self.RADIUS_M / self.GRID_M))
-        kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-        self.blocked = self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
+        def grow(m):
+            r = int(round(m / self.GRID_M))
+            kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            return self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
+        self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
 
     def block_ahead(self, pose, distance_m=.3, width_m=.2):
         """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one)."""
@@ -342,13 +386,40 @@ class GoalPlanner:
         self._inflate()
 
     def plan(self, start):
-        """Cells from start to the goal (or to the reachable cell nearest it); [] if none."""
+        """Cells from start to the goal (or to the reachable cell nearest it), and the miss (m).
+
+        Planned WIDE_M off the walls where the room allows, else RADIUS_M: a route 14 cm off a
+        wall corner could not pass the map check ahead (+-9 cm corridor, 22 cm in front, pose
+        margin) once the heading was a few degrees off, as when rounding the partition's
+        north end toward marker 23.
+        """
+        s0 = self.cell(*start)
+        # The robot stands where a camera block was marked: whatever was seen (a person,
+        # 2026-12-10 m23 run) is not there any more.
+        rows, cols = np.ogrid[:self.ny, :self.nx]
+        here = (rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= ((self.CORE_M + self.GRID_M) / self.GRID_M) ** 2
+        if self.extra[here].any():
+            self.extra[here] = 0
+            self._inflate()
+        wide = self._search(s0, self.wide, self.WIDE_M)
+        if wide[1] <= 2 * self.GRID_M:
+            return wide
+        return self._search(s0, self.blocked, self.RADIUS_M)
+
+    def _search(self, s0, blocked, radius_m):
         from collections import deque
-        s0, g = self.cell(*start), self.cell(*self.goal)
-        free = ~self.blocked
-        free[s0] = True                       # the robot may stand inside the inflation
-        prev = np.full(self.blocked.shape + (2,), -1, np.int32)
-        seen = np.zeros_like(self.blocked)
+        g = self.cell(*self.goal)
+        free = ~blocked
+        # The robot may stand inside the inflation (a camera block marked just ahead, a wall
+        # it drifted near): let it leave through inflated cells near it, never through the
+        # core. Only the start cell was free before, and in the 2026-12-10 m23 run a block
+        # marked around the robot left no route: it turned to marker 23 and waited.
+        rows, cols = np.ogrid[:self.ny, :self.nx]
+        reach = (radius_m + 2 * self.GRID_M) / self.GRID_M
+        free |= ((rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= reach ** 2) & ~self.core
+        free[s0] = True
+        prev = np.full(blocked.shape + (2,), -1, np.int32)
+        seen = np.zeros_like(blocked)
         seen[s0] = True
         queue, best, best_d = deque([s0]), s0, math.inf
         while queue:
@@ -391,7 +462,7 @@ class GoalPlanner:
         if abs(err) > self.ALIGN_DEG:
             return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
         remaining = len(path) * self.GRID_M
-        return ('forward', remaining)
+        return ('forward', remaining, round(math.hypot(target[0] - pose[0], target[1] - pose[1]), 3))
 
 
 def parse_goals(text, markers):
@@ -573,9 +644,13 @@ class Policy:
             if goal[0] == 'forward' and state == 'clear':
                 self.turns = 0
                 self.counts['forward'] += 1
-                seconds = min(forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
-                                              self.max_forward_pulse, self.forward_speed),
-                              goal[1] / self.forward_speed)
+                if self.check.get('path_forward_m') is not None:
+                    # map-only room along a planned route: drive at most what it leaves free
+                    seconds = min(self.max_forward_pulse, self.check['path_forward_m'] / self.forward_speed)
+                else:
+                    seconds = forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
+                                              self.max_forward_pulse, self.forward_speed)
+                seconds = min(seconds, goal[1] / self.forward_speed)
                 return self._pulse('forward', max(.1, seconds), now, 'goal_forward')
             # goal 'forward' but not clear, or 'search': fall through to the usual turn
         if state == 'clear' and goal is None:
@@ -682,6 +757,9 @@ def main():
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
     parser.add_argument('--camera-pitch', type=float, default=so.DEFAULT_PITCH_DEG)
+    parser.add_argument('--pose-hint', type=lambda t: tuple(float(v) for v in t.split(',')), default=None,
+                        help="'x,y,yaw_deg' where the robot was put by hand: replaces a marker fix from "
+                             "before the run, untrusted (std %.1f m) until a new fix" % HINT_STD_M)
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
     parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
     parser.add_argument('--replay-limit', type=int, default=1000)
@@ -750,7 +828,7 @@ def main():
         return not next_goal(pose, 'skipped_' + reason)
     policy.on_stuck = skip_goal
 
-    def goal_advice(pose_report, pose_age, state):
+    def goal_advice(pose_report, pose_age, state, camera_blocked=None):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
         p = pose_report or {}
         if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or pose_age > MAP_MAX_AGE_S:
@@ -776,7 +854,10 @@ def main():
             advice = planner.advise(pose)
             if advice[0] == 'done':                  # the next goal is this same spot
                 advice = ('turn', 'left', .1)
-        if advice[0] == 'forward' and state == 'blocked':
+        if camera_blocked is None:
+            camera_blocked = state == 'blocked'
+        if advice[0] == 'forward' and camera_blocked:
+            # only what a camera saw: a map-only block is a wall the planner already knows
             blocked_spots.append(pose)
             near = [q for q in blocked_spots if math.hypot(q[0] - pose[0], q[1] - pose[1]) < .15]
             if len(near) >= 3:
@@ -856,7 +937,8 @@ def main():
         pose_now, pose_age = s['pose'], t0 - s.get('pose_time', -1e9)
         if pose_now and pose_now.get('since_marker_s') is not None:
             pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
-        pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf)
+        pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf,
+                            args.pose_hint)
         color = s['rectifier']('left', to_color(left))
         gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
         blobs = []
@@ -886,7 +968,9 @@ def main():
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age)
         result = combine(stereo, wall, room)
         if planner is not None:
-            result['goal'] = goal_advice(pose_now, pose_age, result['state'])
+            result['goal'] = goal_advice(pose_now, pose_age, result['state'],
+                                         result['state'] == 'blocked' and result['source'] in ('stereo', 'wall'))
+            result = path_forward(result, result['goal'], args.forward_pulse * policy.forward_speed)
             if patrol['snapshot']:
                 # Photo at the waypoint: the hook for later checks (fire, extinguisher).
                 photo_dir.mkdir(parents=True, exist_ok=True)
@@ -987,7 +1071,8 @@ def main():
                 record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
                        wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
                        clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'), ms=result.get('ms'),
-                       floating_blobs=result.get('floating_blobs'), pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
+                       floating_blobs=result.get('floating_blobs'), path_forward_m=result.get('path_forward_m'),
+                       pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
             now = monotonic()
             if now - last_report >= .5:
