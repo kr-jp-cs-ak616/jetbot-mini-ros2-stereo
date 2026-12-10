@@ -275,7 +275,7 @@ def test_turns_are_one_long_pulse_with_a_shorter_settle():
 
 
 def test_fix_from_before_the_run_keeps_the_localizer_std():
-    pose = dict(x_m=.85, y_m=.53, yaw_deg=55., source='motor', since_marker_s=150., std_m=.27)
+    pose = dict(x_m=.85, y_m=.53, yaw_deg=55., source='motor', since_marker_s=60., std_m=.27)
     assert m.map_pose(pose, [], 100., started_at=90.)['std_m'] == .27
     assert m.map_corridor(m.map_pose(pose, [], 100., 90.), ROOM, .5)['reason'] == 'pose_not_trusted'
 
@@ -778,3 +778,14 @@ def test_camera_dropout_pauses_then_resumes_with_a_fresh_view():
     ready(q)
     q.on_status(OK, 40.)
     assert q.step(40.) == ('stop', 'camera_stale')         # gone longer than 3 + 30 s
+
+
+def test_a_fix_older_than_two_minutes_at_the_start_is_not_used():
+    """17:22: a 10-min-old fix was ~0.45 m off; the robot must find a marker first."""
+    old = dict(x_m=-.48, y_m=.70, yaw_deg=-6., std_m=.14, since_marker_s=590., source='imu')
+    p = m.map_pose(old, [], 1000., started_at=1000.)
+    assert p['source'] == 'stale' and not m.pose_trusted(p)
+    recent = dict(old, since_marker_s=60.)
+    assert m.map_pose(recent, [], 1000., started_at=1000.)['std_m'] == .14
+    hinted = m.map_pose(old, [], 1000., started_at=1000., hint=m.HintPose((.2, 1.85, 180.)))
+    assert hinted['source'] == 'hint'
