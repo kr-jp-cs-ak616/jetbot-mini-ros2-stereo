@@ -163,7 +163,25 @@ def load_room(path):
     data = json.loads(Path(path).read_text())
     if data.get('survey_regions'):
         SURVEY_REGIONS = [tuple(r) for r in data['survey_regions']]
-    return data['walls'] + data.get('map2_walls', [])
+    return data['walls'] + data.get('map2_walls', []) + obstacle_walls(data)
+
+
+def obstacle_walls(data, sides=8):
+    """Fixed round obstacles (room_walls.json 'obstacles': {kind: [{name, x_m, y_m, radius_m}]})
+    as closed polygons, so the map check and the planner treat them like walls.
+
+    2026-12-10 16:13: a fire extinguisher not on the map stood on the planned route to
+    marker 24; the robot was blocked at it for 90 s. Extinguishers are inspection targets
+    and stay put, so they are kept by name, not folded into the walls.
+    """
+    segments = []
+    for items in (data.get('obstacles') or {}).values():
+        for o in items:
+            r = o['radius_m'] / math.cos(math.pi / sides)    # polygon around the circle
+            ring = [(o['x_m'] + r * math.cos(2 * math.pi * k / sides),
+                     o['y_m'] + r * math.sin(2 * math.pi * k / sides)) for k in range(sides)]
+            segments += [[list(ring[k]), list(ring[(k + 1) % sides])] for k in range(sides)]
+    return segments
 
 
 def ray_hit(origin, direction, walls, max_range=MAP_MAX_RANGE_M):
@@ -638,6 +656,7 @@ class Policy:
         self.turn_settle = turn_settle_s
         self.continuous, self.pulse_start, self.extended_by = continuous, -math.inf, -math.inf
         self.continuous_max_age = CONTINUOUS_MAX_AGE_S
+        self.on_view_in_pulse = None      # (view, age_s, extension_s or None, pulse_left_s): for the log
         self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
         self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
         self.settle, self.max_check_age = settle_s, max_check_age_s
@@ -720,6 +739,8 @@ class Policy:
                         and self.check_time > self.extended_by):
                     self.extended_by = self.check_time
                     seconds = self._continue_s(now)
+                    if self.on_view_in_pulse is not None:
+                        self.on_view_in_pulse(self.check, now - self.check_time, seconds, self.until - now)
                     if seconds is not None and now + seconds > self.until:
                         self.until = now + seconds
                         self.last_forward_s = self.until - self.pulse_start
@@ -917,6 +938,10 @@ def main():
                     continuous=args.continuous)
     import threading
     policy_lock = threading.Lock()
+    policy.on_view_in_pulse = lambda view, age, extend, left: record(
+        'view_in_pulse', state=view.get('state'), source=view.get('source'), goal=view.get('goal'),
+        clearance_m=view.get('clearance_m'), path_forward_m=view.get('path_forward_m'),
+        age_s=round(age, 2), extend_s=extend and round(extend, 2), pulse_left_s=round(left, 2))
     try:
         # Keep the context alive on Ctrl+C / SIGINT so the finally block can still send a
         # zero /cmd_vel and disable the motors (with rclpy's handler both failed:
