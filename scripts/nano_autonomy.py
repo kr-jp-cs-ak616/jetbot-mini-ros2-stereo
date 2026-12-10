@@ -30,7 +30,7 @@ import json
 import math
 from pathlib import Path
 import sys
-from time import monotonic
+from time import monotonic, sleep
 
 import numpy as np
 
@@ -618,7 +618,8 @@ BATTERY_AVERAGE_S, BATTERY_HARD_STOP_V = 2., 10.5
 # so the robot stops within that time when views stop coming. Turns stay stop-and-look
 # (2026-12-10 06:26: a pair blurred by a turn gave a false stereo block).
 CONTINUOUS_EXTEND_S = .8
-CONTINUOUS_MAX_AGE_S = .8   # a view older than this extends nothing
+CONTINUOUS_MAX_AGE_S = .8   # a view older than this extends nothing; raised to the check time
+CONTINUOUS_MAX_AGE_CAP_S = 2.   # (a check took ~1.1 s on 2026-12-10 16:07), never past this
 CONTINUOUS_STOP_M = .3      # keep this much of the seen clearance in front at the extension's end
 REVERSE_BELOW_M = .35       # blocked nearer than this right after a forward pulse: back up
 REVERSE_M, MAX_REVERSES = .08, 2
@@ -636,6 +637,7 @@ class Policy:
                  turn_settle_s=.2, continuous=False):
         self.turn_settle = turn_settle_s
         self.continuous, self.pulse_start, self.extended_by = continuous, -math.inf, -math.inf
+        self.continuous_max_age = CONTINUOUS_MAX_AGE_S
         self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
         self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
         self.settle, self.max_check_age = settle_s, max_check_age_s
@@ -784,7 +786,7 @@ class Policy:
         """Seconds more of forward motion a view taken during the pulse allows, or None."""
         c, age = self.check, now - self.check_time
         goal = c.get('goal')
-        if c['state'] != 'clear' or age > CONTINUOUS_MAX_AGE_S:
+        if c['state'] != 'clear' or age > self.continuous_max_age:
             return None
         if goal is not None and goal[0] != 'forward':
             return None                       # a turn is due: finish the pulse, stop, look, turn
@@ -1153,6 +1155,8 @@ def main():
         # A check finishes ~0.6 s after its frames arrived on the Nano; with a fixed 0.5 s age
         # limit no view was ever fresh and the 2026-12-09 14:25 run stood still for 50 s.
         policy.max_check_age = .5 + 1.5 * s['check_ms'][-1] / 1000
+        policy.continuous_max_age = min(CONTINUOUS_MAX_AGE_CAP_S,
+                                        max(CONTINUOUS_MAX_AGE_S, .3 + 1.2 * s['check_ms'][-1] / 1000))
         del s['check_ms'][:-50]
         # Capture time on this clock: arrival of the later frame of the pair.
         with policy_lock:
@@ -1228,7 +1232,7 @@ def main():
             # spin_once runs one callback; after a long check images, status and pose have
             # queued up, and one per loop let /jetbot/status go stale (2026-12-09 17:26
             # goal runs ended status_stale). Drain what is waiting.
-            for _ in range(20):
+            for _ in range(5 if args.continuous else 20):
                 rclpy.spin_once(node, timeout_sec=0.)
             if policy.command == 'stop' and not args.continuous:
                 # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
@@ -1271,6 +1275,10 @@ def main():
                     elapsed_s=round(now - policy.start, 1)))))
             if policy.ended:
                 break
+            if args.continuous:
+                # Give the check thread the GIL: a busy main loop made checks 2.4 s instead
+                # of 1.0 s (2026-12-10 16:05 dry run). /cmd_vel still goes out every ~50 ms.
+                sleep(.04)
     except KeyboardInterrupt:
         reason = 'interrupted'
     except Exception as error:
