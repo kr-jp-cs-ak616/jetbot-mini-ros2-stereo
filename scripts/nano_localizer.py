@@ -11,10 +11,15 @@ Wi-Fi and the position keeps being computed while the PC is unreachable:
 * /jetbot/status: between markers the applied motor PWM carries the position on
   (stopped: unchanged; A/D: rotation only; W/S: straight), with calibrated
   speeds. Its uncertainty grows with time since the last marker.
+* /nano/imu (nano_imu.py, BNO055): while it is fresh, the heading between markers
+  comes from the gyro turned about the measured vertical (tilted mounting and
+  axis signs need no setup), and the motor state only gives the straight speed.
+  Gyro bias is learned while the motors are stopped. Without /nano/imu (or
+  --no-imu) the motor-state turn rates are used as before.
 
 Reported to the PC at --rate Hz:
   /nano/pose       geometry_msgs/PoseWithCovarianceStamped, frame map
-  /nano/pose_json  std_msgs/String: x_m, y_m, yaw_deg, source (marker|motor|none),
+  /nano/pose_json  std_msgs/String: x_m, y_m, yaw_deg, source (marker|motor|imu|none),
                    marker_id, since_marker_s, motion, std_m
 and appended to --log on the Nano.
 
@@ -38,6 +43,9 @@ MAX_CORNER_JITTER_PX = 4.
 MAX_FIX_SPREAD_M = .08
 MAX_FIX_YAW_SPREAD_RAD = math.radians(8)
 MAX_STEP_S = .3
+IMU_TIMEOUT_S = .5
+BIAS_TIME_CONSTANT_S = 5.
+MAX_BIAS_RAD_S = math.radians(1.5)     # faster than this while stopped is a real turn (pushed, coasting)
 
 
 # ---- markers ---------------------------------------------------------------
@@ -136,6 +144,26 @@ def integrate(pose, v, w, dt):
     return x, y, math.atan2(math.sin(new_yaw), math.cos(new_yaw))
 
 
+# ---- IMU -------------------------------------------------------------------
+def update_up(up, accel, alpha=.05):
+    """Low-pass unit vertical (sensor axes) from the accelerometer; keeps the old one
+    while the acceleration is far from 1 g (bumps, hard starts)."""
+    norm = math.sqrt(sum(a * a for a in accel))
+    if not 7. < norm < 12.5:
+        return up
+    new = tuple(a / norm for a in accel)
+    if up is None:
+        return new
+    mixed = tuple(u + alpha * (n - u) for u, n in zip(up, new))
+    length = math.sqrt(sum(m * m for m in mixed))
+    return tuple(m / length for m in mixed)
+
+
+def vertical_rate(gyro, up):
+    """Yaw rate (rad/s, counter-clockwise seen from above) = gyro about the vertical."""
+    return sum(g * u for g, u in zip(gyro, up))
+
+
 def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
     """Pick one of the two planar-marker PnP solutions, or None when it stays ambiguous.
 
@@ -164,10 +192,13 @@ def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
 
 
 class PoseTracker:
-    """Marker fixes reset the pose; motor states carry it on in between."""
+    """Marker fixes reset the pose; the IMU (heading) and motor states carry it on in between."""
 
     def __init__(self, rates, base_std=.03, std_per_second_moving=.05):
         self.rates, self.base_std, self.growth = rates, base_std, std_per_second_moving
+        self.imu_time = None
+        self.gyro_bias = 0.
+        self.imu_turn = 0.        # radians integrated from the IMU since the last fix
         self.pose = None
         self.source = 'none'
         self.marker_id = None
@@ -179,20 +210,41 @@ class PoseTracker:
     def set_motion(self, motion):
         self.motion = motion
 
-    def advance(self, dt):
+    def imu_fresh(self, now):
+        return self.imu_time is not None and now - self.imu_time < IMU_TIMEOUT_S
+
+    def imu_rate(self, rate, now):
+        """One IMU sample: yaw rate (rad/s, CCW) at monotonic time now."""
+        dt = 0. if self.imu_time is None else min(max(now - self.imu_time, 0.), MAX_STEP_S)
+        self.imu_time = now
+        if self.motion == 'stop' and abs(rate - self.gyro_bias) < MAX_BIAS_RAD_S:
+            self.gyro_bias += min(dt / BIAS_TIME_CONSTANT_S, 1.) * (rate - self.gyro_bias)
+        if self.pose is None or dt == 0.:
+            return
+        turn = (rate - self.gyro_bias) * dt
+        x, y, yaw = self.pose
+        yaw += turn
+        self.pose = (x, y, math.atan2(math.sin(yaw), math.cos(yaw)))
+        self.imu_turn += turn
+
+    def advance(self, dt, now=None):
         dt = min(max(dt, 0.), MAX_STEP_S)
         if self.pose is None or self.motion == 'stop':
             return
         v, w = velocity(self.motion, self.rates)
+        imu = now is not None and self.imu_fresh(now)
+        if imu:
+            w = 0.                # heading comes from imu_rate
         self.pose = integrate(self.pose, v, w, dt)
         self.moving_time += dt
         self.motion_seconds[self.motion] = self.motion_seconds.get(self.motion, 0.) + dt
-        self.source = 'motor'
+        self.source = 'imu' if imu else 'motor'
 
     def fix(self, marker_id, fix, now):
         self.pose = (fix['x'], fix['y'], fix['yaw'])
         self.marker_id, self.fix_time, self.moving_time, self.source = marker_id, now, 0., 'marker'
         self.motion_seconds = {}
+        self.imu_turn = 0.
 
     def std(self):
         return self.base_std + self.growth * self.moving_time
@@ -203,7 +255,9 @@ class PoseTracker:
         return dict(x_m=round(self.pose[0], 3), y_m=round(self.pose[1], 3),
                     yaw_deg=round(math.degrees(self.pose[2]), 1), source=self.source,
                     marker_id=self.marker_id, since_marker_s=round(now - self.fix_time, 1),
-                    motion=self.motion, std_m=round(self.std(), 3))
+                    motion=self.motion, std_m=round(self.std(), 3),
+                    imu=self.imu_time is not None and self.imu_fresh(now),
+                    gyro_bias_dps=round(math.degrees(self.gyro_bias), 3))
 
 
 # ---- ROS node --------------------------------------------------------------
@@ -223,6 +277,7 @@ def main():
     parser.add_argument('--backward-speed', type=float, default=.12)
     parser.add_argument('--turn-left-rate', type=float, default=90., help='deg/s at full PWM (calibrate)')
     parser.add_argument('--turn-right-rate', type=float, default=90.)
+    parser.add_argument('--no-imu', action='store_true', help='ignore /nano/imu (motor-state turn rates only)')
     parser.add_argument('--log', type=Path, default=Path.home() / 'nano_pose_logs' /
                         ('nano-pose-%s.jsonl' % datetime.now().strftime('%Y%m%d-%H%M%S')))
     args = parser.parse_args()
@@ -234,7 +289,7 @@ def main():
     import rclpy
     from geometry_msgs.msg import PoseWithCovarianceStamped
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+    from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu
     from std_msgs.msg import String
 
     aruco = cv2.aruco
@@ -256,7 +311,7 @@ def main():
     json_pub = node.create_publisher(String, '/nano/pose_json', 10)
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
-    state = dict(info=None, last_detect=0., last_status=None, windows={})
+    state = dict(info=None, last_detect=0., last_status=None, windows={}, up=None, imu_seen=False)
 
     def record(event, **fields):
         line = json.dumps(dict(time_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
@@ -343,6 +398,7 @@ def main():
             marker_id, fix = best
             before = tracker.pose
             motion_seconds = {k: round(v, 2) for k, v in tracker.motion_seconds.items()}
+            imu_turn_deg = round(math.degrees(tracker.imu_turn), 1) if tracker.imu_fresh(now) else None
             tracker.fix(marker_id, fix, now)
             state['windows'].pop(marker_id, None)
             correction = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
@@ -350,7 +406,7 @@ def main():
                    yaw_deg=round(math.degrees(fix['yaw']), 1), range_m=round(fix['range_m'], 3),
                    correction_cm=None if correction is None else round(correction * 100, 1),
                    predicted_yaw_deg=None if before is None else round(math.degrees(before[2]), 1),
-                   motion_s=motion_seconds)
+                   motion_s=motion_seconds, imu_turn_deg=imu_turn_deg)
 
     def on_status(message):
         now = monotonic()
@@ -361,9 +417,19 @@ def main():
         if not isinstance(report, dict):
             return
         if state['last_status'] is not None:
-            tracker.advance(now - state['last_status'])
+            tracker.advance(now - state['last_status'], now)
         state['last_status'] = now
         tracker.set_motion(motion_state(report.get('pwm')) if report.get('enabled', True) else 'stop')
+
+    def on_imu(message):
+        a, g = message.linear_acceleration, message.angular_velocity
+        state['up'] = update_up(state['up'], (a.x, a.y, a.z))
+        if state['up'] is None:
+            return
+        if not state['imu_seen']:
+            state['imu_seen'] = True
+            record('imu_start', up=[round(u, 3) for u in state['up']])
+        tracker.imu_rate(vertical_rate((g.x, g.y, g.z), state['up']), monotonic())
 
     def publish():
         now = monotonic()
@@ -391,6 +457,8 @@ def main():
         node.create_subscription(CompressedImage, '/stereo/left/image_raw/compressed', on_image,
                                  qos_profile_sensor_data)
     node.create_subscription(String, '/jetbot/status', on_status, 10)
+    if not args.no_imu:
+        node.create_subscription(Imu, '/nano/imu', on_imu, qos_profile_sensor_data)
     node.create_timer(1. / args.rate, publish)
     record('start', markers=sorted(markers))
     try:

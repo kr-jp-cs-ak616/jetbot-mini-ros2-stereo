@@ -186,6 +186,15 @@ python3 nano_localizer.py --markers map2-markers.json
 ros2 topic echo /nano/pose_json
 ```
 
+## BNO055 IMU로 방향 이어 가기 (`scripts/nano_imu.py`)
+
+BNO055는 확장 보드 헤더(Jetson I2C 버스 0, 40핀 27/28)에 주소 0x29로 붙어 있습니다. `nano_imu.py`가 IMUPLUS 모드(지자기 제외, 모터 자기장 때문)로 50 Hz 읽어 `/nano/imu`, `/nano/imu_status`를 냅니다. 컨테이너에 `/dev/i2c-0`이 매핑돼 있어야 합니다.
+
+    docker exec -d jetbot-mini-ros2 bash /config/nano_imu/run.sh
+    python3 nano_imu.py --once     # ROS 없이 값 확인
+
+`/nano/imu`가 들어오는 동안 nano_localizer는 마커 사이 방향을 자이로(가속도로 구한 수직축 기준)로 적분하고, 모터 상태는 직진 속도에만 씁니다. 모터가 멈춘 동안 자이로 바이어스를 학습합니다. IMU가 0.5초 끊기면 예전 회전 속도로 돌아갑니다(`--no-imu`로 끌 수 있음). `/nano/pose_json`의 source는 `imu`, marker_fix 기록에 `imu_turn_deg`가 남습니다.
+
 ## 회전 속도 보정 (`scripts/calibrate_turn_rate.py`)
 
 nano_localizer는 A/D 동안 고정 회전 속도(기본 90°/s)로 방향을 이어 갑니다. 마커를 본 뒤 제자리에서 돌고 다시 마커를 보면, 두 마커 방향의 차이(한 바퀴 단위는 현재 속도로 맞춤)와 로그의 왼쪽/오른쪽 회전 시간으로 속도를 최소제곱으로 맞춥니다. 전진/후진이 섞인 구간은 버립니다.
