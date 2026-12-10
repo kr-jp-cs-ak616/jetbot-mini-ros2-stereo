@@ -426,3 +426,32 @@ def test_planner_point_goal_is_done_when_reached_whatever_the_heading():
         assert g.advise((.5, .2, 1.))[0] in ('turn', 'forward')
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_patrol_skips_the_goal_when_there_is_no_clear_way():
+    p = m.Policy(settle_s=0., turn_settle_s=0., max_turns_without_clear=2, turn_pulse_s=.1)
+    skipped = []
+    p.on_stuck = lambda reason: skipped.append(reason) or len(skipped) < 2
+    ready(p)
+    t = 0.
+    for attempt in range(2):
+        for _ in range(2):
+            t += .2; view(p, 'blocked', t); p.on_status(OK, t); p.on_image(t)
+            assert p.step(t)[0] in ('left', 'right')
+            t += .2; p.on_status(OK, t)
+            assert p.step(t) == ('stop', 'pulse_done')
+        t += .1; view(p, 'blocked', t); p.on_status(OK, t); p.on_image(t)
+        if attempt == 0:
+            assert p.step(t) == ('stop', 'goal_skipped') and not p.ended
+            assert p.step(t) == ('stop', 'waiting_for_view')      # needs a new view first
+        else:
+            assert p.step(t) == ('stop', 'no_clear_way') and p.ended   # last goal: patrol over
+    assert skipped == ['no_clear_way', 'no_clear_way']
+
+
+def test_battery_still_ends_a_patrol():
+    p = m.Policy()
+    p.on_stuck = lambda reason: True
+    ready(p)
+    p.on_status(dict(OK, battery_voltage=10.2), .1); p.on_image(.1)
+    assert p.step(.1)[1].startswith('battery') and p.ended
