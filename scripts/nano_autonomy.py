@@ -306,7 +306,6 @@ def marker_to_look_at(pose, markers, walls):
 
 
 NEAR_GOAL_M, NEAR_GOAL_MAX_STD_M = .3, .15
-MAP_OVER_WALL_M = .15       # map wall this much nearer than the seen floor line blocks (combine)
 NARROW_MIN_WALL_M, NARROW_MAX_STD_M = .22, .15
 OPEN_MAX_STD_M = .2         # pose std usable on open floor (see pose_std_limit)
 RELOOK_MAX_STD_M = .3       # a little past MAP_MAX_STD_M: turn to a readable marker, not a full search turn
@@ -442,8 +441,8 @@ def path_forward(result, goal, pulse_m):
 def combine(stereo, wall, room=None):
     """Corridor state from the wall floor lines, stereo and the room map, camera first.
 
-    0. The map (trusted pose) has a wall clearly nearer than the floor line the camera sees:
-       blocked (a wall end or corner beside the image edge shows no floor line).
+    0. The map (trusted pose) says blocked: blocked. The camera may only add blocks, never
+       clear a map block (a wall end or corner beside the image edge shows no floor line).
     1. A wall floor line inside the check distance: blocked. A floor line spanning the
        corridor beyond it: clear (on the glossy floor stereo reports false obstacles at
        0.38-0.46 m, and anything really in between would hide part of the line).
@@ -454,8 +453,7 @@ def combine(stereo, wall, room=None):
     The map's turn hint (side with more room) is used when the camera gives none.
     """
     room = room or dict(state='unknown', clearance_m=None)
-    if (wall['state'] == 'clear' and room['state'] == 'blocked' and room.get('clearance_m') is not None
-            and room['clearance_m'] < (wall.get('clearance_m') or math.inf) - MAP_OVER_WALL_M):
+    if room['state'] == 'blocked' and 'blocked' not in (wall['state'], stereo['state']):
         # 2026-12-10 17:28: the floor line of the partition 0.7-0.9 m ahead said 'clear'
         # while the map had the partition's east end 0.28 -> 0.02 m ahead; the robot drove
         # into it. A wall end or corner near the image edge leaves no floor line to see,
