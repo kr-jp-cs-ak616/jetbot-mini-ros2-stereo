@@ -619,3 +619,76 @@ def test_goal_timeout_ends_with_its_own_reason():
     ready(p)
     p.on_check(dict(state='clear', clearance_m=1., goal=('end', 'goal_skipped_timeout')), .1)
     assert p.step(.1) == ('stop', 'goal_skipped_timeout')
+
+
+def continuous_policy():
+    p = m.Policy(settle_s=0., turn_settle_s=0., continuous=True)
+    ready(p)
+    return p
+
+
+def test_continuous_clear_view_in_pulse_extends_forward():
+    p = continuous_policy()
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', .045)), .1)
+    assert p.step(.1) == ('forward', 'goal_forward')        # 0.3 s pulse
+    first_end = p.until
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', .9)), .2)
+    assert p.step(.3) == ('forward', 'continued')
+    assert p.until > first_end and p.until <= .3 + m.CONTINUOUS_EXTEND_S + 1e-9
+    assert p.counts['continued'] == 1
+    assert p.step(.31) == ('forward', 'pulse')          # same view: no second extension
+
+
+def test_continuous_extension_respects_clearance_and_waypoint():
+    p = continuous_policy()
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .1)
+    p.step(.1)
+    end = p.until
+    # 0.35 m seen, 0.3 m kept: 5 cm minus what was driven since the view -> too little
+    p.on_check(dict(state='clear', clearance_m=.35, goal=('forward', 1.)), .2)
+    assert p.step(.3) == ('forward', 'pulse') and p.until == end
+    # waypoint 0.06 m away limits it too
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', .06)), .25)
+    assert p.step(.3) == ('forward', 'pulse') and p.until == end
+
+
+def test_continuous_stale_unknown_or_turn_views_do_not_extend():
+    p = continuous_policy()
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .1)
+    p.step(.1)
+    end = p.until
+    p.on_check(dict(state='unknown', clearance_m=None, goal=('forward', 1.)), .15)
+    assert p.step(.2)[1] == 'pulse'
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('turn', 'left', .3)), .16)
+    assert p.step(.2)[1] == 'pulse'
+    p.until = 5.
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .17)
+    late = .17 + m.CONTINUOUS_MAX_AGE_S + .1
+    p.on_status(OK, late); p.on_image(late)
+    assert p.step(late)[1] == 'pulse'
+    assert p.until == 5.
+
+
+def test_continuous_blocked_view_stops_at_once_and_pulse_ends_without_views():
+    p = continuous_policy()
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .1)
+    p.step(.1)
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .2)
+    p.step(.25)
+    p.on_check(dict(state='blocked', clearance_m=.45), .4)
+    assert p.step(.45) == ('stop', 'blocked_while_moving')
+    q = continuous_policy()
+    q.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .1)
+    q.step(.1)
+    q.on_status(OK, q.until); q.on_image(q.until)
+    assert q.step(q.until + .01) == ('stop', 'pulse_done')
+
+
+def test_stop_and_look_is_unchanged_without_continuous():
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .1)
+    p.step(.1)
+    end = p.until
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .2)
+    assert p.step(.3) == ('forward', 'pulse') and p.until == end
