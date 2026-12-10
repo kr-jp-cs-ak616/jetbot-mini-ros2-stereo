@@ -45,6 +45,7 @@ SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the tur
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
 SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
+MAX_MOVING_FRAMES = 20     # --continuous: non-clear pairs taken while driving forward
 MAX_BLOCKED_FRAMES = 40    # stereo pairs kept per run when the check says 'blocked'
 MIN_DEPTH_M = .38          # nearer depth is mostly false floor matches (see assess)
 
@@ -212,7 +213,10 @@ def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=WALL_CORRIDOR
 
 
 MAP_MAX_TURN_S = 3.          # turning since the last marker fix (~85 deg at 0.5 rad/s)
-POSE_BASE_STD_M, POSE_STD_PER_FORWARD_S = .03, .05
+# 0.05/s (~0.4 m per metre at ~0.13 m/s) was ~4x the error seen at re-fixes: 2026-12-10 runs,
+# 0.02-0.04 m off after ~0.26 m forward (5 re-fixes). 0.025/s (~0.2 /m) keeps 2x margin and
+# lets the planner use ~0.36 m of forward driving between fixes instead of ~0.18 m.
+POSE_BASE_STD_M, POSE_STD_PER_FORWARD_S = .03, .025
 
 
 def driven_since_fix(pulses, now, since_marker_s):
@@ -1057,7 +1061,7 @@ def main():
         return advice
 
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
-             check_ms=[], decision=None, blocked_saved=0)
+             check_ms=[], decision=None, blocked_saved=0, moving_saved=0)
 
     record_lock = threading.Lock()
 
@@ -1194,11 +1198,18 @@ def main():
         with policy_lock:
             policy.on_check(result, min(ml, mr))
         s['result'] = result
-        if result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES:
+        moving = args.continuous and policy.command == 'forward'
+        if ((result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES)
+                or (moving and result['state'] != 'clear' and s['moving_saved'] < MAX_MOVING_FRAMES)):
             # Keep the pair so a blocked view can be checked later (scripts/annotate_check.py);
-            # the 2026-12-10 patrol stopped on 'blocked' views nobody could look at.
-            s['blocked_saved'] += 1
-            name = 'blocked-%s' % datetime.now().strftime('%H%M%S-%f')[:10]
+            # the 2026-12-10 patrol stopped on 'blocked' views nobody could look at. With
+            # --continuous also non-clear views taken while driving forward (17:01 m22 run:
+            # every one was stereo 'unknown', cause not yet known).
+            if moving:
+                s['moving_saved'] += 1
+            else:
+                s['blocked_saved'] += 1
+            name = '%s-%s' % ('moving' if moving else 'blocked', datetime.now().strftime('%H%M%S-%f')[:10])
             photo_dir.mkdir(parents=True, exist_ok=True)
             for side, raw in (('left', left), ('right', right)):
                 path = photo_dir / ('%s-%s.jpg' % (name, side))
@@ -1206,7 +1217,8 @@ def main():
                     path.write_bytes(bytes(raw.data))
                 else:
                     cv2.imwrite(str(path), to_color(raw))
-            record('blocked_frames', file=str(photo_dir / name), source=result.get('source'),
+            record('moving_frames' if moving else 'blocked_frames', file=str(photo_dir / name),
+                   source=result.get('source'), state=result['state'], stereo=result.get('stereo_state'),
                    clearance_m=result.get('clearance_m'), pose=pose_now)
 
     def call_enable(value):
