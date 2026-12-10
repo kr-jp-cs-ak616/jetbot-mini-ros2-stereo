@@ -692,3 +692,17 @@ def test_stop_and_look_is_unchanged_without_continuous():
     end = p.until
     p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .2)
     assert p.step(.3) == ('forward', 'pulse') and p.until == end
+
+
+def test_continuous_age_limit_follows_slow_checks_and_counts_the_driven_distance():
+    p = continuous_policy()
+    p.continuous_max_age = 1.6
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', .045)), .1)
+    p.step(.1)
+    p.on_check(dict(state='clear', clearance_m=1.5, goal=('forward', 1.)), .2)
+    p.on_status(OK, 1.3); p.on_image(1.3)
+    p.until = 1.4
+    assert p.step(1.3) == ('forward', 'continued')       # 1.1 s old view still used
+    p.on_check(dict(state='clear', clearance_m=.45, goal=('forward', 1.)), .25)
+    end = p.until
+    assert p.step(1.35)[1] == 'pulse' and p.until == end  # 0.45-0.3-0.165 m: too little
