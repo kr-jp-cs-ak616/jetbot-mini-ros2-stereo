@@ -1258,7 +1258,8 @@ def main():
                             policy._end('check_error')
                     if s['last'] == before:
                         worker_stop.wait(.01)
-            threading.Thread(target=check_worker, daemon=True).start()
+            s['worker'] = threading.Thread(target=check_worker, daemon=True)
+            s['worker'].start()
         while rclpy.ok():
             rclpy.spin_once(node, timeout_sec=.01)
             # spin_once runs one callback; after a long check images, status and pose have
@@ -1317,6 +1318,8 @@ def main():
         reason = 'error %s' % error
     finally:
         worker_stop.set()
+        if s.get('worker') is not None:
+            s['worker'].join(timeout=5)     # a check still running would write to the closed log
         try:
             cmd_pub.publish(Twist())
             if enabled:
