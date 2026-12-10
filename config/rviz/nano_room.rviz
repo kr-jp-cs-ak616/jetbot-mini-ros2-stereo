@@ -1,0 +1,72 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.5
+      Plane Cell Count: 12
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/Map
+      Name: map2_room
+      Enabled: true
+      Alpha: 0.6
+      Color Scheme: map
+      Topic:
+        Value: /room/map
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/MarkerArray
+      Name: walls and markers
+      Enabled: true
+      Topic:
+        Value: /room/markers
+        Durability Policy: Transient Local
+        Reliability Policy: Reliable
+    - Class: rviz_default_plugins/Path
+      Name: planned route
+      Enabled: true
+      Color: 215; 48; 31
+      Line Width: 0.02
+      Line Style: Billboards
+      Topic:
+        Value: /room/plan
+    - Class: rviz_default_plugins/PoseWithCovariance
+      Name: nano pose
+      Enabled: true
+      Color: 142; 68; 173
+      Shape: Arrow
+      Shaft Length: 0.2
+      Shaft Radius: 0.02
+      Head Length: 0.06
+      Head Radius: 0.05
+      Covariance:
+        Value: true
+        Position:
+          Value: true
+          Scale: 2
+          Alpha: 0.3
+        Orientation:
+          Value: true
+          Scale: 1
+      Topic:
+        Value: /nano/pose
+  Global Options:
+    Fixed Frame: map
+    Background Color: 245; 245; 245
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Name: Current View
+      Scale: 160
+      X: -0.8
+      Y: 0.9
+      Angle: 0
+Window Geometry:
+  Width: 1100
+  Height: 800
