@@ -819,3 +819,18 @@ def test_partition_end_approach_from_the_north_is_blocked_by_the_map():
         assert r['state'] == 'blocked', (x, y, room)
         if (x, y) != (.472, .76):      # heading south-east, clear of the end on the route corridor
             assert m.path_forward(r, ('forward', 1., .5), .04)['state'] == 'blocked', (x, y, room)
+
+
+def test_stereo_row_offset_finds_a_vertical_shift():
+    cv2 = pytest.importorskip('cv2')
+    rng = np.random.default_rng(1)
+    img = (rng.random((240, 320)) * 255).astype(np.uint8)
+    img = cv2.GaussianBlur(cv2.resize(img, (640, 480), interpolation=cv2.INTER_NEAREST), (3, 3), 0)
+    right = np.roll(img, -20, axis=1)                      # 20 px disparity, rows aligned
+    off, n = m.stereo_row_offset(cv2, img, right)
+    assert n >= m.STEREO_MIN_MATCHES and abs(off) < 1
+    low = np.roll(right, 43, axis=0)                       # 12-10: right image 43 px lower
+    off, _ = m.stereo_row_offset(cv2, img, low)
+    assert off == pytest.approx(43, abs=1.5)
+    blank = np.full_like(img, 128)
+    assert m.stereo_row_offset(cv2, img, blank)[0] is None
