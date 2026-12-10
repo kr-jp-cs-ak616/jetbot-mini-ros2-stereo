@@ -295,10 +295,17 @@ import math  # noqa: E402
 import pytest  # noqa: E402
 
 
-def _room():
+def _room(obstacles=False):
+    """Room walls and markers. The planner tests below replay poses from runs before the
+    fire extinguisher was put on the map (2026-12-10 16:20); some start where it now is,
+    so by default they use the room without the 'obstacles' list."""
     import json as _json
-    d = _json.loads((ROOT / 'docker/nano_autonomy/room_walls.json').read_text())
-    return m.load_room(ROOT / 'docker/nano_autonomy/room_walls.json'), d['markers']
+    path = ROOT / 'docker/nano_autonomy/room_walls.json'
+    d = _json.loads(path.read_text())
+    walls = m.load_room(path)
+    if not obstacles:
+        walls = d['walls'] + d.get('map2_walls', [])
+    return walls, d['markers']
 
 
 def test_planner_finds_a_route_around_the_partition_to_marker_23():
@@ -706,3 +713,19 @@ def test_continuous_age_limit_follows_slow_checks_and_counts_the_driven_distance
     p.on_check(dict(state='clear', clearance_m=.45, goal=('forward', 1.)), .25)
     end = p.until
     assert p.step(1.35)[1] == 'pulse' and p.until == end  # 0.45-0.3-0.165 m: too little
+
+
+def test_fixed_extinguisher_is_a_closed_obstacle_the_route_to_24_avoids():
+    """16:13 m24 run: blocked 90 s at an extinguisher not on the map."""
+    data = dict(obstacles=dict(extinguishers=[dict(name='e', x_m=-.18, y_m=.77, radius_m=.1)]))
+    ring = m.obstacle_walls(data)
+    assert len(ring) == 8 and ring[0][0] == ring[-1][1]
+    assert m.ray_hit((-.6, .77), (1., 0.), ring) == pytest.approx(.32, abs=.01)
+    walls, markers = _room(obstacles=True)
+    try:
+        g = m.GoalPlanner(walls, markers['24'])
+        path, miss = g.plan((-1.129, .094))
+        assert miss < .05
+        assert min(math.hypot(x + .18, y - .77) for x, y in path) > .25
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
