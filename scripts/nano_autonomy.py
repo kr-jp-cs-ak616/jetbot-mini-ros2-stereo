@@ -45,6 +45,7 @@ SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the tur
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
 SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
+CAMERA_WAIT_S = 30.        # past the 3 s image timeout, wait this long for the capture to come back
 MAX_MOVING_FRAMES = 20     # --continuous: non-clear pairs taken while driving forward
 MAX_BLOCKED_FRAMES = 40    # stereo pairs kept per run when the check says 'blocked'
 MIN_DEPTH_M = .38          # nearer depth is mostly false floor matches (see assess)
@@ -687,6 +688,7 @@ class Policy:
         self.turn_settle = turn_settle_s
         self.continuous, self.pulse_start, self.extended_by = continuous, -math.inf, -math.inf
         self.continuous_max_age = CONTINUOUS_MAX_AGE_S
+        self.camera_wait, self.waiting_camera_since = CAMERA_WAIT_S, None
         self.on_view_in_pulse = None      # (view, age_s, extension_s or None, pulse_left_s): for the log
         self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
         self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
@@ -755,7 +757,16 @@ class Policy:
             if average < self.min_battery:
                 return self._end('battery %.2f V' % average)
         if now - self.image_time > self.image_timeout:
-            return self._end('camera_stale')
+            # The CSI capture dies every 10-20 min; the Nano's camera watchdog restarts it in
+            # ~5-10 s. Stand still and wait for it, then go on with a fresh view.
+            if now - self.image_time > self.image_timeout + self.camera_wait:
+                return self._end('camera_stale')
+            if self.command != 'stop' or self.waiting_camera_since is None:
+                self.counts['camera_wait'] = self.counts.get('camera_wait', 0) + 1
+                self.waiting_camera_since = now
+            self.command, self.until, self.check, self.stopped_at = 'stop', -math.inf, None, now
+            return 'stop', 'camera_wait'
+        self.waiting_camera_since = None
         if self.command != 'stop':
             if now < self.until:
                 # A pair taken during the pulse may stop a forward move, never start one.

@@ -92,7 +92,9 @@ def test_ends_on_limits():
     assert p.step(1.5) == ('stop', 'status_stale')
     p = m.Policy(image_timeout_s=1.); ready(p)
     p.on_status(OK, 1.5)
-    assert p.step(1.5) == ('stop', 'camera_stale')
+    assert p.step(1.5) == ('stop', 'camera_wait')
+    p.on_status(OK, 1.6 + m.CAMERA_WAIT_S)
+    assert p.step(1.6 + m.CAMERA_WAIT_S) == ('stop', 'camera_stale')
     p = m.Policy(); ready(p)
     p.on_status(dict(OK, fault='overcurrent'), .1)
     assert p.step(.1) == ('stop', 'fault overcurrent')
@@ -754,3 +756,25 @@ def test_open_floor_and_the_narrow_corridor_allow_a_looser_pose_but_wall_corners
         assert m.nearest_wall_m((0., 0.), [[[1., -1.], [1., 1.]]]) == pytest.approx(1.)
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_camera_dropout_pauses_then_resumes_with_a_fresh_view():
+    """17:05: the CSI capture died mid-run and the run ended camera_stale."""
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=1.5), .1)
+    assert p.step(.1)[0] == 'forward'
+    p.on_status(OK, 4.)
+    assert p.step(4.) == ('stop', 'camera_wait')          # frames stopped at 0 s
+    p.on_status(OK, 10.)
+    assert p.step(10.) == ('stop', 'camera_wait')
+    p.on_check(dict(state='clear', clearance_m=1.5), 9.)   # a view from before the gap ended
+    p.on_image(12.); p.on_status(OK, 12.)
+    assert p.step(12.) == ('stop', 'waiting_for_view')
+    p.on_check(dict(state='clear', clearance_m=1.5), 12.1)
+    assert p.step(12.2)[0] == 'forward'
+    assert p.counts['camera_wait'] == 1
+    q = m.Policy()
+    ready(q)
+    q.on_status(OK, 40.)
+    assert q.step(40.) == ('stop', 'camera_stale')         # gone longer than 3 + 30 s
