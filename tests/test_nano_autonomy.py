@@ -523,3 +523,22 @@ def test_pose_hint_replaces_an_old_fix_until_a_new_one():
     assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
     fresh = dict(old, since_marker_s=.5)
     assert m.map_pose(fresh, [], 300., started_at=200., hint=(0., 1.5, 180.))['x_m'] == -.228
+
+
+def test_route_to_marker_23_from_north_of_the_upper_partition():
+    """2026-12-10: the robot was put at (0.2, 1.85) facing -x, outside the 3d-marker survey."""
+    walls, markers = _room()
+    try:
+        room = m.map_corridor(dict(x_m=.2, y_m=1.85, yaw_deg=180., std_m=.05), walls, .5)
+        assert room['state'] == 'clear' and room['clearance_m'] > 1.5         # surveyed now
+        north = m.map_corridor(dict(x_m=.2, y_m=1.85, yaw_deg=90., std_m=.05), walls, .5)
+        assert north['clearance_m'] == pytest.approx(.425, abs=.03)           # map2 north wall
+        g = m.GoalPlanner(walls, markers['23'])
+        path, miss = g.plan((.2, 1.85))
+        assert miss < .05
+        west_end = min(range(len(path)), key=lambda i: path[i][0] if path[i][1] > 1.2 else 9)
+        assert path[west_end][0] < -.5                                         # past the partition's tip
+        assert all(p[1] > 1.6 for p in path[:10])                              # west first, then south
+        assert g.advise((.2, 1.85, math.pi))[0] == 'forward'
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]

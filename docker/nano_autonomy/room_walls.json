@@ -365,9 +365,29 @@
     -1.35,
     2.25
    ]
+  ],
+  [
+   [
+    -0.45,
+    2.275
+   ],
+   [
+    1.35,
+    2.275
+   ]
+  ],
+  [
+   [
+    -0.4875,
+    1.375
+   ],
+   [
+    -0.439,
+    1.375
+   ]
   ]
  ],
- "map2_note": "maps/map2-room-reference-20261118/map2_room west of x=-0.44 only (3d-marker has no survey there); occupancy-grid walls, ~3 cm (median 3.1 cm vs 3d-marker on shared walls)",
+ "map2_note": "maps/map2-room-reference-20261118/map2_room where 3d-marker has no survey: west of x=-0.44, and north of the upper partition (north wall y=2.275, x -0.45..1.35; the partition's west tip reaches x=-0.49 in map2); occupancy-grid walls, ~3 cm (median 3.1 cm vs 3d-marker on shared walls)",
  "survey_regions": [
   [
    -0.45,
@@ -380,6 +400,12 @@
    -0.44,
    -0.45,
    2.28
+  ],
+  [
+   -0.45,
+   1.38,
+   1.4,
+   2.3
   ]
  ]
 }
