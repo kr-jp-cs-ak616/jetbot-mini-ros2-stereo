@@ -194,8 +194,14 @@ def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
 class PoseTracker:
     """Marker fixes reset the pose; the IMU (heading) and motor states carry it on in between."""
 
-    def __init__(self, rates, base_std=.03, std_per_second_moving=.05, gyro_scale=1.):
+    # Position std grows with driving, not with in-place turns. 0.05 m per second of any
+    # motion was ~4x the error seen at re-fixes on 2026-12-10 (0.02-0.04 m after ~0.26 m
+    # forward) and grew on turns, so a pose fixed before a run was untrusted after a few
+    # turns. 0.025 per driving second (~0.2 m per metre, ~2x what was seen); turns 0.005/s.
+    def __init__(self, rates, base_std=.03, std_per_second_moving=.025, gyro_scale=1.,
+                 std_per_second_turning=.005):
         self.rates, self.base_std, self.growth = rates, base_std, std_per_second_moving
+        self.turn_growth = std_per_second_turning
         self.gyro_scale = gyro_scale
         self.imu_time = None
         self.gyro_bias = 0.
@@ -205,6 +211,7 @@ class PoseTracker:
         self.marker_id = None
         self.fix_time = None
         self.moving_time = 0.
+        self.driving_time = 0.    # forward/backward seconds since the last fix
         self.motion = 'stop'
         self.motion_seconds = {}   # time spent in each motor state since the last fix
 
@@ -238,17 +245,21 @@ class PoseTracker:
             w = 0.                # heading comes from imu_rate
         self.pose = integrate(self.pose, v, w, dt)
         self.moving_time += dt
+        if self.motion in ('forward', 'backward'):
+            self.driving_time += dt
         self.motion_seconds[self.motion] = self.motion_seconds.get(self.motion, 0.) + dt
         self.source = 'imu' if imu else 'motor'
 
     def fix(self, marker_id, fix, now):
         self.pose = (fix['x'], fix['y'], fix['yaw'])
         self.marker_id, self.fix_time, self.moving_time, self.source = marker_id, now, 0., 'marker'
+        self.driving_time = 0.
         self.motion_seconds = {}
         self.imu_turn = 0.
 
     def std(self):
-        return self.base_std + self.growth * self.moving_time
+        return (self.base_std + self.growth * self.driving_time
+                + self.turn_growth * (self.moving_time - self.driving_time))
 
     def report(self, now):
         if self.pose is None:
