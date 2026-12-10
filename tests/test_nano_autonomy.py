@@ -515,15 +515,52 @@ def test_planner_keeps_wider_off_the_partition_where_the_room_allows():
 
 
 def test_pose_hint_replaces_an_old_fix_until_a_new_one():
-    """Carried by hand to (0, 1.5): the localizer still said (-0.23, 0.82) with std 0.03."""
-    old = dict(x_m=-.228, y_m=.821, yaw_deg=-176.7, std_m=.03, since_marker_s=185.)
-    p = m.map_pose(old, [], 300., started_at=200., hint=(0., 1.5, 180.))
-    assert (p['x_m'], p['y_m'], p['yaw_deg'], p['source']) == (0., 1.5, 180., 'hint')
-    assert p['std_m'] >= m.HINT_STD_M
-    assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
-    fresh = dict(old, since_marker_s=.5)
-    assert m.map_pose(fresh, [], 300., started_at=200., hint=(0., 1.5, 180.))['x_m'] == -.228
+    """Carried by hand to (0.2, 1.85): the localizer still said (-0.23, 0.82) with std 0.03."""
+    old = dict(x_m=-.228, y_m=.821, yaw_deg=-176.7, std_m=.03, since_marker_s=185., source='imu')
+    hint = m.HintPose((.2, 1.85, 180.))
+    p = m.map_pose(old, [], 300., started_at=200., hint=hint)
+    assert (p['x_m'], p['y_m'], p['yaw_deg'], p['source']) == (.2, 1.85, 180., 'hint')
+    assert p['std_m'] == pytest.approx(m.HINT_STD_M)
+    assert m.pose_trusted(p)
+    # the localizer moves 0.3 m along its own heading (-176.7 deg) and turns 10 deg left:
+    # the hint moves 0.3 m along 180 deg and turns the same
+    moved = dict(old, x_m=-.228 + .3 * math.cos(math.radians(-176.7)),
+                 y_m=.821 + .3 * math.sin(math.radians(-176.7)), yaw_deg=-166.7, since_marker_s=190.)
+    q = m.map_pose(moved, [], 305., started_at=200., hint=hint)
+    assert (q['x_m'], q['y_m']) == pytest.approx((-.1, 1.85), abs=.002)
+    assert q['yaw_deg'] == pytest.approx(-170., abs=.2)
+    assert q['std_m'] == pytest.approx(m.HINT_STD_M + m.HINT_STD_PER_M * .3, abs=.002)
+    # a marker fix in this run ends hint mode
+    fresh = dict(old, since_marker_s=.5, source='marker')
+    assert m.map_pose(fresh, [], 300., started_at=200., hint=hint)['x_m'] == -.228
 
+
+def test_hint_pose_is_spent_after_one_metre_then_search():
+    hint = m.HintPose((.2, 1.85, 180.))
+    base = dict(x_m=0., y_m=0., yaw_deg=0., std_m=.03, since_marker_s=500.)
+    for x in np.arange(0., 1.01, .1):
+        p = hint(dict(base, x_m=float(x)))
+    assert p['source'] == 'hint' and m.pose_trusted(p)
+    p = hint(dict(base, x_m=1.05))
+    assert p['source'] == 'hint_spent' and not m.pose_trusted(p)
+    assert m.map_corridor(p, ROOM, .5)['reason'] == 'pose_not_trusted'
+
+
+def test_hint_mode_map_check_keeps_two_std_and_camera_still_stops():
+    walls, markers = _room()
+    try:
+        p = m.HintPose((.2, 1.85, 180.))(dict(x_m=0., y_m=0., yaw_deg=0., std_m=.03))
+        room = m.map_corridor(p, walls, .5)
+        assert room['state'] == 'clear' and room['margin_m'] == pytest.approx(.4)
+        # facing the north wall 0.42 m away: blocked, and too tight for a route step
+        north = m.map_corridor(dict(p, yaw_deg=90.), walls, .5)
+        unknown = dict(state='unknown', clearance_m=None)
+        step = m.path_forward(m.combine(unknown, unknown, north), ('forward', 2., .5), .04)
+        assert step['state'] == 'blocked'
+        camera = m.combine(dict(state='blocked', clearance_m=.45), unknown, room)
+        assert m.path_forward(camera, ('forward', 2., .5), .04)['state'] == 'blocked'
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
 
 def test_route_to_marker_23_from_north_of_the_upper_partition():
     """2026-12-10: the robot was put at (0.2, 1.85) facing -x, outside the 3d-marker survey."""

@@ -210,7 +210,56 @@ def driven_since_fix(pulses, now, since_marker_s):
     return forward, turn
 
 
-HINT_STD_M = .2             # a hand-placed pose hint: never trusted for the map or the planner
+HINT_STD_M = .2             # a hand-placed pose hint (--pose-hint) starts with this std
+HINT_STD_PER_M = .2         # ... growing with the distance driven on it
+HINT_BUDGET_M = 1.          # at most this far on the hint; then search for a marker and stop
+SPENT_STD_M = 1.
+
+
+class HintPose:
+    """Pose from a hand-placed hint, moved by what the localizer measured since then.
+
+    The robot was carried (2026-12-10: to (0.2, 1.85) facing -x, no marker in view); the
+    localizer still reports the old fix. The hint takes its place: the first report seen is
+    the anchor, and later reports move the hint by the same motion (motor odometry, IMU yaw).
+    The std starts at HINT_STD_M and grows HINT_STD_PER_M per metre; the map check subtracts
+    2 std. Past HINT_BUDGET_M driven the pose is spent (std SPENT_STD_M): no route, search.
+    Camera blocks are not affected. The first marker fix in this run ends hint mode
+    (map_pose stops calling this).
+    """
+
+    def __init__(self, hint, budget_m=HINT_BUDGET_M):
+        self.hint, self.budget = tuple(hint), budget_m
+        self.anchor = self.last = None
+        self.travel = 0.
+
+    def __call__(self, p):
+        x, y, yaw = p['x_m'], p['y_m'], math.radians(p['yaw_deg'])
+        if self.anchor is None:
+            self.anchor = (x, y, yaw)
+        else:
+            self.travel += math.hypot(x - self.last[0], y - self.last[1])
+        self.last = (x, y)
+        ax, ay, ayaw = self.anchor
+        hx, hy, hyaw = self.hint[0], self.hint[1], math.radians(self.hint[2])
+        c, s_ = math.cos(-ayaw), math.sin(-ayaw)
+        fx, fy = c * (x - ax) - s_ * (y - ay), s_ * (x - ax) + c * (y - ay)       # in the anchor frame
+        c, s_ = math.cos(hyaw), math.sin(hyaw)
+        out = dict(p, x_m=round(hx + c * fx - s_ * fy, 3), y_m=round(hy + s_ * fx + c * fy, 3),
+                   yaw_deg=round(math.degrees(math.atan2(math.sin(hyaw + yaw - ayaw), math.cos(hyaw + yaw - ayaw))), 1),
+                   source='hint', hint_travel_m=round(self.travel, 3))
+        if self.travel > self.budget:
+            return dict(out, std_m=SPENT_STD_M, source='hint_spent')
+        return dict(out, std_m=round(HINT_STD_M + HINT_STD_PER_M * self.travel, 3))
+
+
+def pose_trusted(p, age_s=0.):
+    """A marker-based pose within MAP_MAX_STD_M, or a hint pose that has budget left."""
+    if 'x_m' not in p or age_s > MAP_MAX_AGE_S:
+        return False
+    if p.get('source') == 'hint':
+        return p.get('std_m', 1.) < SPENT_STD_M
+    return p.get('std_m', 1.) <= MAP_MAX_STD_M
 
 
 def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
@@ -228,11 +277,10 @@ def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
     if now - p['since_marker_s'] < started_at:
         # Fixed before this run: motion since then (a hand move, another program's turns)
         # is not in pulses, so keep the localizer's own std. With a hint (the robot was
-        # carried, --pose-hint) the old fix is wrong: report the hint, untrusted, until a
-        # marker fix in this run.
+        # carried, --pose-hint) the old fix is wrong: the hint stands in until a marker fix
+        # in this run (HintPose).
         if hint is not None:
-            return dict(p, x_m=hint[0], y_m=hint[1], yaw_deg=hint[2], std_m=max(HINT_STD_M, p.get('std_m', 0.)),
-                        source='hint')
+            return hint(p)
         return p
     forward, turn = driven_since_fix(pulses, now, p['since_marker_s'])
     if turn > MAP_MAX_TURN_S:
@@ -243,7 +291,7 @@ def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
 def map_corridor(pose_report, walls, check_distance_m, now_age_s=0.):
     """'clear'/'blocked' from the room map with a trusted pose, else 'unknown'."""
     p = pose_report or {}
-    if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or now_age_s > MAP_MAX_AGE_S:
+    if not pose_trusted(p, now_age_s):
         return dict(state='unknown', clearance_m=None, reason='pose_not_trusted')
     if not any(x0 <= p['x_m'] <= x1 and y0 <= p['y_m'] <= y1 for x0, x1, y0, y1 in SURVEY_REGIONS):
         return dict(state='unknown', clearance_m=None, reason='outside_survey')
@@ -758,8 +806,9 @@ def main():
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
     parser.add_argument('--camera-pitch', type=float, default=so.DEFAULT_PITCH_DEG)
     parser.add_argument('--pose-hint', type=lambda t: tuple(float(v) for v in t.split(',')), default=None,
-                        help="'x,y,yaw_deg' where the robot was put by hand: replaces a marker fix from "
-                             "before the run, untrusted (std %.1f m) until a new fix" % HINT_STD_M)
+                        help="'x,y,yaw_deg' where the robot was put by hand: stands in for a marker fix from "
+                             "before the run (std %.1f m + %.1f/m, at most %.1f m driven) until a new fix"
+                             % (HINT_STD_M, HINT_STD_PER_M, HINT_BUDGET_M))
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
     parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
     parser.add_argument('--replay-limit', type=int, default=1000)
@@ -794,6 +843,7 @@ def main():
     goals = parse_goals(args.patrol, markers) if args.patrol else (
         [('marker', args.goal_marker)] if args.goal_marker is not None else [])
     patrol = dict(index=0, laps=0, since=None, snapshot=None)
+    hint_pose = HintPose(args.pose_hint) if args.pose_hint else None
     photo_dir = args.log.parent / ('patrol-' + args.log.stem.split('-', 1)[-1])
 
     def goal_target():
@@ -831,7 +881,7 @@ def main():
     def goal_advice(pose_report, pose_age, state, camera_blocked=None):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
         p = pose_report or {}
-        if 'x_m' not in p or p.get('std_m', 1.) > MAP_MAX_STD_M or pose_age > MAP_MAX_AGE_S:
+        if not pose_trusted(p, pose_age):
             return ('search',)
         pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
         now = monotonic()
@@ -938,7 +988,7 @@ def main():
         if pose_now and pose_now.get('since_marker_s') is not None:
             pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
         pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf,
-                            args.pose_hint)
+                            hint_pose)
         color = s['rectifier']('left', to_color(left))
         gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
         blobs = []
@@ -980,6 +1030,8 @@ def main():
             status_pub_patrol.publish(String(data=json.dumps(dict(
                 goal=list(goals[patrol['index']]), index=patrol['index'], lap=patrol['laps'],
                 advice=list(result['goal'])))))
+        if pose_now and 'x_m' in pose_now:
+            result['pose_used'] = {k: pose_now.get(k) for k in ('x_m', 'y_m', 'yaw_deg', 'std_m', 'source', 'hint_travel_m')}
         result['ms'] = dict(stereo=round((t_stereo - t0) * 1000), wall=round((t_wall - t_stereo) * 1000),
                             rest=round((monotonic() - t_wall) * 1000))
         s['check_ms'].append((monotonic() - t0) * 1000)
@@ -1072,7 +1124,8 @@ def main():
                        wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
                        clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'), ms=result.get('ms'),
                        floating_blobs=result.get('floating_blobs'), path_forward_m=result.get('path_forward_m'),
-                       pose=s['pose'], battery_v=(policy.status or {}).get('battery_voltage'))
+                       pose=s['pose'], pose_used=result.get('pose_used'),
+                       battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
             now = monotonic()
             if now - last_report >= .5:
