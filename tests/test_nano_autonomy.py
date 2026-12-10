@@ -594,8 +594,11 @@ def test_marker_to_look_at_on_the_hint_route():
     partition's west end, 23 from in front of it, nothing through a wall."""
     walls, markers = _room()
     try:
-        look = m.marker_to_look_at((-.62, 1.33, math.radians(-51)), markers, walls)
-        assert look[0] == 25 and look[1] == pytest.approx(42, abs=2)          # turn ~42 deg left
+        # 25 is 2.0 m away from the partition's west end: past LOOK_MAX_M since that turn
+        # never got a fix (06:25 run); from 1.4 m it is used
+        assert m.marker_to_look_at((-.62, 1.33, math.radians(-51)), markers, walls) is None
+        look = m.marker_to_look_at((-.03, .73, 0.), markers, walls)
+        assert look[0] == 25
         look = m.marker_to_look_at((-.87, .34, math.radians(-124)), markers, walls)
         assert look[0] == 23 and abs(look[1]) > 60
         # east of the partition, marker 23 (facing -x) is behind its wall
@@ -738,14 +741,15 @@ def test_map_pose_std_matches_the_refix_errors_seen_on_2026_12_10():
     assert .06 <= p['std_m'] <= m.MAP_MAX_STD_M
 
 
-def test_open_floor_allows_a_looser_pose_but_narrow_corridors_do_not():
+def test_open_floor_and_the_narrow_corridor_allow_a_looser_pose_but_wall_corners_do_not():
     walls, markers = _room()
     try:
         g = m.GoalPlanner(walls, markers['22'])
         open_floor = dict(x_m=-.977, y_m=.375)       # 0.53 m from the nearest wall
         corridor = dict(x_m=-.481, y_m=.697)          # 0.22 m from the partition
         assert m.pose_std_limit(open_floor, g.goal, walls) > .18
-        assert m.pose_std_limit(corridor, g.goal, walls) == m.MAP_MAX_STD_M
+        assert m.pose_std_limit(corridor, g.goal, walls) == m.NARROW_MAX_STD_M
+        assert m.pose_std_limit(dict(x_m=.6, y_m=.4), g.goal, walls) == m.MAP_MAX_STD_M  # 0.13 m from a wall
         assert m.pose_std_limit(open_floor, g.goal) == m.MAP_MAX_STD_M     # no walls given
         assert m.nearest_wall_m((0., 0.), [[[1., -1.], [1., 1.]]]) == pytest.approx(1.)
     finally:

@@ -276,7 +276,7 @@ class HintPose:
         return dict(out, std_m=round(HINT_STD_M + HINT_STD_PER_M * self.travel, 3))
 
 
-LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2., 55., 15., .3
+LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 1.5, 55., 15., .3   # 2 m: marker 25 at 1.85-2.0 m was never read (2026-12-10)
 
 
 def marker_to_look_at(pose, markers, walls):
@@ -304,6 +304,7 @@ def marker_to_look_at(pose, markers, walls):
 
 
 NEAR_GOAL_M, NEAR_GOAL_MAX_STD_M = .3, .15
+NARROW_MIN_WALL_M, NARROW_MAX_STD_M = .22, .15
 OPEN_MAX_STD_M = .2         # pose std usable on open floor (see pose_std_limit)
 RELOOK_MAX_STD_M = .3       # a little past MAP_MAX_STD_M: turn to a readable marker, not a full search turn
 
@@ -331,8 +332,14 @@ def pose_std_limit(p, goal, walls=None):
         # Open floor: the walls are far enough that a pose off by 2 std still keeps the
         # robot (GoalPlanner.RADIUS_M) off them. 17:11 m22 run: no marker was readable in
         # the corridor north of the partition and every ~0.4 m the robot spun searching.
-        room = nearest_wall_m((p['x_m'], p['y_m']), walls) - GoalPlanner.RADIUS_M
-        limit = max(limit, min(OPEN_MAX_STD_M, room / 2))
+        wall = nearest_wall_m((p['x_m'], p['y_m']), walls)
+        limit = max(limit, min(OPEN_MAX_STD_M, (wall - GoalPlanner.RADIUS_M) / 2))
+        if wall >= NARROW_MIN_WALL_M:
+            # Corridor north of the partition: centre 0.25-0.28 m from the walls, body half
+            # width 0.09 m -> 0.16-0.19 m to spare. std 0.15 is reached after ~0.62 m of
+            # driving, when re-fixes so far were ~0.15 m off per metre (~0.09 m): 0.06-0.10 m
+            # left, and the stereo/wall checks still guard ahead.
+            limit = max(limit, NARROW_MAX_STD_M)
     return limit
 
 
