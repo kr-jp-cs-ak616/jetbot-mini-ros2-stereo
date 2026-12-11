@@ -909,3 +909,27 @@ def test_turn_too_close_to_a_wall_ahead_backs_up_first():
     assert p.step(.2) == ('reverse', 'turn_room')
     room2, _ = m.turn_room((-.3, 0., 0.), walls)     # well clear: just turn
     assert room2 > 0
+
+
+def test_m23_run_contact_at_the_partition_end_is_not_driven_or_turned_into():
+    """2026-12-11 07:19 m22->m23 run: rounding the north partition's east end (0.4765, 0.4515)
+    the map corridor said blocked 0.04 m but path_forward let a 0.1 m step through (its
+    +-0.125 m corridor missed the end by ~1 cm, pose std 0.055), and left turns were made with
+    the end beside the body (turn room -0.03 m, no escape). Stereo saw nothing: the end was
+    beside the robot, outside the +-23 deg view, and the floor gave no matches."""
+    walls, _ = _room()
+    for x, y, yaw, std in ((.523, .364, 55.2, .055), (.551, .413, 80.1, .03)):
+        room = m.map_corridor(pose(x, y, yaw, std), walls, .5)
+        result = m.path_forward(dict(state='blocked', source='map', map=room), ('forward', 2., .3), .04)
+        assert result['state'] == 'blocked'
+    for x, y, yaw, std in ((.56, .421, 54.4, .043), (.569, .52, 80.3, .052)):
+        room = m.map_corridor(pose(x, y, yaw, std), walls, .5)
+        assert room['turn_room_m'] < 0 and room['turn_escape'] in ('forward', 'reverse')
+
+
+def test_corridor_hit_sees_a_wall_end_between_the_edge_rays():
+    wall = [[[1., .05], [1., 1.]]]                     # ends 5 cm left of the centreline
+    assert m.corridor_hit((0., 0.), (1., 0.), .1, wall) == pytest.approx(1.)
+    assert math.isinf(m.corridor_hit((0., 0.), (1., 0.), .04, wall))
+    beside = [[[-.2, .08], [.3, .08]]]                 # alongside, inside the corridor
+    assert m.corridor_hit((0., 0.), (1., 0.), .1, beside) == 0.

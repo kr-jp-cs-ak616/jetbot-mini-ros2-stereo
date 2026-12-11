@@ -242,9 +242,42 @@ def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=None):
         half_width_m = MAP_CORRIDOR_HALF_WIDTH_M
     x, y, yaw = pose
     yaw += heading_offset_rad
-    d = (math.cos(yaw), math.sin(yaw))
+    return corridor_hit((x, y), (math.cos(yaw), math.sin(yaw)), half_width_m, walls)
+
+
+def corridor_hit(origin, d, half_width_m, walls, max_range=MAP_MAX_RANGE_M):
+    """Distance along d to the nearest wall part inside the corridor |lateral| <= half_width_m.
+
+    Exact for segments: three rays (edges and centre) missed a partition END lying between
+    them, and the 2026-12-11 07:19 m23 run drove its side into the north partition's east end
+    (path corridor 1.2 m 'free' with the end 0.5 mm inside it). 0 when a wall is already
+    inside the corridor beside the origin.
+    """
+    ox, oy = origin
     n = (-d[1], d[0])
-    return min(ray_hit((x + k * n[0], y + k * n[1]), d, walls) for k in (-half_width_m, 0., half_width_m))
+    best = math.inf
+    for (ax, ay), (bx, by) in walls:
+        a_al, a_la = (ax - ox) * d[0] + (ay - oy) * d[1], (ax - ox) * n[0] + (ay - oy) * n[1]
+        b_al, b_la = (bx - ox) * d[0] + (by - oy) * d[1], (bx - ox) * n[0] + (by - oy) * n[1]
+        # clip the segment to the lateral band
+        t0, t1 = 0., 1.
+        dla = b_la - a_la
+        if abs(dla) < 1e-12:
+            if abs(a_la) > half_width_m:
+                continue
+        else:
+            ta, tb = (-half_width_m - a_la) / dla, (half_width_m - a_la) / dla
+            t0, t1 = max(t0, min(ta, tb)), min(t1, max(ta, tb))
+            if t0 > t1:
+                continue
+        al0 = a_al + (b_al - a_al) * t0
+        al1 = a_al + (b_al - a_al) * t1
+        if max(al0, al1) < 0:
+            continue                       # behind
+        near = max(0., min(al0, al1))
+        if near <= max_range:
+            best = min(best, near)
+    return best
 
 
 MAP_MAX_TURN_S = 3.          # turning since the last marker fix (~85 deg at 0.5 rad/s)
@@ -369,7 +402,7 @@ def pose_std_limit(p, goal, walls=None):
         # robot (GoalPlanner.RADIUS_M) off them. 17:11 m22 run: no marker was readable in
         # the corridor north of the partition and every ~0.4 m the robot spun searching.
         wall = nearest_wall_m((p['x_m'], p['y_m']), walls)
-        limit = max(limit, min(OPEN_MAX_STD_M, (wall - GoalPlanner.RADIUS_M) / 2))
+        limit = max(limit, min(OPEN_MAX_STD_M, (wall - ROBOT_RADIUS_M - .03) / 2))
         if wall >= NARROW_MIN_WALL_M:
             # Corridor north of the partition: centre 0.25-0.28 m from the walls, body half
             # width 0.09 m -> 0.16-0.19 m to spare. std 0.15 is reached after ~0.62 m of
@@ -441,7 +474,10 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0., max_std_m=M
     if not math.isfinite(ahead):
         return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint, **turn)
     state = 'clear' if ahead - margin > check_distance_m else 'blocked'
-    path = map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M)
+    # The route corridor widens by the pose error: at the 07:19 m23 run's contact the
+    # partition end was 0.13-0.145 m beside the centreline (path corridor 0.125 'free',
+    # pose std 0.055) and path_forward drove on.
+    path = map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M + p.get('std_m', .05))
     return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint, margin_m=round(margin, 3),
                 path_clearance_m=round(path, 3) if math.isfinite(path) else None, **turn)
 
@@ -486,25 +522,20 @@ def centreline_pose(pose):
 
 def turn_room(pose, walls, margin_m=0.):
     """(room_m, escape) for an in-place turn at a left-lens pose: room_m < 0 when the swept
-    circle of the body corners (+ margin) reaches a wall; escape 'reverse' when that wall is
-    ahead of the axle, 'forward' when behind."""
+    circle of the body (+ margin) reaches a wall; escape: the straight move ('reverse' or
+    'forward', TURN_ESCAPE_M) that gains the most room, or None when neither gains 1 cm.
+    A wall end beside the body counts too: the 07:19 m23 run turned left with the north
+    partition's east end beside it (room -0.03 m, no escape tried) and hit it."""
     ax, ay, yaw = axle_pose(pose)
-    best, near = math.inf, None
-    for (x0, y0), (x1, y1) in walls:
-        ex, ey = x1 - x0, y1 - y0
-        length2 = ex * ex + ey * ey
-        t = 0. if length2 == 0 else min(1., max(0., ((ax - x0) * ex + (ay - y0) * ey) / length2))
-        q = (x0 + t * ex, y0 + t * ey)
-        d = math.hypot(ax - q[0], ay - q[1])
-        if d < best:
-            best, near = d, q
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    best = nearest_wall_m((ax, ay), walls)
     room = best - SWEEP_RADIUS_M - TURN_MARGIN_M - margin_m
-    if near is None:
+    if room >= 0 or not math.isfinite(best):
         return room, None
-    ahead = (near[0] - ax) * math.cos(yaw) + (near[1] - ay) * math.sin(yaw)
-    if abs(ahead) < .5 * best:
-        return room, None          # beside the body: moving along the heading does not help
-    return room, 'reverse' if ahead > 0 else 'forward'
+    gains = {name: nearest_wall_m((ax + k * TURN_ESCAPE_M * c, ay + k * TURN_ESCAPE_M * s_), walls) - best
+             for name, k in (('forward', 1), ('reverse', -1))}
+    name = max(gains, key=gains.get)
+    return room, name if gains[name] >= .01 else None
 
 
 def path_forward(result, goal, pulse_m):
@@ -581,7 +612,7 @@ class GoalPlanner:
     added as obstacles (block_ahead), so a gap that is narrower than the map says is given
     up and another route, or the nearest reachable viewpoint, is tried.
     """
-    GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .03, .8   # RADIUS_M: robot circle + 3 cm, around the axle
+    GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .06, .8   # robot circle + 6 cm (route corridor + pose error), around the axle
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
 
