@@ -204,8 +204,8 @@ def test_map_needs_a_trusted_pose_inside_the_survey():
 
 def test_map_turn_hint_points_to_more_room():
     # facing the top wall with the right wall close on the right: turn left
-    # (lens pose; the body centreline is 5 cm right of it, 1.25 put the body into the wall)
-    r = m.map_corridor(pose(1.2, .9, 90), ROOM, .5)
+    # (lens pose; the robot circle (r 0.125) is centred 5 cm right of it: x <= 1.18 fits)
+    r = m.map_corridor(pose(1.15, .9, 90), ROOM, .5)
     assert r['state'] == 'blocked' and r['turn_hint'] == 'left'
 
 
@@ -874,8 +874,12 @@ def test_route_around_the_partition_end_keeps_the_body_off_it():
         if advice[0] == 'done':
             break
         if advice[0] == 'turn':
-            room, escape = m.turn_room(lens, walls, .06)
-            assert room >= 0 or escape is None
+            room, escape = m.turn_room(lens, walls, .03)
+            if room < 0 and escape:                  # the policy backs up / creeps first
+                d = (-1 if escape == 'reverse' else 1) * min(m.TURN_ESCAPE_M, -room + .01)
+                lens = (x + d * math.cos(yaw), y + d * math.sin(yaw), yaw)
+                worst = min(worst, _body_gap(lens, walls))
+                x, y, yaw = lens
             ax, ay, _ = m.axle_pose(lens)
             turn = math.radians(85 * advice[2]) * (1 if advice[1] == 'left' else -1)
             for k in range(1, 6):

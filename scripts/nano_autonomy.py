@@ -235,9 +235,11 @@ def ray_hit(origin, direction, walls, max_range=MAP_MAX_RANGE_M):
     return best
 
 
-def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=WALL_CORRIDOR_HALF_WIDTH_M):
+def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=None):
     """Free distance along the heading (+offset) for a corridor of the robot width, from the
     surveyed walls. inf when a ray meets no wall (outside the survey)."""
+    if half_width_m is None:
+        half_width_m = MAP_CORRIDOR_HALF_WIDTH_M
     x, y, yaw = pose
     yaw += heading_offset_rad
     d = (math.cos(yaw), math.sin(yaw))
@@ -430,7 +432,7 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0., max_std_m=M
     pose = centreline_pose(lens)
     ahead = map_clearance(pose, walls)
     margin = 2 * p.get('std_m', .05)
-    room_m, escape = turn_room(lens, walls, margin)
+    room_m, escape = turn_room(lens, walls, p.get('std_m', .05))   # 1 sigma: planner keeps 3 cm
     turn = dict(turn_room_m=round(room_m, 3), turn_escape=escape)
     sides = [map_clearance(pose, walls, math.radians(a)) for a in (30, -30)]
     hint = None
@@ -444,8 +446,13 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0., max_std_m=M
                 path_clearance_m=round(path, 3) if math.isfinite(path) else None, **turn)
 
 
-ROBOT_FRONT_M = .07        # robot front ahead of the pose point
-PATH_HALF_WIDTH_M = .09    # robot half width (6.5 cm) plus 2.5 cm, for steps along a planned route
+# The robot counts as a circle of ROBOT_RADIUS_M about the wheel-axle midpoint (2026-12-11,
+# user: treat the nano as 20-25 cm across): body 17 x 12.7 cm, corners ~0.12 m from the axle.
+ROBOT_RADIUS_M = .125
+LENS_AHEAD_OF_AXLE_M = .03          # lens ahead of the axle (mount design value, not measured)
+ROBOT_FRONT_M = ROBOT_RADIUS_M - LENS_AHEAD_OF_AXLE_M   # circle front ahead of the pose point
+PATH_HALF_WIDTH_M = ROBOT_RADIUS_M  # corridor for steps along a planned route (was 0.09)
+MAP_CORRIDOR_HALF_WIDTH_M = ROBOT_RADIUS_M + .02   # map check ahead (was 0.12, on the lens)
 PATH_MARGIN_M = .15        # map room kept in front of the robot when following a planned route
 
 # Body geometry (2026-12-11). The pose is the LEFT LENS, not the robot. The body centreline is
@@ -455,12 +462,11 @@ PATH_MARGIN_M = .15        # map room kept in front of the robot when following 
 # margin, and planned routes and in-place turns put the body onto partition ends
 # (2026-12-11 07:01 m22 run at the north partition's east end).
 LENS_RIGHT_OF_LEFT_M = .05
-LENS_AHEAD_OF_AXLE_M = .03
 BODY_LENGTH_M, BODY_WIDTH_M = .1705, .1265
-BODY_FRONT_M = ROBOT_FRONT_M + LENS_AHEAD_OF_AXLE_M        # axle to front
+BODY_FRONT_M = .07 + LENS_AHEAD_OF_AXLE_M                  # axle to front (lens 7 cm behind it)
 BODY_REAR_M = BODY_LENGTH_M - BODY_FRONT_M                 # axle to rear
-SWEEP_RADIUS_M = math.hypot(max(BODY_FRONT_M, BODY_REAR_M), BODY_WIDTH_M / 2)   # ~0.12 m
-TURN_MARGIN_M = .02        # room kept around the swept circle of an in-place turn
+SWEEP_RADIUS_M = max(ROBOT_RADIUS_M, math.hypot(max(BODY_FRONT_M, BODY_REAR_M), BODY_WIDTH_M / 2))
+TURN_MARGIN_M = 0.         # the robot circle already has ~5 mm over the body corners
 TURN_ESCAPE_M, MAX_TURN_ESCAPES = .06, 2
 
 
@@ -575,7 +581,7 @@ class GoalPlanner:
     added as obstacles (block_ahead), so a gap that is narrower than the map says is given
     up and another route, or the nearest reachable viewpoint, is tried.
     """
-    GRID_M, RADIUS_M, VIEW_M = .02, .15, .8   # RADIUS_M: swept circle (~0.12) + 3 cm, around the axle
+    GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .03, .8   # RADIUS_M: robot circle + 3 cm, around the axle
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
 
@@ -608,7 +614,7 @@ class GoalPlanner:
     def point(self, c):
         return (self.x0 + (c[1] + .5) * self.GRID_M, self.y0 + (c[0] + .5) * self.GRID_M)
 
-    CORE_M = .07                  # robot half width: never plan through this close to an obstacle
+    CORE_M = .10                  # never plan through this close to an obstacle (robot circle 0.125)
     WIDE_M = .24                  # preferred distance off walls where the room allows
 
     def _inflate(self):
