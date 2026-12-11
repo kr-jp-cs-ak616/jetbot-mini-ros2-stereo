@@ -6,6 +6,9 @@ Topics, all in frame 'map':
   /room/markers  visualization_msgs/MarkerArray  surveyed walls (room_walls.json), ArUco
                  markers 22-25 with their facing arrows, the goal viewpoint
   /room/plan     nav_msgs/Path            GoalPlanner route from /nano/pose_json to the goal, 1 Hz
+  /room/robot    visualization_msgs/MarkerArray  from /nano/pose_json, 5 Hz: the camera view
+                 (rectified +-23 deg from the left lens, 1.5 m, green fan) and the robot
+                 footprint (0.25 m circle about the wheel axle, orange)
 The nano itself publishes /nano/pose (PoseWithCovarianceStamped, frame map).
 Started by rviz_room.sh with config/rviz/nano_room.rviz.
 """
@@ -19,6 +22,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / 'src/jetbot_stereo')]
 import nano_autonomy as na  # noqa: E402
+
+
+FOV_HALF_DEG, FOV_RANGE_M = 23, 1.5    # rectified left image, horizontal
 
 
 def load_grid(yaml_path):
@@ -60,6 +66,7 @@ def main():
     map_pub = node.create_publisher(OccupancyGrid, '/room/map', latched)
     marker_pub = node.create_publisher(MarkerArray, '/room/markers', latched)
     plan_pub = node.create_publisher(PathMsg, '/room/plan', 10)
+    robot_pub = node.create_publisher(MarkerArray, '/room/robot', 10)
     s = dict(pose=None)
     node.create_subscription(String, '/nano/pose_json', lambda m: s.update(pose=json.loads(m.data)), 10)
 
@@ -128,7 +135,46 @@ def main():
             msg.poses.append(pose)
         plan_pub.publish(msg)
 
+    def publish_robot():
+        p = s['pose']
+        if not p or p.get('x_m') is None:
+            return
+        lens = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+        out = MarkerArray()
+        fan = Marker(ns='camera_view', id=0, type=Marker.TRIANGLE_LIST, action=Marker.ADD)
+        stamp(fan.header)
+        fan.scale.x = fan.scale.y = fan.scale.z = 1.
+        fan.pose.orientation.w, fan.color = 1., color(.1, .7, .3, .25)
+        half = math.radians(FOV_HALF_DEG)
+        steps = 12
+        o = Point(x=float(lens[0]), y=float(lens[1]), z=.02)
+        rim = [Point(x=lens[0] + FOV_RANGE_M * math.cos(lens[2] - half + 2 * half * k / steps),
+                     y=lens[1] + FOV_RANGE_M * math.sin(lens[2] - half + 2 * half * k / steps), z=.02)
+               for k in range(steps + 1)]
+        for a_, b_ in zip(rim, rim[1:]):
+            fan.points += [o, a_, b_]
+        edge = Marker(ns='camera_view', id=1, type=Marker.LINE_STRIP, action=Marker.ADD)
+        stamp(edge.header)
+        edge.scale.x, edge.pose.orientation.w, edge.color = .01, 1., color(.1, .55, .25, .9)
+        edge.points = [o] + rim + [o]
+        text = Marker(ns='camera_view', id=2, type=Marker.TEXT_VIEW_FACING, action=Marker.ADD,
+                      text='camera +-%d deg' % FOV_HALF_DEG)
+        stamp(text.header)
+        text.pose.position.x = lens[0] + .8 * math.cos(lens[2])
+        text.pose.position.y = lens[1] + .8 * math.sin(lens[2])
+        text.pose.position.z, text.pose.orientation.w, text.scale.z = .1, 1., .07
+        text.color = color(.1, .5, .25)
+        ax, ay, _ = na.axle_pose(lens)
+        body = Marker(ns='footprint', id=0, type=Marker.LINE_STRIP, action=Marker.ADD)
+        stamp(body.header)
+        body.scale.x, body.pose.orientation.w, body.color = .012, 1., color(.95, .5, .1, .95)
+        body.points = [Point(x=ax + na.ROBOT_RADIUS_M * math.cos(2 * math.pi * k / 36),
+                             y=ay + na.ROBOT_RADIUS_M * math.sin(2 * math.pi * k / 36), z=.03) for k in range(37)]
+        out.markers += [fan, edge, text, body]
+        robot_pub.publish(out)
+
     publish_static()
+    node.create_timer(.2, publish_robot)
     node.create_timer(5., publish_static)
     node.create_timer(1., publish_plan)
     try:
