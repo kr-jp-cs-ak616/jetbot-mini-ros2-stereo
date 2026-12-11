@@ -30,7 +30,7 @@ def main():
     ap.add_argument('left'); ap.add_argument('right'); ap.add_argument('infos'); ap.add_argument('out')
     ap.add_argument('--note', default='')
     ap.add_argument('--check-distance', type=float, default=.5)
-    ap.add_argument('--camera-height', type=float, default=.094)
+    ap.add_argument('--camera-height', type=float, default=.100)
     ap.add_argument('--pitch', type=float, default=so.DEFAULT_PITCH_DEG)
     a = ap.parse_args()
     infos = json.loads(Path(a.infos).read_text())

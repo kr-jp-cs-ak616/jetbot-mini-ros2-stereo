@@ -48,7 +48,7 @@ def classify(g, disparity, distance=.60, pitch_deg=0.):
 
 def test_geometry_from_calibration():
     g = geometry()
-    assert g['baseline'] == pytest.approx(.109, abs=.002)
+    assert g['baseline'] == pytest.approx(.0995, abs=.002)   # 100 mm mount, 2026-12-11
     assert g['fx'] > 800
 
 

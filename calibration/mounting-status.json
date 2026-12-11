@@ -8,7 +8,7 @@
   "source": "captures/videos/20261211-152052-8o9lqC/frame-pairs/calibration-result",
   "held_out_pairs_passed": null,
   "held_out_pairs_total": null,
-  "physical_distance_ruler_validation": "pending",
+  "physical_distance_ruler_validation": "2026-12-11: marker wall 0.785 m stereo vs 0.79 m tape",
   "note": "Recalibrated 2026-12-11 after fitting the new 3D-printed stereo mount (temporarily fixed, may wobble; lens spacing 100 mm). 64 pairs from a 60 s video, stereo RMS 0.179 px, vertical error mean 0.173 px (p95 0.44 px), board normal span 25.6 deg. Previous: calibration/backups/before-recal-20261211/",
   "deployed_to": [
     "laptop project calibration",
@@ -18,13 +18,12 @@
   "deployment_sha256_verified_host": true,
   "last_recorded_distance_m": 0.6723563487515096,
   "last_recorded_distance_reference": "left optical center to checkerboard center, selected frame 395 of the 30-second recording",
-  "camera_pitch_deg": 2.8,
-  "camera_pitch_note": "2026-12-09: down-tilt 2.8 deg. Floor line at the marker-24 wall (row 268-273, the real panel foot, not a shadow) gave 1.22 m at 2.0 deg vs 1.02-1.07 m from the marker pose; 2.7-2.85 deg fits. After restarting at 2.8 deg the confirmed walls are 3.3 cm median from map2_room (marker-24 wall 15 cells, median 3 cm, max 7 cm). The mount likely tilted ~0.8 deg overnight; re-measure when the new fixed mount is fitted. Height 9.4 cm unchanged. Previous note: 2026-12-08: tape-measured left lens height 9.4 cm (was assumed 9.9). Down-tilt 2.0 deg: live floor lines solve to 2.01-2.04 deg with nano placed 80 cm from the wall ahead (marker 24 range 0.809 m); the earlier 109 cm position agrees within ~3 cm. 2.7 deg came from fitting walls to the 0.203 m partition height, but the marker-24 room wall is taller (~0.26 m), which shortened distances 10-25 cm; pitch is no longer fitted to partition height (partition_pitch_tolerance_deg 0). Partitions: top 20.3 cm above floor, panel 19.9-20.0 cm.",
-  "camera_height_m": 0.094,
+  "camera_pitch_deg": 10.1,
+  "camera_pitch_note": "2026-12-11 new mount: lens height 10.0 cm (tape). Down-tilt 10.1 deg from the wall-foot line (rectified rows 184-188 at both image sides) with the wall at 0.79 m (tape; stereo gave 0.785 m on the marker, so the new calibration's scale checks out within ~1%). The stereo floor-plane fit was unreliable on this floor (weak texture). Old mount: 9.4 cm / 2.8 deg.",
+  "camera_height_m": 0.1,
   "partition_top_m": 0.203,
   "partition_panel_height_m": [
     0.199,
     0.2
-  ],
-  "camera_geometry_status": "stale: camera_height_m and camera_pitch_deg are from the old mount (9.4 cm / 2.8 deg) and must be re-measured on the new mount"
+  ]
 }
