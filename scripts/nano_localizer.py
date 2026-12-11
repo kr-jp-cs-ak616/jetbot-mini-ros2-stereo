@@ -191,6 +191,17 @@ def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
     return min(valid[:2], key=yaw_gap)
 
 
+FAR_FIX_FROM_M = 1.            # fixes beyond this start less trusted:
+FAR_FIX_STD_PER_M = .03        # +3 cm std per metre past it (2 m: 6 cm, 2.3 m: 7 cm)
+
+
+def fix_std(base_std, range_m):
+    """Position std right after a marker fix: a far marker is only a few dozen pixels wide."""
+    if range_m is None:
+        return base_std
+    return base_std + FAR_FIX_STD_PER_M * max(range_m - FAR_FIX_FROM_M, 0.)
+
+
 class PoseTracker:
     """Marker fixes reset the pose; the IMU (heading) and motor states carry it on in between."""
 
@@ -201,6 +212,7 @@ class PoseTracker:
     def __init__(self, rates, base_std=.03, std_per_second_moving=.025, gyro_scale=1.,
                  std_per_second_turning=.005):
         self.rates, self.base_std, self.growth = rates, base_std, std_per_second_moving
+        self.fix_std = base_std
         self.turn_growth = std_per_second_turning
         self.gyro_scale = gyro_scale
         self.imu_time = None
@@ -256,9 +268,10 @@ class PoseTracker:
         self.driving_time = 0.
         self.motion_seconds = {}
         self.imu_turn = 0.
+        self.fix_std = fix_std(self.base_std, fix.get('range_m'))
 
     def std(self):
-        return (self.base_std + self.growth * self.driving_time
+        return (self.fix_std + self.growth * self.driving_time
                 + self.turn_growth * (self.moving_time - self.driving_time))
 
     def report(self, now):
@@ -284,7 +297,7 @@ def main():
     parser.add_argument('--raw', action='store_true',
                         help='subscribe to /stereo/left/image_raw instead of its JPEG /compressed topic')
     parser.add_argument('--window', type=float, default=1., help='seconds of steady view for a fix')
-    parser.add_argument('--max-marker-range', type=float, default=1.8)
+    parser.add_argument('--max-marker-range', type=float, default=2.3)   # 1.8 rejected marker 25 at 2.0 m (2026-12-11)
     parser.add_argument('--forward-speed', type=float, default=.12, help='m/s at full PWM (calibrate)')
     parser.add_argument('--backward-speed', type=float, default=.12)
     parser.add_argument('--turn-left-rate', type=float, default=90., help='deg/s at full PWM (calibrate)')

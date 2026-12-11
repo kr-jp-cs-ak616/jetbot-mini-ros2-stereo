@@ -183,3 +183,11 @@ def test_localizer_logs_why_a_seen_marker_gave_no_fix():
     src = (ROOT / 'scripts/nano_localizer.py').read_text()
     for reason in ("'at_image_edge'", "'ambiguous_flip'", "'too_far_%.2fm'", "'marker_reject'"):
         assert reason in src
+
+
+def test_far_fix_starts_less_trusted():
+    t = m.PoseTracker(RATES)
+    t.fix(25, dict(x=1., y=1., yaw=0., range_m=.8), now=1.)
+    assert t.std() == pytest.approx(.03)
+    t.fix(25, dict(x=1., y=1., yaw=0., range_m=2.), now=2.)
+    assert t.std() == pytest.approx(.06)

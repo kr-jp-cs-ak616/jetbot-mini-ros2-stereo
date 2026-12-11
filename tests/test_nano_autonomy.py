@@ -596,9 +596,15 @@ def test_marker_to_look_at_on_the_hint_route():
     partition's west end, 23 from in front of it, nothing through a wall."""
     walls, markers = _room()
     try:
-        # 25 is 2.0 m away from the partition's west end: past LOOK_MAX_M since that turn
-        # never got a fix (06:25 run); from 1.4 m it is used
-        assert m.marker_to_look_at((-.62, 1.33, math.radians(-51)), markers, walls) is None
+        # 25 is 2.0 m away from the partition's west end: the localizer reads it since
+        # 2026-12-11 (limit 2.3 m); further than LOOK_MAX_M it is not turned to
+        look = m.marker_to_look_at((-.62, 1.33, math.radians(-51)), markers, walls)
+        assert look is not None and look[0] == 25
+        try:
+            m.LOOK_MAX_M = 1.9
+            assert m.marker_to_look_at((-.62, 1.33, math.radians(-51)), markers, walls) is None
+        finally:
+            m.LOOK_MAX_M = 2.2
         look = m.marker_to_look_at((-.03, .73, 0.), markers, walls)
         assert look[0] == 25
         look = m.marker_to_look_at((-.87, .34, math.radians(-124)), markers, walls)

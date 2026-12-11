@@ -310,7 +310,7 @@ class HintPose:
         return dict(out, std_m=round(HINT_STD_M + HINT_STD_PER_M * self.travel, 3))
 
 
-LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 1.5, 55., 15., .3   # 2 m: marker 25 at 1.85-2.0 m was never read (2026-12-10)
+LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2.2, 55., 15., .3   # localizer reads to 2.3 m since 2026-12-11 (was 1.8: marker 25 at 1.85-2.0 m never read)
 
 
 def marker_to_look_at(pose, markers, walls):
