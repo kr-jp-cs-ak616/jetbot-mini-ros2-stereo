@@ -1,15 +1,15 @@
 {
-  "status": "recalibrated_20261211_new_mount",
+  "status": "recalibrated_20261211_final_mount",
   "user_baseline_range_mm": [
     100,
     100
   ],
-  "estimated_baseline_mm": 99.45,
-  "source": "captures/videos/20261211-152052-8o9lqC/frame-pairs/calibration-result",
+  "estimated_baseline_mm": 100.07,
+  "source": "captures/videos/20261211-154756-pElwP8/frame-pairs/calibration-result",
   "held_out_pairs_passed": null,
   "held_out_pairs_total": null,
   "physical_distance_ruler_validation": "2026-12-11: 0.785 m stereo vs 0.79 m tape; 0.672 m vs ~0.66 m (marker sheet leans ~1 cm off the wall)",
-  "note": "Recalibrated 2026-12-11 after fitting the new 3D-printed stereo mount (temporarily fixed, may wobble; lens spacing 100 mm). 64 pairs from a 60 s video, stereo RMS 0.179 px, vertical error mean 0.173 px (p95 0.44 px), board normal span 25.6 deg. Previous: calibration/backups/before-recal-20261211/",
+  "note": "Recalibrated 2026-12-11 after the final mount fix (row offset had grown to ~1.3 px). 48 stereo pairs from a 60 s video; lens intrinsics reused from the earlier same-day 64-pair dataset (captures/videos/20261211-152052-8o9lqC) because the free fit on this set was degenerate (fx 726 vs 610, k3 -5). Baseline 100.07 mm, stereo RMS 0.170 px, vertical error mean 0.116 px (p95 0.29). Marker-23 wall 0.701 m stereo vs 0.686 m tape (sheet leans ~1 cm). Previous: calibration/backups/before-recal-20261211b/",
   "deployed_to": [
     "laptop project calibration",
     "Nano host camera bridge calibration directory",
@@ -18,13 +18,12 @@
   "deployment_sha256_verified_host": true,
   "last_recorded_distance_m": 0.6723563487515096,
   "last_recorded_distance_reference": "left optical center to checkerboard center, selected frame 395 of the 30-second recording",
-  "camera_pitch_deg": 0.7,
-  "camera_pitch_note": "2026-12-11 mount fixed (final, user): lens height 10.3 cm (tape). Down-tilt 0.7 deg (0.5-0.8 across the image) from the wall-foot line with the marker-23 wall at 0.686 m by tape; stereo 0.697 m on the leaning sheet. Rectified row offset after this fix ~1.3 px (was 0.25 px): a fresh checkerboard recalibration is advised. Earlier fixes that day: 10.0 cm / 10.1 deg, then 10.3 cm / 1.3 deg. Old mount: 9.4 cm / 2.8 deg.",
+  "camera_pitch_deg": 1.0,
+  "camera_pitch_note": "2026-12-11 final mount, after recalibration: lens height 10.3 cm (tape). Down-tilt 1.0 deg (+-0.3): wall-foot line near the image centre (rectified row ~350) with the marker-23 wall at 0.65 m by tape (stereo 0.668 m on the leaning sheet; the robot stood slightly yawed, so the foot line slants 347-373 across the image). Before recalibration at 0.686 m the same mount gave 0.5-0.8 deg. Earlier fixes that day: 10.0 cm / 10.1 deg, then 10.3 cm / 1.3 deg. Old mount: 9.4 cm / 2.8 deg.",
   "camera_height_m": 0.103,
   "partition_top_m": 0.203,
   "partition_panel_height_m": [
     0.199,
     0.2
-  ],
-  "rectified_row_offset_px_after_final_fix": 1.3
+  ]
 }
