@@ -1,15 +1,15 @@
 {
-  "status": "recalibrated_20261208",
+  "status": "recalibrated_20261211_new_mount",
   "user_baseline_range_mm": [
-    106,
-    107
+    100,
+    100
   ],
-  "estimated_baseline_mm": 107.16,
-  "source": "captures/videos/20261208-123932-EdHVqZ/frame-pairs/calibration-result",
+  "estimated_baseline_mm": 99.45,
+  "source": "captures/videos/20261211-152052-8o9lqC/frame-pairs/calibration-result",
   "held_out_pairs_passed": null,
   "held_out_pairs_total": null,
   "physical_distance_ruler_validation": "pending",
-  "note": "Recalibrated 2026-12-08 after ~0.6-0.8 deg relative pitch drift (rectified vertical error ~9 px). 59 pairs, stereo RMS 0.155 px, vertical error 0.144 px. Previous: calibration/backups/before-recal-20261208/",
+  "note": "Recalibrated 2026-12-11 after fitting the new 3D-printed stereo mount (temporarily fixed, may wobble; lens spacing 100 mm). 64 pairs from a 60 s video, stereo RMS 0.179 px, vertical error mean 0.173 px (p95 0.44 px), board normal span 25.6 deg. Previous: calibration/backups/before-recal-20261211/",
   "deployed_to": [
     "laptop project calibration",
     "Nano host camera bridge calibration directory",
@@ -25,5 +25,6 @@
   "partition_panel_height_m": [
     0.199,
     0.2
-  ]
+  ],
+  "camera_geometry_status": "stale: camera_height_m and camera_pitch_deg are from the old mount (9.4 cm / 2.8 deg) and must be re-measured on the new mount"
 }
