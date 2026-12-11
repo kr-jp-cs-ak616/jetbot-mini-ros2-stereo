@@ -99,13 +99,26 @@ class RelativeHeading:
 
 class PoseContinuity:
     """Do not create new walls from discontinuous/reinitialized visual poses."""
-    def __init__(self):self.previous=None
+    # After an odometry reset the old pose never comes back; a new pose stream that stays
+    # continuous for this many frames becomes the reference (2026-12-09: wall updates were
+    # held for good at discontinuous_visual_pose after the camera watchdog reset odometry).
+    ADOPT_AFTER=3
+    def __init__(self):self.previous=None;self.candidate=None;self.candidate_count=0
+    @staticmethod
+    def continuous(previous,stamp,position,yaw):
+        old_stamp,old_position,old_yaw=previous;dt=stamp-old_stamp
+        if dt<=0:return False
+        turn=abs(math.atan2(math.sin(yaw-old_yaw),math.cos(yaw-old_yaw)))
+        return not(np.linalg.norm(position-old_position)>min(.3,.08+.3*dt) or turn>min(.8,.15+2.5*dt))
     def accept(self,stamp,position,yaw):
         position=np.asarray(position,float)
         if position.shape!=(3,) or not np.isfinite(position).all() or not math.isfinite(yaw):return False
-        if self.previous is not None:
-            old_stamp,old_position,old_yaw=self.previous;dt=stamp-old_stamp
-            if dt<=0:return False
-            turn=abs(math.atan2(math.sin(yaw-old_yaw),math.cos(yaw-old_yaw)))
-            if np.linalg.norm(position-old_position)>min(.3,.08+.3*dt) or turn>min(.8,.15+2.5*dt):return False
+        if self.previous is not None and not self.continuous(self.previous,stamp,position,yaw):
+            if self.candidate is not None and self.continuous(self.candidate,stamp,position,yaw):
+                self.candidate_count+=1
+            else:
+                self.candidate_count=1
+            self.candidate=(stamp,position.copy(),yaw)
+            if self.candidate_count<self.ADOPT_AFTER:return False
+        self.candidate=None;self.candidate_count=0
         self.previous=(stamp,position.copy(),yaw);return True

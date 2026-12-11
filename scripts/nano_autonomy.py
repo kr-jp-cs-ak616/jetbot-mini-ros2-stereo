@@ -1,0 +1,1458 @@
+#!/usr/bin/env python3
+"""Run ON THE NANO: slow stop-and-go driving decided on the robot itself, no PC in the loop.
+
+The Nano looks with its own stereo camera, decides, and drives; Wi-Fi only carries a
+status report out. Each step:
+
+1. Stand still until a stereo pair taken after the robot stopped (plus --settle s) is in.
+2. Check the corridor ahead (stereo_obstacle.py: SGBM depth with a left-right consistency
+   check, fitted floor, +-9 cm corridor, 3-30 cm obstacle blobs that stand on the floor).
+   'unknown' (too little depth) counts as blocked.
+3. Clear out to --check-distance: one short forward pulse (--forward-pulse s).
+   Otherwise one short turn pulse (~10 deg) toward the side with fewer obstacle points,
+   keeping the same direction while it stays blocked.
+4. Ends on: --duration, battery < --min-battery, stale camera or /jetbot/status, a driver
+   fault, or a full turn without finding a clear way. Motors are disabled at the end.
+
+Position comes from nano_localizer.py (/nano/pose_json) and is only reported here.
+
+Dry run is the default: it decides and reports but never enables the motors.
+    python3 nano_autonomy.py                 # dry run, live camera
+    python3 nano_autonomy.py --execute       # drive
+    python3 nano_autonomy.py --replay DIR    # decisions + timing on exported stereo frames
+                                             # (rtabmap-export --images: *_left/ *_right/ *_calib/)
+Reports /nano/autonomy_status (std_msgs/String JSON) and logs to ~/nano_autonomy_logs.
+"""
+
+import argparse
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
+import sys
+from time import monotonic, sleep
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import stereo_obstacle as so  # noqa: E402
+try:
+    import boundary_walls as bw  # noqa: E402  (copied next to this file on the Nano)
+except ImportError:
+    from jetbot_stereo import boundary_walls as bw  # noqa: E402
+
+SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
+SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
+SIDE_MAX_LATERAL_M = .6
+GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
+CAMERA_WAIT_S = 30.        # past the 3 s image timeout, wait this long for the capture to come back
+MAX_MOVING_FRAMES = 20     # --continuous: non-clear pairs taken while driving forward
+MAX_BLOCKED_FRAMES = 40    # stereo pairs kept per run when the check says 'blocked'
+MIN_DEPTH_M = .38          # nearer depth is mostly false floor matches (see assess)
+
+
+# ---- perception --------------------------------------------------------------------------
+STEREO_MAX_ROW_OFFSET_PX = 4.   # rectified rows of the two cameras must line up (12-08 calibration: 0.14 px)
+STEREO_MIN_MATCHES = 20
+
+
+def stereo_row_offset(cv2, left, right):
+    """Median vertical offset (px) of ORB matches between rectified left/right grays.
+
+    Returns (offset_px, matches); offset None when too few consistent matches. 2026-12-10:
+    the right camera image sat 43 px (raw) / 50 px (rectified) lower than the left all day,
+    SGBM found almost no disparity and stereo stayed 'unknown' in every run.
+    """
+    orb = cv2.ORB_create(1500)
+    k1, d1 = orb.detectAndCompute(left, None)
+    k2, d2 = orb.detectAndCompute(right, None)
+    if d1 is None or d2 is None:
+        return None, 0
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(d1, d2)
+    dy = np.array([k2[m.trainIdx].pt[1] - k1[m.queryIdx].pt[1] for m in matches])
+    dx = np.array([k1[m.queryIdx].pt[0] - k2[m.trainIdx].pt[0] for m in matches])
+    if len(dy) < STEREO_MIN_MATCHES:
+        return None, len(dy)
+    plausible = (dx > -2) & (dx < 200)          # a real match lies left of the left-image point
+    dy = dy[plausible]
+    if len(dy) < STEREO_MIN_MATCHES:
+        return None, len(dy)
+    offset = float(np.median(dy))
+    agree = int((np.abs(dy - offset) < 3).sum())
+    if agree < STEREO_MIN_MATCHES:
+        return None, agree
+    return offset, agree
+
+
+def assess(points, camera_height_m, lens_offset_m, check_distance_m, pitch_deg):
+    """Corridor result plus a turn hint ('left'/'right'/None) from obstacle points to each side.
+
+    Points nearer than MIN_DEPTH_M are dropped first: on the repetitive floor texture SGBM
+    returns false matches just inside its search limit (~0.34 m at half resolution), which
+    made 51 of 105 recorded views 'blocked' at 0.34-0.36 m with only floor there.
+    Floating points are dropped too: high points (> GROUNDED_HEIGHT_M) at a depth where
+    nothing reaches down near the floor. Mismatched background above the partitions
+    showed up as 'obstacles' 16 cm up at 0.39 m; real walls and boxes stand on the floor.
+    """
+    points = np.asarray(points, float).reshape(-1, 3)
+    points = points[so.level_points(points, pitch_deg)[:, 2] >= MIN_DEPTH_M]
+    points = drop_floating(points, camera_height_m, pitch_deg)
+    result = so.corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m, pitch_deg)
+    xyz = so.level_points(points, pitch_deg)
+    if len(xyz):
+        lateral = xyz[:, 0] - lens_offset_m
+        height, _ = so.floor_heights(xyz, camera_height_m)
+        standing = ((height >= so.OBSTACLE_MIN_HEIGHT_M) & (height <= so.OBSTACLE_MAX_HEIGHT_M)
+                    & (xyz[:, 2] > .05) & (xyz[:, 2] < SIDE_REACH_M))
+        left = int((standing & (lateral < -SIDE_MIN_LATERAL_M) & (lateral > -SIDE_MAX_LATERAL_M)).sum())
+        right = int((standing & (lateral > SIDE_MIN_LATERAL_M) & (lateral < SIDE_MAX_LATERAL_M)).sum())
+    else:
+        left = right = 0
+    result['side_points'] = [left, right]
+    hint = None
+    if max(left, right) >= so.MIN_OBSTACLE_POINTS and abs(left - right) >= max(20, .2 * max(left, right)):
+        hint = 'left' if left < right else 'right'
+    result['turn_hint'] = hint
+    return result
+
+
+def drop_floating(points, camera_height_m, pitch_deg, bin_m=.03, min_grounded=5):
+    """Remove high points in depth bins that have no points just above the floor."""
+    if not len(points):
+        return points
+    xyz = so.level_points(points, pitch_deg)
+    height, _ = so.floor_heights(xyz, camera_height_m)
+    bins = np.floor(xyz[:, 2] / bin_m).astype(int)
+    low = (height >= so.OBSTACLE_MIN_HEIGHT_M) & (height <= GROUNDED_HEIGHT_M)
+    grounded = set()
+    ids, counts = np.unique(bins[low], return_counts=True)
+    for b, c in zip(ids, counts):
+        if c >= min_grounded:
+            grounded.update((b - 1, b, b + 1))
+    keep = (height <= GROUNDED_HEIGHT_M) | np.isin(bins, list(grounded))
+    return points[keep]
+
+
+WALL_CORRIDOR_HALF_WIDTH_M = .12   # robot corridor (+-9 cm) plus margin
+WALL_BIN_M = .02
+
+
+def floor_points(walls, projection, rectification, height_m, pitch_deg, step_px=2):
+    """Level-frame floor contact points (x right, z forward) along each detected wall's floor line."""
+    p = np.asarray(projection, float).reshape(3, 4)
+    r = np.asarray(rectification, float).reshape(3, 3)
+    c, s = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    camera_to_level = np.array([[1, 0, 0], [0, c, s], [0, -s, c]])
+    out = []
+    for wall in walls:
+        u = np.arange(wall['x0'], wall['x1'] + 1, step_px, dtype=float)
+        v = wall['bottom']['m'] * u + wall['bottom']['b']
+        rays = (np.column_stack(((u - p[0, 2]) / p[0, 0], (v - p[1, 2]) / p[1, 1], np.ones_like(u))) @ r) @ camera_to_level.T
+        ok = rays[:, 1] > .015
+        foot = rays[ok] * (height_m / rays[ok, 1:2])
+        out.append(foot[:, [0, 2]])
+    return np.vstack(out) if out else np.zeros((0, 2))
+
+
+def wall_corridor(points, lens_offset_m, check_distance_m, half_width_m=WALL_CORRIDOR_HALF_WIDTH_M):
+    """Corridor state from wall floor lines: positive evidence only.
+
+    'clear'   - the floor line of a wall spans the whole corridor and is farther than the
+                check distance everywhere (nothing can stand in front of it unseen: an object
+                in between would hide part of the line)
+    'blocked' - some part of a floor line inside the corridor is within the check distance
+    'unknown' - the corridor is not fully covered by a floor line (glare, no wall, occlusion)
+    """
+    if not len(points):
+        return dict(state='unknown', clearance_m=None, coverage=0.)
+    lateral = points[:, 0] - lens_offset_m
+    depth = points[:, 1]
+    inside = np.abs(lateral) <= half_width_m
+    edges = np.arange(-half_width_m, half_width_m + 1e-9, WALL_BIN_M)
+    nearest = np.full(len(edges) - 1, np.inf)
+    index = np.clip(np.digitize(lateral[inside], edges) - 1, 0, len(nearest) - 1)
+    np.minimum.at(nearest, index, depth[inside])
+    covered = np.isfinite(nearest)
+    coverage = float(covered.mean())
+    clearance = float(nearest[covered].min()) if covered.any() else None
+    if clearance is not None and clearance <= check_distance_m:
+        state = 'blocked'
+    elif coverage == 1.:
+        state = 'clear'
+    else:
+        state = 'unknown'
+    return dict(state=state, clearance_m=clearance, coverage=round(coverage, 2))
+
+
+MAP_MAX_STD_M = .10        # nano pose std (grows with motion since the last marker fix)
+MAP_MAX_AGE_S = 1.         # pose report age
+MAP_MAX_RANGE_M = 3.       # a ray that meets no surveyed wall within this is 'unknown'
+ROOM_BOUNDS = (-.45, 1.38, -.43, 1.43)   # x0, x1, y0, y1: inside the surveyed partitions
+SURVEY_REGIONS = [ROOM_BOUNDS]           # replaced by room_walls.json survey_regions when present
+
+
+def load_room(path):
+    """Walls from room_walls.json: 3d-marker walls plus map2_room walls where 3d-marker has none."""
+    global SURVEY_REGIONS
+    data = json.loads(Path(path).read_text())
+    if data.get('survey_regions'):
+        SURVEY_REGIONS = [tuple(r) for r in data['survey_regions']]
+    return data['walls'] + data.get('map2_walls', []) + obstacle_walls(data)
+
+
+def obstacle_walls(data, sides=8):
+    """Fixed round obstacles (room_walls.json 'obstacles': {kind: [{name, x_m, y_m, radius_m}]})
+    as closed polygons, so the map check and the planner treat them like walls.
+
+    2026-12-10 16:13: a fire extinguisher not on the map stood on the planned route to
+    marker 24; the robot was blocked at it for 90 s. Extinguishers are inspection targets
+    and stay put, so they are kept by name, not folded into the walls.
+    """
+    segments = []
+    for items in (data.get('obstacles') or {}).values():
+        for o in items:
+            r = o['radius_m'] / math.cos(math.pi / sides)    # polygon around the circle
+            ring = [(o['x_m'] + r * math.cos(2 * math.pi * k / sides),
+                     o['y_m'] + r * math.sin(2 * math.pi * k / sides)) for k in range(sides)]
+            segments += [[list(ring[k]), list(ring[(k + 1) % sides])] for k in range(sides)]
+    return segments
+
+
+def ray_hit(origin, direction, walls, max_range=MAP_MAX_RANGE_M):
+    """Distance along a 2D ray to the nearest wall segment, or inf."""
+    ox, oy = origin
+    dx, dy = direction
+    best = math.inf
+    for (ax, ay), (bx, by) in walls:
+        ex, ey = bx - ax, by - ay
+        den = dx * ey - dy * ex
+        if abs(den) < 1e-12:
+            continue
+        t = ((ax - ox) * ey - (ay - oy) * ex) / den
+        u = ((ax - ox) * dy - (ay - oy) * dx) / den
+        if 0 < t <= max_range and -1e-9 <= u <= 1 + 1e-9:
+            best = min(best, t)
+    return best
+
+
+def map_clearance(pose, walls, heading_offset_rad=0., half_width_m=WALL_CORRIDOR_HALF_WIDTH_M):
+    """Free distance along the heading (+offset) for a corridor of the robot width, from the
+    surveyed walls. inf when a ray meets no wall (outside the survey)."""
+    x, y, yaw = pose
+    yaw += heading_offset_rad
+    d = (math.cos(yaw), math.sin(yaw))
+    n = (-d[1], d[0])
+    return min(ray_hit((x + k * n[0], y + k * n[1]), d, walls) for k in (-half_width_m, 0., half_width_m))
+
+
+MAP_MAX_TURN_S = 3.          # turning since the last marker fix (~85 deg at 0.5 rad/s)
+# 0.05/s (~0.4 m per metre at ~0.13 m/s) was ~4x the error seen at re-fixes: 2026-12-10 runs,
+# 0.02-0.04 m off after ~0.26 m forward (5 re-fixes). 0.025/s (~0.2 /m) keeps 2x margin and
+# lets the planner use ~0.36 m of forward driving between fixes instead of ~0.18 m.
+POSE_BASE_STD_M, POSE_STD_PER_FORWARD_S = .03, .025
+
+
+def driven_since_fix(pulses, now, since_marker_s):
+    """(forward_s, turn_s) of the pulses issued since the nano's last marker fix."""
+    fix = now - since_marker_s
+    forward = turn = 0.
+    for start, command, seconds in pulses:
+        overlap = max(0., min(start + seconds, now) - max(start, fix))
+        if command in ('forward', 'reverse'):
+            forward += overlap
+        elif command in ('left', 'right'):
+            turn += overlap
+    return forward, turn
+
+
+HINT_STD_M = .2             # a hand-placed pose hint (--pose-hint) starts with this std
+HINT_STD_PER_M = .1         # ... growing with the distance driven on it (IMU runs: re-fix corrections
+                            # median ~4 cm, straight stretches up to 18 cm)
+HINT_BUDGET_M = 2.          # at most this far on the hint; then search for a marker and stop
+SPENT_STD_M = 1.
+STALE_FIX_S = 120.          # a fix older than this at the start of a run is not used (search first)
+
+
+class HintPose:
+    """Pose from a hand-placed hint, moved by what the localizer measured since then.
+
+    The robot was carried (2026-12-10: to (0.2, 1.85) facing -x, no marker in view); the
+    localizer still reports the old fix. The hint takes its place: the first report seen is
+    the anchor, and later reports move the hint by the same motion (motor odometry, IMU yaw).
+    The std starts at HINT_STD_M and grows HINT_STD_PER_M per metre; the map check subtracts
+    2 std. Past HINT_BUDGET_M driven the pose is spent (std SPENT_STD_M): no route, search.
+    Camera blocks are not affected. The first marker fix in this run ends hint mode
+    (map_pose stops calling this).
+    """
+
+    def __init__(self, hint, budget_m=HINT_BUDGET_M):
+        self.hint, self.budget = tuple(hint), budget_m
+        self.anchor = self.last = None
+        self.travel = 0.
+
+    def __call__(self, p):
+        x, y, yaw = p['x_m'], p['y_m'], math.radians(p['yaw_deg'])
+        if self.anchor is None:
+            self.anchor = (x, y, yaw)
+        else:
+            self.travel += math.hypot(x - self.last[0], y - self.last[1])
+        self.last = (x, y)
+        ax, ay, ayaw = self.anchor
+        hx, hy, hyaw = self.hint[0], self.hint[1], math.radians(self.hint[2])
+        c, s_ = math.cos(-ayaw), math.sin(-ayaw)
+        fx, fy = c * (x - ax) - s_ * (y - ay), s_ * (x - ax) + c * (y - ay)       # in the anchor frame
+        c, s_ = math.cos(hyaw), math.sin(hyaw)
+        out = dict(p, x_m=round(hx + c * fx - s_ * fy, 3), y_m=round(hy + s_ * fx + c * fy, 3),
+                   yaw_deg=round(math.degrees(math.atan2(math.sin(hyaw + yaw - ayaw), math.cos(hyaw + yaw - ayaw))), 1),
+                   source='hint', hint_travel_m=round(self.travel, 3))
+        if self.travel > self.budget:
+            return dict(out, std_m=SPENT_STD_M, source='hint_spent')
+        return dict(out, std_m=round(HINT_STD_M + HINT_STD_PER_M * self.travel, 3))
+
+
+LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 1.5, 55., 15., .3   # 2 m: marker 25 at 1.85-2.0 m was never read (2026-12-10)
+
+
+def marker_to_look_at(pose, markers, walls):
+    """(marker id, heading error deg) of the nearest marker the camera could read from pose
+    (within LOOK_MAX_M, within LOOK_MAX_OFF_NORMAL_DEG of its normal, no surveyed wall in
+    between), else None. On the hint the route to marker 23 arrives with the marker to the
+    side, so it never came into view (simulated 2026-12-10); turning to it gets a fix."""
+    x, y, yaw = pose
+    best = None
+    for mid, mk in markers.items():
+        dx, dy = mk['x_m'] - x, mk['y_m'] - y
+        dist = math.hypot(dx, dy)
+        if not .2 < dist <= LOOK_MAX_M:
+            continue
+        normal = math.radians(mk['normal_yaw_deg'])
+        off = math.degrees(math.acos(max(-1., min(1., (-dx * math.cos(normal) - dy * math.sin(normal)) / dist))))
+        # the marker sits on a wall (two wall copies ~3 cm apart there): stop the ray short of it
+        if off > LOOK_MAX_OFF_NORMAL_DEG or ray_hit((x, y), (dx / dist, dy / dist), walls) < dist - .08:
+            continue
+        bearing = math.atan2(dy, dx)
+        err = math.degrees(math.atan2(math.sin(bearing - yaw), math.cos(bearing - yaw)))
+        if best is None or dist < best[2]:
+            best = (int(mid), err, dist)
+    return None if best is None else best[:2]
+
+
+NEAR_GOAL_M, NEAR_GOAL_MAX_STD_M = .3, .15
+NARROW_MIN_WALL_M, NARROW_MAX_STD_M = .22, .15
+OPEN_MAX_STD_M = .2         # pose std usable on open floor (see pose_std_limit)
+RELOOK_MAX_STD_M = .3       # a little past MAP_MAX_STD_M: turn to a readable marker, not a full search turn
+
+
+def pose_trusted(p, age_s=0., max_std_m=MAP_MAX_STD_M):
+    """A marker-based pose within max_std_m, or a hint pose that has budget left."""
+    if 'x_m' not in p or age_s > MAP_MAX_AGE_S:
+        return False
+    if p.get('source') == 'hint':
+        return p.get('std_m', 1.) < SPENT_STD_M
+    return p.get('std_m', 1.) <= max_std_m
+
+
+def pose_std_limit(p, goal, walls=None):
+    """MAP_MAX_STD_M, or NEAR_GOAL_MAX_STD_M within NEAR_GOAL_M of the goal point.
+
+    2026-12-10 06:25 run: 0.2-0.3 m from the marker-23 viewpoint two forward steps took
+    the std past 0.10 m, and each time the robot made a full search turn (~13 s) before
+    the goal timed out 23 cm short.
+    """
+    limit = MAP_MAX_STD_M
+    if goal is not None and 'x_m' in (p or {}) and math.hypot(p['x_m'] - goal[0], p['y_m'] - goal[1]) <= NEAR_GOAL_M:
+        limit = NEAR_GOAL_MAX_STD_M
+    if walls and 'x_m' in (p or {}):
+        # Open floor: the walls are far enough that a pose off by 2 std still keeps the
+        # robot (GoalPlanner.RADIUS_M) off them. 17:11 m22 run: no marker was readable in
+        # the corridor north of the partition and every ~0.4 m the robot spun searching.
+        wall = nearest_wall_m((p['x_m'], p['y_m']), walls)
+        limit = max(limit, min(OPEN_MAX_STD_M, (wall - GoalPlanner.RADIUS_M) / 2))
+        if wall >= NARROW_MIN_WALL_M:
+            # Corridor north of the partition: centre 0.25-0.28 m from the walls, body half
+            # width 0.09 m -> 0.16-0.19 m to spare. std 0.15 is reached after ~0.62 m of
+            # driving, when re-fixes so far were ~0.15 m off per metre (~0.09 m): 0.06-0.10 m
+            # left, and the stereo/wall checks still guard ahead.
+            limit = max(limit, NARROW_MAX_STD_M)
+    return limit
+
+
+def nearest_wall_m(point, walls):
+    """Distance from a point to the nearest wall segment."""
+    px, py = point
+    best = math.inf
+    for (ax, ay), (bx, by) in walls:
+        ex, ey = bx - ax, by - ay
+        length2 = ex * ex + ey * ey
+        t = 0. if length2 == 0 else min(1., max(0., ((px - ax) * ex + (py - ay) * ey) / length2))
+        best = min(best, math.hypot(px - ax - t * ex, py - ay - t * ey))
+    return best
+
+
+def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
+    """The pose report with a position std that grows with forward driving only.
+
+    nano_localizer grows std_m 0.05 m/s for any motion, turns included, so after a few
+    in-place turns the map was never used (2026-12-09 runs: 154 of 219 decisions
+    pose_not_trusted while the robot mostly turned on the spot). Turning moves the
+    position little but costs heading: past MAP_MAX_TURN_S of turning the pose is not
+    used at all.
+    """
+    p = pose_report or {}
+    if 'x_m' not in p or p.get('since_marker_s') is None:
+        return p
+    if now - p['since_marker_s'] < started_at:
+        # Fixed before this run: motion since then (a hand move, another program's turns)
+        # is not in pulses, so keep the localizer's own std. With a hint (the robot was
+        # carried, --pose-hint) the old fix is wrong: the hint stands in until a marker fix
+        # in this run (HintPose).
+        if hint is not None:
+            return hint(p)
+        if now - p['since_marker_s'] < started_at - STALE_FIX_S:
+            # 17:22 m22 run started on a 10-min-old fix carried through many turns; marker 25
+            # then put the robot ~0.45 m east of it. Look for a marker before using the map.
+            return dict(p, std_m=max(p.get('std_m', 1.), SPENT_STD_M), source='stale')
+        return p
+    forward, turn = driven_since_fix(pulses, now, p['since_marker_s'])
+    if turn > MAP_MAX_TURN_S:
+        return dict(p, std_m=max(p.get('std_m', 1.), 1.))
+    return dict(p, std_m=min(p.get('std_m', 1.), POSE_BASE_STD_M + POSE_STD_PER_FORWARD_S * forward))
+
+
+def map_corridor(pose_report, walls, check_distance_m, now_age_s=0., max_std_m=MAP_MAX_STD_M):
+    """'clear'/'blocked' from the room map with a trusted pose, else 'unknown'."""
+    p = pose_report or {}
+    if not pose_trusted(p, now_age_s, max_std_m):
+        return dict(state='unknown', clearance_m=None, reason='pose_not_trusted')
+    if not any(x0 <= p['x_m'] <= x1 and y0 <= p['y_m'] <= y1 for x0, x1, y0, y1 in SURVEY_REGIONS):
+        return dict(state='unknown', clearance_m=None, reason='outside_survey')
+    pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+    ahead = map_clearance(pose, walls)
+    margin = 2 * p.get('std_m', .05)
+    sides = [map_clearance(pose, walls, math.radians(a)) for a in (30, -30)]
+    hint = None
+    if all(math.isfinite(v) for v in sides) and abs(sides[0] - sides[1]) > .1:
+        hint = 'left' if sides[0] > sides[1] else 'right'
+    if not math.isfinite(ahead):
+        return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint)
+    state = 'clear' if ahead - margin > check_distance_m else 'blocked'
+    path = map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M)
+    return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint, margin_m=round(margin, 3),
+                path_clearance_m=round(path, 3) if math.isfinite(path) else None)
+
+
+ROBOT_FRONT_M = .07        # robot front ahead of the pose point
+PATH_HALF_WIDTH_M = .09    # robot half width (6.5 cm) plus 2.5 cm, for steps along a planned route
+PATH_MARGIN_M = .15        # map room kept in front of the robot when following a planned route
+
+
+def path_forward(result, goal, pulse_m):
+    """Let a planned forward step through when only the room map says 'blocked'.
+
+    The planner keeps GoalPlanner.RADIUS_M (14 cm) off the walls, but the map check wanted
+    the check distance (0.5 m) free along the heading, so a route past a wall corner or along
+    a wall could never be driven (2026-12-10 m23 run). With a route to follow, the map only
+    has to leave min(distance to the next waypoint, one pulse) plus ROBOT_FRONT_M +
+    PATH_MARGIN_M (and the pose margin) free, in a +-PATH_HALF_WIDTH_M corridor: the route runs
+    14 cm off a wall, where the usual +-12 cm corridor left 2 cm for heading error.
+    path_forward_m caps the pulse. Camera 'blocked' (stereo or wall lines) is never overridden.
+    """
+    if not (goal and goal[0] == 'forward' and result.get('state') == 'blocked' and result.get('source') == 'map'):
+        return result
+    room = result.get('map') or {}
+    ahead = room.get('path_clearance_m', room.get('clearance_m'))
+    if ahead is None:
+        return result
+    free_m = ahead - room.get('margin_m', 0.) - ROBOT_FRONT_M - PATH_MARGIN_M
+    waypoint_m = goal[2] if len(goal) > 2 else goal[1]
+    if free_m < min(waypoint_m, pulse_m):
+        return dict(result, path_free_m=round(free_m, 3))
+    return dict(result, state='clear', source='map_path', path_forward_m=round(min(free_m, waypoint_m), 3))
+
+
+def combine(stereo, wall, room=None):
+    """Corridor state from the wall floor lines, stereo and the room map, camera first.
+
+    0. The map (trusted pose) says blocked: blocked. The camera may only add blocks, never
+       clear a map block (a wall end or corner beside the image edge shows no floor line).
+    1. A wall floor line inside the check distance: blocked. A floor line spanning the
+       corridor beyond it: clear (on the glossy floor stereo reports false obstacles at
+       0.38-0.46 m, and anything really in between would hide part of the line).
+    2. Otherwise a stereo obstacle: blocked.
+    3. Otherwise the room map (trusted nano pose + surveyed 3d-marker walls) may say
+       blocked, and turns a camera 'unknown' into 'clear' when its corridor is free.
+    4. Otherwise stereo decides ('clear' only on free floor seen).
+    The map's turn hint (side with more room) is used when the camera gives none.
+    """
+    room = room or dict(state='unknown', clearance_m=None)
+    if room['state'] == 'blocked' and 'blocked' not in (wall['state'], stereo['state']):
+        # 2026-12-10 17:28: the floor line of the partition 0.7-0.9 m ahead said 'clear'
+        # while the map had the partition's east end 0.28 -> 0.02 m ahead; the robot drove
+        # into it. A wall end or corner near the image edge leaves no floor line to see,
+        # so a map wall clearly nearer than the seen line blocks.
+        result = dict(stereo, state='blocked', clearance_m=room['clearance_m'], source='map')
+    elif wall['state'] in ('clear', 'blocked'):
+        result = dict(stereo, state=wall['state'], clearance_m=wall['clearance_m'], source='wall')
+    elif stereo['state'] == 'blocked':
+        result = dict(stereo, source='stereo')
+    elif room['state'] == 'blocked':
+        result = dict(stereo, state='blocked', clearance_m=room['clearance_m'], source='map')
+    elif stereo['state'] == 'clear':
+        result = dict(stereo, source='stereo')
+    elif room['state'] == 'clear':
+        result = dict(stereo, state='clear', clearance_m=room['clearance_m'], source='map')
+    else:
+        result = dict(stereo, source='stereo')
+    if not result.get('turn_hint') and room.get('turn_hint'):
+        result['turn_hint'] = room['turn_hint']
+    result['map'] = room
+    result['wall'] = wall
+    result['stereo_state'] = stereo['state']
+    return result
+
+
+# ---- go to a marker ------------------------------------------------------------------------
+class GoalPlanner:
+    """Route on the room walls to a viewpoint in front of a marker, and what to do next.
+
+    Grid: GRID_M cells, walls inflated by RADIUS_M (robot half width plus margin). The goal
+    is VIEW_M along the marker normal. Places where the camera kept saying 'blocked' are
+    added as obstacles (block_ahead), so a gap that is narrower than the map says is given
+    up and another route, or the nearest reachable viewpoint, is tried.
+    """
+    GRID_M, RADIUS_M, VIEW_M = .02, .14, .8
+    LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
+    TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
+
+    def __init__(self, walls, marker=None, bounds=(-3.1, 1.5, -.6, 2.4), point=None):
+        import cv2 as _cv2
+        self.cv2 = _cv2
+        self.x0, self.x1, self.y0, self.y1 = bounds
+        self.nx = int((self.x1 - self.x0) / self.GRID_M)
+        self.ny = int((self.y1 - self.y0) / self.GRID_M)
+        self.walls = np.zeros((self.ny, self.nx), np.uint8)
+        for a, b in walls:
+            _cv2.line(self.walls, self.cell(*a)[::-1], self.cell(*b)[::-1], 255, 1)
+        self.extra = np.zeros_like(self.walls)
+        self._inflate()
+        self.set_goal(marker, point)
+
+    def set_goal(self, marker=None, point=None):
+        """A viewpoint VIEW_M in front of a marker (facing it), or a plain (x, y) point."""
+        if marker is not None:
+            yaw = math.radians(marker['normal_yaw_deg'])
+            self.marker = (marker['x_m'], marker['y_m'])
+            self.goal = (marker['x_m'] + self.VIEW_M * math.cos(yaw), marker['y_m'] + self.VIEW_M * math.sin(yaw))
+        else:
+            self.marker, self.goal = None, (float(point[0]), float(point[1]))
+
+    def cell(self, x, y):
+        return (min(self.ny - 1, max(0, int((y - self.y0) / self.GRID_M))),
+                min(self.nx - 1, max(0, int((x - self.x0) / self.GRID_M))))
+
+    def point(self, c):
+        return (self.x0 + (c[1] + .5) * self.GRID_M, self.y0 + (c[0] + .5) * self.GRID_M)
+
+    CORE_M = .07                  # robot half width: never plan through this close to an obstacle
+    WIDE_M = .24                  # preferred distance off walls where the room allows
+
+    def _inflate(self):
+        def grow(m):
+            r = int(round(m / self.GRID_M))
+            kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+            return self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
+        self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
+
+    def block_ahead(self, pose, distance_m=.3, width_m=.2):
+        """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one)."""
+        x, y, yaw = pose
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        for along in np.arange(distance_m - .05, distance_m + .051, self.GRID_M):
+            for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M):
+                self.extra[self.cell(x + along * c - side * s_, y + along * s_ + side * c)] = 255
+        self._inflate()
+
+    def plan(self, start):
+        """Cells from start to the goal (or to the reachable cell nearest it), and the miss (m).
+
+        Planned WIDE_M off the walls where the room allows, else RADIUS_M: a route 14 cm off a
+        wall corner could not pass the map check ahead (+-9 cm corridor, 22 cm in front, pose
+        margin) once the heading was a few degrees off, as when rounding the partition's
+        north end toward marker 23.
+        """
+        s0 = self.cell(*start)
+        # The robot stands where a camera block was marked: whatever was seen (a person,
+        # 2026-12-10 m23 run) is not there any more.
+        rows, cols = np.ogrid[:self.ny, :self.nx]
+        here = (rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= ((self.CORE_M + self.GRID_M) / self.GRID_M) ** 2
+        if self.extra[here].any():
+            self.extra[here] = 0
+            self._inflate()
+        wide = self._search(s0, self.wide, self.WIDE_M)
+        if wide[1] <= 2 * self.GRID_M:
+            return wide
+        return self._search(s0, self.blocked, self.RADIUS_M)
+
+    def _search(self, s0, blocked, radius_m):
+        from collections import deque
+        g = self.cell(*self.goal)
+        free = ~blocked
+        # The robot may stand inside the inflation (a camera block marked just ahead, a wall
+        # it drifted near): let it leave through inflated cells near it, never through the
+        # core. Only the start cell was free before, and in the 2026-12-10 m23 run a block
+        # marked around the robot left no route: it turned to marker 23 and waited.
+        rows, cols = np.ogrid[:self.ny, :self.nx]
+        reach = (radius_m + 2 * self.GRID_M) / self.GRID_M
+        free |= ((rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= reach ** 2) & ~self.core
+        free[s0] = True
+        prev = np.full(blocked.shape + (2,), -1, np.int32)
+        seen = np.zeros_like(blocked)
+        seen[s0] = True
+        queue, best, best_d = deque([s0]), s0, math.inf
+        while queue:
+            c = queue.popleft()
+            d = math.hypot(c[0] - g[0], c[1] - g[1])
+            if d < best_d:
+                best, best_d = c, d
+                if d == 0:
+                    break
+            for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
+                n = (c[0] + dy, c[1] + dx)
+                if 0 <= n[0] < self.ny and 0 <= n[1] < self.nx and not seen[n] and free[n]:
+                    seen[n] = True
+                    prev[n] = c
+                    queue.append(n)
+        path = [best]
+        while path[-1] != s0:
+            path.append(tuple(prev[path[-1]]))
+        return [self.point(c) for c in path[::-1]], best_d * self.GRID_M
+
+    def advise(self, pose):
+        """('turn', 'left'|'right', s) | ('forward', max_m) | ('done', None) for pose (x, y, yaw)."""
+        path, miss = self.plan(pose[:2])
+        end = path[-1]
+        if math.hypot(pose[0] - end[0], pose[1] - end[1]) <= self.REACHED_M:
+            if self.marker is None:
+                return ('done', round(miss, 2))
+            bearing = math.atan2(self.marker[1] - pose[1], self.marker[0] - pose[0])
+            err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
+            if abs(err) <= self.ALIGN_DEG:
+                return ('done', round(miss, 2))
+            return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
+        target = path[-1]
+        for p in path:
+            if math.hypot(p[0] - pose[0], p[1] - pose[1]) >= self.LOOKAHEAD_M:
+                target = p
+                break
+        bearing = math.atan2(target[1] - pose[1], target[0] - pose[0])
+        err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
+        if abs(err) > self.ALIGN_DEG:
+            return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
+        remaining = len(path) * self.GRID_M
+        return ('forward', remaining, round(math.hypot(target[0] - pose[0], target[1] - pose[1]), 3))
+
+
+def parse_goals(text, markers):
+    """'m23,m25,0.5:0.2' -> [('marker', 23), ('marker', 25), ('point', (0.5, 0.2))]."""
+    goals = []
+    for item in text.split(','):
+        item = item.strip()
+        if item.lower().startswith('m'):
+            if item[1:] not in markers:
+                raise ValueError('unknown marker %s' % item)
+            goals.append(('marker', int(item[1:])))
+        else:
+            x, y = item.split(':')
+            goals.append(('point', (float(x), float(y))))
+    if not goals:
+        raise ValueError('no patrol goals')
+    return goals
+
+
+class Rectifier:
+    """Raw camera frames -> rectified grey frames, from the CameraInfo K, D, R, P of each side."""
+
+    def __init__(self, cv2, infos, size):
+        self.cv2, self.maps = cv2, {}
+        for side, info in infos.items():
+            k = np.asarray(info['k'], float).reshape(3, 3)
+            p = np.asarray(info['p'], float).reshape(3, 4)
+            r = np.asarray(info['r'], float).reshape(3, 3)
+            self.maps[side] = cv2.initUndistortRectifyMap(k, np.asarray(info['d'], float), r, p[:, :3],
+                                                          size, cv2.CV_16SC2)
+
+    def __call__(self, side, gray):
+        a, b = self.maps[side]
+        return self.cv2.remap(gray, a, b, self.cv2.INTER_LINEAR)
+
+
+# ---- behaviour ---------------------------------------------------------------------------
+STOP_MARGIN_M = .4          # a forward pulse never ends nearer than this to the seen clearance
+
+
+def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_distance_m=.5):
+    """Longer forward pulses when it is clearly open ahead.
+
+    base_s just past the check distance, growing with the room beyond it up to max_s, and
+    never longer than it takes (at speed_mps, an upper estimate: the 2026-12-09 run covered
+    ~0.37 m in 2.5 s of pulses) to come within STOP_MARGIN_M of the clearance.
+    Unknown clearance (stereo free floor without a far surface): base_s.
+    """
+    if clearance_m is None or not math.isfinite(clearance_m):
+        return base_s
+    wanted = max(base_s, (clearance_m - check_distance_m) / speed_mps)
+    limit = (clearance_m - STOP_MARGIN_M) / speed_mps
+    return max(0., min(max_s, wanted, limit))
+
+
+# 3-cell pack: stop on a 2 s average below min_battery_v (10.7 V, 3.57 V a cell), at once
+# below 10.5 V. The single reading sags 0.1-0.2 V under motor load.
+BATTERY_AVERAGE_S, BATTERY_HARD_STOP_V = 2., 10.5
+# --continuous: the check runs in a thread on the newest pair while a forward pulse goes on;
+# a fresh 'clear' view taken during the pulse extends it, at most CONTINUOUS_EXTEND_S ahead,
+# so the robot stops within that time when views stop coming. Turns stay stop-and-look
+# (2026-12-10 06:26: a pair blurred by a turn gave a false stereo block).
+CONTINUOUS_EXTEND_S = .8
+CONTINUOUS_MAX_AGE_S = .8   # a view older than this extends nothing; raised to the check time
+CONTINUOUS_MAX_AGE_CAP_S = 2.   # (a check took ~1.1 s on 2026-12-10 16:07), never past this
+CONTINUOUS_STOP_M = .3      # keep this much of the seen clearance in front at the extension's end
+REVERSE_BELOW_M = .35       # blocked nearer than this right after a forward pulse: back up
+REVERSE_M, MAX_REVERSES = .08, 2
+
+
+class Policy:
+    """Stop-and-go decisions. Pure logic: feed it times and observations, read commands."""
+
+    # Turns: one ~30 deg pulse with /cmd_vel republished throughout, then a short settle.
+    # 0.12 s pulses (~10 deg, mostly motor spin-up) each followed by a 0.3 s settle and a
+    # check made turning stutter (2026-12-09: 46 such pulses per minute).
+    def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.35, settle_s=.3,
+                 max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.7,
+                 max_turns_without_clear=13, max_forward_pulse_s=1., forward_speed_mps=.15,
+                 turn_settle_s=.2, continuous=False):
+        self.turn_settle = turn_settle_s
+        self.continuous, self.pulse_start, self.extended_by = continuous, -math.inf, -math.inf
+        self.continuous_max_age = CONTINUOUS_MAX_AGE_S
+        self.camera_wait, self.waiting_camera_since = CAMERA_WAIT_S, None
+        self.on_view_in_pulse = None      # (view, age_s, extension_s or None, pulse_left_s): for the log
+        self.max_forward_pulse, self.forward_speed = max_forward_pulse_s, forward_speed_mps
+        self.duration, self.forward_pulse, self.turn_pulse = duration_s, forward_pulse_s, turn_pulse_s
+        self.settle, self.max_check_age = settle_s, max_check_age_s
+        self.status_timeout, self.image_timeout = status_timeout_s, image_timeout_s
+        self.min_battery, self.max_turns = min_battery_v, max_turns_without_clear
+        self.start = None
+        self.command, self.until = 'stop', -math.inf
+        self.stopped_at = -math.inf
+        self.turn_dir, self.turns = 'left', 0
+        self.last_pulse = None
+        self.status, self.status_time = None, -math.inf
+        self.check, self.check_time = None, -math.inf
+        self.image_time = -math.inf
+        self.ended = None
+        self.counts = dict(forward=0, left=0, right=0, blocked=0, unknown=0)
+        self.goal_turns, self.max_goal_turns = 0, 200
+        self.last_forward_s, self.reverses = 0., 0
+        self.battery_samples = []
+        # Patrol: called with 'no_clear_way' / 'goal_turns_exhausted'; True when the goal was
+        # skipped and the run goes on (2026-12-10: no_clear_way before m23 ended the whole lap).
+        self.on_stuck = None
+
+    def _stuck(self, reason, now):
+        """Skip the current goal through on_stuck, else end the run."""
+        if self.on_stuck is not None and self.on_stuck(reason):
+            self.turns = self.goal_turns = 0
+            self.check, self.stopped_at = None, now
+            return 'stop', 'goal_skipped'
+        return self._end(reason)
+
+    def begin(self, now):
+        self.start, self.stopped_at, self.image_time = now, now, now
+
+    def on_status(self, report, now):
+        self.status, self.status_time = report, now
+
+    def on_image(self, now):
+        self.image_time = now
+
+    def on_check(self, result, taken_at):
+        """result from assess(); taken_at = capture time of the pair (monotonic clock)."""
+        self.check, self.check_time = result, taken_at
+
+    def _end(self, reason):
+        self.ended, self.command, self.until = reason, 'stop', -math.inf
+        return 'stop', reason
+
+    def step(self, now):
+        """Command to apply now: ('forward'|'left'|'right'|'stop', reason)."""
+        if self.ended:
+            return 'stop', self.ended
+        if self.start is None:
+            self.begin(now)
+        if now - self.start >= self.duration:
+            return self._end('time_limit')
+        if self.status is None or now - self.status_time > self.status_timeout:
+            return self._end('status_stale')
+        if self.status.get('fault'):
+            return self._end('fault %s' % self.status['fault'])
+        battery = self.status.get('battery_voltage')
+        if battery is not None:
+            if battery < BATTERY_HARD_STOP_V:
+                return self._end('battery %.2f V' % battery)
+            average = self._battery_average(now, battery)
+            if average < self.min_battery:
+                return self._end('battery %.2f V' % average)
+        if now - self.image_time > self.image_timeout:
+            # The CSI capture dies every 10-20 min; the Nano's camera watchdog restarts it in
+            # ~5-10 s. Stand still and wait for it, then go on with a fresh view.
+            if now - self.image_time > self.image_timeout + self.camera_wait:
+                return self._end('camera_stale')
+            if self.command != 'stop' or self.waiting_camera_since is None:
+                self.counts['camera_wait'] = self.counts.get('camera_wait', 0) + 1
+                self.waiting_camera_since = now
+            self.command, self.until, self.check, self.stopped_at = 'stop', -math.inf, None, now
+            return 'stop', 'camera_wait'
+        self.waiting_camera_since = None
+        if self.command != 'stop':
+            if now < self.until:
+                # A pair taken during the pulse may stop a forward move, never start one.
+                taken_in_pulse = self.check_time > (self.pulse_start if self.continuous
+                                                    else self.until - self.forward_pulse)
+                if (self.command == 'forward' and taken_in_pulse
+                        and self.check and self.check['state'] == 'blocked'):
+                    self.last_forward_s -= self.until - now      # only what was driven
+                    self.command, self.stopped_at = 'stop', now
+                    return 'stop', 'blocked_while_moving'
+                if (self.continuous and self.command == 'forward' and taken_in_pulse and self.check
+                        and self.check_time > self.extended_by):
+                    self.extended_by = self.check_time
+                    seconds = self._continue_s(now)
+                    if self.on_view_in_pulse is not None:
+                        self.on_view_in_pulse(self.check, now - self.check_time, seconds, self.until - now)
+                    if seconds is not None and now + seconds > self.until:
+                        self.until = now + seconds
+                        self.last_forward_s = self.until - self.pulse_start
+                        self.counts['continued'] = self.counts.get('continued', 0) + 1
+                        return self.command, 'continued'
+                return self.command, 'pulse'
+            self.command, self.stopped_at = 'stop', now
+            return 'stop', 'pulse_done'
+        settle = self.turn_settle if self.last_pulse in ('left', 'right') else self.settle
+        fresh = (self.check is not None and self.check_time >= self.stopped_at + settle
+                 and now - self.check_time <= self.max_check_age)
+        if not fresh:
+            return 'stop', 'waiting_for_view'
+        state = self.check['state']
+        clearance = self.check.get('clearance_m')
+        if (state == 'blocked' and self.last_pulse in ('forward', 'reverse') and self.last_forward_s > 0
+                and clearance is not None and clearance < REVERSE_BELOW_M and self.reverses < MAX_REVERSES):
+            # Stuck close in front right after driving forward: back out along the stretch just
+            # driven (it was clear; there is no camera behind), at most 5-10 cm.
+            self.reverses += 1
+            self.counts['reverse'] = self.counts.get('reverse', 0) + 1
+            seconds = min(self.last_forward_s, REVERSE_M / self.forward_speed)
+            self.last_forward_s -= seconds
+            return self._pulse('reverse', seconds, now, 'too_close')
+        goal = self.check.get('goal')
+        if goal is not None:
+            if goal[0] == 'done':
+                return self._end('goal_reached')
+            if goal[0] == 'end':
+                return self._end(goal[1])
+            if goal[0] == 'turn':
+                self.goal_turns += 1
+                if self.goal_turns > self.max_goal_turns:
+                    return self._stuck('goal_turns_exhausted', now)
+                self.counts[goal[1]] += 1
+                return self._pulse(goal[1], goal[2], now, 'goal_turn')
+            if goal[0] == 'forward' and state == 'clear':
+                self.turns = 0
+                self.counts['forward'] += 1
+                if self.check.get('path_forward_m') is not None:
+                    # map-only room along a planned route: drive at most what it leaves free
+                    seconds = min(self.max_forward_pulse, self.check['path_forward_m'] / self.forward_speed)
+                else:
+                    seconds = forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
+                                              self.max_forward_pulse, self.forward_speed)
+                seconds = min(seconds, goal[1] / self.forward_speed)
+                return self._pulse('forward', max(.1, seconds), now, 'goal_forward')
+            # goal 'forward' but not clear, or 'search': fall through to the usual turn
+        if state == 'clear' and goal is None:
+            self.turns = 0
+            self.counts['forward'] += 1
+            return self._pulse('forward', forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
+                                                          self.max_forward_pulse, self.forward_speed), now, 'clear')
+        self.counts['blocked' if state == 'blocked' else 'unknown'] += 1
+        if self.turns >= self.max_turns:
+            return self._stuck('no_clear_way', now)
+        if self.turns == 0 and self.check.get('turn_hint'):
+            self.turn_dir = self.check['turn_hint']
+        self.turns += 1
+        self.counts[self.turn_dir] += 1
+        return self._pulse(self.turn_dir, self.turn_pulse, now, state)
+
+    def _continue_s(self, now):
+        """Seconds more of forward motion a view taken during the pulse allows, or None."""
+        c, age = self.check, now - self.check_time
+        goal = c.get('goal')
+        if c['state'] != 'clear' or age > self.continuous_max_age:
+            return None
+        if goal is not None and goal[0] != 'forward':
+            return None                       # a turn is due: finish the pulse, stop, look, turn
+        moved = self.forward_speed * age      # driven since the pair was taken
+        room = [(c.get('clearance_m') or 1.) - CONTINUOUS_STOP_M]
+        if c.get('path_forward_m') is not None:
+            room.append(c['path_forward_m'])
+        if goal is not None:
+            room.append(goal[1])
+        seconds = min(CONTINUOUS_EXTEND_S, (min(room) - moved) / self.forward_speed)
+        return seconds if seconds >= .1 else None
+
+    def _battery_average(self, now, battery):
+        """Mean over BATTERY_AVERAGE_S: motor load dips the reading for a moment."""
+        if not self.battery_samples or self.battery_samples[-1][0] != self.status_time:
+            self.battery_samples.append((self.status_time, battery))
+        while self.battery_samples and self.battery_samples[0][0] < now - BATTERY_AVERAGE_S:
+            self.battery_samples.pop(0)
+        return sum(v for _, v in self.battery_samples) / len(self.battery_samples)
+
+    def _pulse(self, command, seconds, now, reason):
+        if command == 'forward':
+            self.last_forward_s, self.reverses = seconds, 0
+            self.pulse_start = now
+        elif command in ('left', 'right'):
+            self.last_forward_s = 0.          # turned: the stretch behind is no longer straight back
+        self.command, self.until = command, now + seconds
+        self.last_pulse = command
+        self.check = None
+        return command, reason
+
+
+def twist_values(command, linear=.04, angular=.5):
+    """(linear.x, angular.z) for a command; same magnitudes the PC wall visits used."""
+    return {'forward': (linear, 0.), 'reverse': (-linear, 0.), 'left': (0., angular),
+            'right': (0., -angular)}.get(command, (0., 0.))
+
+
+# ---- replay (no ROS) ---------------------------------------------------------------------
+def read_calibration(path):
+    """Camera-info style YAML as rtabmap-export writes it (with a %YAML:1.0 header)."""
+    import yaml
+    text = Path(path).read_text().split('---', 1)[-1]
+    data = yaml.safe_load(text)
+    return dict(p=np.asarray(data['projection_matrix']['data'], float),
+                r=np.asarray(data['rectification_matrix']['data'], float))
+
+
+def replay(folder, args):
+    """Corridor checks and decisions on exported rectified pairs; prints timing."""
+    import cv2
+    folder = Path(folder)
+    lefts = sorted(next(folder.glob('*_left')).glob('*.jpg')) or sorted(next(folder.glob('*_left')).glob('*.png'))
+    right_dir = next(folder.glob('*_right'))
+    calib = next(folder.glob('*_calib'))
+    if not lefts:
+        raise SystemExit('no frames in %s' % folder)
+    stamp = lefts[0].stem
+    geometry = so.stereo_geometry(read_calibration(calib / ('%s_left.yaml' % stamp))['p'],
+                                  read_calibration(calib / ('%s_right.yaml' % stamp))['p'], np.eye(3).ravel())
+    checker = so.StereoObstacle(geometry, args.camera_height, args.camera_pitch)
+    times, states = [], {}
+    for path in lefts[:args.replay_limit]:
+        right_path = next(iter(right_dir.glob(path.stem + '.*')), None)
+        if right_path is None:
+            continue
+        left, right = (cv2.imread(str(p), cv2.IMREAD_GRAYSCALE) for p in (path, right_path))
+        t0 = monotonic()
+        disparity = checker.filtered_disparity(left, right)
+        xyz, _, _ = so.points_from_disparity(disparity, geometry)
+        result = assess(xyz, args.camera_height, geometry['baseline'] / 2, args.check_distance, args.camera_pitch)
+        times.append(monotonic() - t0)
+        states[result['state']] = states.get(result['state'], 0) + 1
+        print(json.dumps(dict(frame=path.stem, state=result['state'], clearance_m=result['clearance_m'],
+                              turn_hint=result['turn_hint'], side_points=result['side_points'],
+                              ms=round(times[-1] * 1000))), flush=True)
+    print(json.dumps(dict(frames=len(times), states=states, median_ms=round(1000 * float(np.median(times))),
+                          max_ms=round(1000 * max(times)))), flush=True)
+
+
+# ---- ROS node ----------------------------------------------------------------------------
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--execute', action='store_true', help='enable the motors and drive')
+    parser.add_argument('--duration', type=float, default=60.)
+    parser.add_argument('--check-distance', type=float, default=.5)
+    parser.add_argument('--forward-pulse', type=float, default=.25)
+    parser.add_argument('--turn-pulse', type=float, default=.35, help='s per turn pulse (~30 deg)')
+    parser.add_argument('--settle', type=float, default=.3)
+    parser.add_argument('--min-battery', type=float, default=10.7)
+    parser.add_argument('--camera-height', type=float, default=.094)
+    parser.add_argument('--partition-height', type=float, default=.2,
+                        help='height of the white partitions (m), for the floor-line wall model')
+    parser.add_argument('--goal-marker', type=int, default=None,
+                        help='drive to a viewpoint 0.8 m in front of this marker (room_walls.json markers)')
+    parser.add_argument('--patrol', default=None,
+                        help="goals in order, e.g. 'm24,m25,m22,m23,0.5:0.2' (mN: viewpoint of marker N; x:y)")
+    parser.add_argument('--laps', type=int, default=1, help='patrol rounds before stopping')
+    parser.add_argument('--goal-timeout', type=float, default=90., help='s before a goal is skipped')
+    parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
+                        help='surveyed walls (map frame) for the map clearance check; "none" to skip')
+    parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
+    parser.add_argument('--camera-pitch', type=float, default=so.DEFAULT_PITCH_DEG)
+    parser.add_argument('--pose-hint', type=lambda t: tuple(float(v) for v in t.split(',')), default=None,
+                        help="'x,y,yaw_deg' where the robot was put by hand: stands in for a marker fix from "
+                             "before the run (std %.1f m + %.1f/m, at most %.1f m driven) until a new fix"
+                             % (HINT_STD_M, HINT_STD_PER_M, HINT_BUDGET_M))
+    parser.add_argument('--skip-stereo-check', action='store_true',
+                        help='drive although the startup stereo row alignment check fails')
+    parser.add_argument('--continuous', action='store_true',
+                        help='check in a thread while driving; clear views extend forward pulses')
+    parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
+    parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
+    parser.add_argument('--replay-limit', type=int, default=1000)
+    parser.add_argument('--log', type=Path, default=Path.home() / 'nano_autonomy_logs' /
+                        ('autonomy-%s.jsonl' % datetime.now().strftime('%Y%m%d-%H%M%S')))
+    args = parser.parse_args()
+    if args.replay:
+        return replay(args.replay, args)
+
+    import cv2
+    import rclpy
+    from geometry_msgs.msg import Twist
+    from rclpy.qos import qos_profile_sensor_data
+    from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+    from std_msgs.msg import String
+    from std_srvs.srv import SetBool
+
+    policy = Policy(args.duration, args.forward_pulse, args.turn_pulse, args.settle, min_battery_v=args.min_battery,
+                    continuous=args.continuous)
+    import threading
+    policy_lock = threading.Lock()
+    policy.on_view_in_pulse = lambda view, age, extend, left: record(
+        'view_in_pulse', state=view.get('state'), source=view.get('source'), goal=view.get('goal'),
+        clearance_m=view.get('clearance_m'), path_forward_m=view.get('path_forward_m'),
+        age_s=round(age, 2), extend_s=extend and round(extend, 2), pulse_left_s=round(left, 2))
+    try:
+        # Keep the context alive on Ctrl+C / SIGINT so the finally block can still send a
+        # zero /cmd_vel and disable the motors (with rclpy's handler both failed:
+        # "publisher's context is invalid", 2026-12-10 16:11 stop test).
+        from rclpy.signals import SignalHandlerOptions
+        rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    except (ImportError, TypeError):
+        rclpy.init()
+    node = rclpy.create_node('nano_autonomy')
+    cmd_pub = node.create_publisher(Twist, '/cmd_vel', 1)
+    status_pub = node.create_publisher(String, '/nano/autonomy_status', 10)
+    status_pub_patrol = node.create_publisher(String, '/nano/patrol_status', 10)
+    enable = node.create_client(SetBool, '/jetbot/enable')
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    log = open(str(args.log), 'a')
+    walls = [] if str(args.room) == 'none' else load_room(args.room)
+    planner = None
+    markers = json.loads(Path(args.room).read_text()).get('markers', {}) if str(args.room) != 'none' else {}
+    if args.goal_marker is not None and args.patrol:
+        raise SystemExit('--goal-marker or --patrol, not both')
+    goals = parse_goals(args.patrol, markers) if args.patrol else (
+        [('marker', args.goal_marker)] if args.goal_marker is not None else [])
+    patrol = dict(index=0, laps=0, since=None, snapshot=None)
+    hint_pose = HintPose(args.pose_hint) if args.pose_hint else None
+    hint_look = {}
+    photo_dir = args.log.parent / ('patrol-' + args.log.stem.split('-', 1)[-1])
+
+    def goal_target():
+        kind, value = goals[patrol['index']]
+        return dict(marker=markers[str(value)]) if kind == 'marker' else dict(point=value)
+
+    def next_goal(pose, result):
+        """Record the goal's result, move to the next one; True when the patrol is over."""
+        kind, value = goals[patrol['index']]
+        record('goal_' + result, goal=[kind, value], lap=patrol['laps'],
+               pose=None if pose is None else [round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
+        patrol['index'] += 1
+        patrol['since'] = None
+        if patrol['index'] == len(goals):
+            patrol['index'], patrol['laps'] = 0, patrol['laps'] + 1
+            if patrol['laps'] >= args.laps:
+                return True
+        planner.set_goal(**goal_target())
+        blocked_spots.clear()
+        return False
+
+    if goals:
+        planner = GoalPlanner(walls, **goal_target())
+    blocked_spots = []
+
+    def skip_goal(reason):
+        """Policy.on_stuck: skip the goal that could not be reached; False ends the run."""
+        if not goals:
+            return False
+        p = s['pose'] or {}
+        pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg'])) if 'x_m' in p else None
+        return not next_goal(pose, 'skipped_' + reason)
+    policy.on_stuck = skip_goal
+
+    def goal_advice(pose_report, pose_age, state, camera_blocked=None):
+        """Planner advice for this check, or ('search',) when the pose is not trusted."""
+        p = pose_report or {}
+        if not pose_trusted(p, pose_age, pose_std_limit(p, planner.goal, s['walls'])):
+            if 'x_m' in p and p.get('std_m', 1.) <= RELOOK_MAX_STD_M and pose_age <= MAP_MAX_AGE_S:
+                # Just past the limit after a fix: turn to a marker the camera could read
+                # instead of a full search turn.
+                look = marker_to_look_at((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])), markers, s['walls'])
+                if look and abs(look[1]) > LOOK_FACING_DEG:
+                    return ('turn', 'left' if look[1] > 0 else 'right',
+                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)))
+            return ('search',)
+        pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+        now = monotonic()
+        if patrol['since'] is None:
+            patrol['since'] = now
+        if now - patrol['since'] > args.goal_timeout:
+            if next_goal(pose, 'skipped_timeout'):
+                return ('end', 'goal_skipped_timeout')
+            patrol['since'] = now
+        if p.get('source') == 'hint':
+            # On the hint: turn to a marker the camera could read, once per LOOK_AGAIN_M.
+            look = marker_to_look_at(pose, markers, s['walls'])
+            spot = hint_look.get('spot')
+            if look and (spot is None or math.hypot(pose[0] - spot[0], pose[1] - spot[1]) > LOOK_AGAIN_M):
+                if abs(look[1]) > LOOK_FACING_DEG:
+                    return ('turn', 'left' if look[1] > 0 else 'right',
+                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)))
+                hint_look['spot'] = pose[:2]
+                record('hint_look', marker=look[0], pose=[round(v, 3) for v in pose[:2]])
+        kind, value = goals[patrol['index']]
+        target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
+        advice = planner.advise(pose)
+        if advice[0] == 'done' and not target_seen:
+            advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
+        if advice[0] == 'done':
+            patrol['snapshot'] = '%s%s-lap%d' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value,
+                                                  patrol['laps'])
+            if next_goal(pose, 'reached'):
+                return advice                        # patrol over: the policy ends the run
+            advice = planner.advise(pose)
+            if advice[0] == 'done':                  # the next goal is this same spot
+                advice = ('turn', 'left', .1)
+        if camera_blocked is None:
+            camera_blocked = state == 'blocked'
+        if advice[0] == 'forward' and camera_blocked:
+            # only what a camera saw: a map-only block is a wall the planner already knows
+            blocked_spots.append(pose)
+            near = [q for q in blocked_spots if math.hypot(q[0] - pose[0], q[1] - pose[1]) < .15]
+            if len(near) >= 3:
+                planner.block_ahead(pose)
+                record('goal_blocked_spot', x_m=round(pose[0], 3), y_m=round(pose[1], 3))
+                blocked_spots.clear()
+        return advice
+
+    s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
+             check_ms=[], decision=None, blocked_saved=0, moving_saved=0)
+
+    record_lock = threading.Lock()
+
+    def record(event, **fields):
+        with record_lock:
+            _record(event, **fields)
+
+    def _record(event, **fields):
+        line = json.dumps(dict(time_utc=datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
+                               event=event, **fields), ensure_ascii=False)
+        log.write(line + '\n')
+        log.flush()
+        print(line, flush=True)
+
+    def on_info(side, message):
+        if side not in s['infos']:
+            s['infos'][side] = dict(k=list(message.k), d=list(message.d), r=list(message.r), p=list(message.p),
+                                    size=(message.width, message.height))
+
+    def to_color(message):
+        if isinstance(message, CompressedImage):
+            return cv2.imdecode(np.frombuffer(message.data, np.uint8), cv2.IMREAD_COLOR)
+        rows = np.frombuffer(message.data, np.uint8).reshape(message.height, message.step)
+        if message.encoding == 'mono8':
+            return cv2.cvtColor(rows[:, :message.width], cv2.COLOR_GRAY2BGR)
+        color = rows[:, :message.width * 3].reshape(message.height, message.width, 3)
+        return color if message.encoding == 'bgr8' else cv2.cvtColor(color, cv2.COLOR_RGB2BGR)
+
+    def to_gray(message):
+        if isinstance(message, CompressedImage):
+            return cv2.imdecode(np.frombuffer(message.data, np.uint8), cv2.IMREAD_GRAYSCALE)
+        rows = np.frombuffer(message.data, np.uint8).reshape(message.height, message.step)
+        if message.encoding == 'mono8':
+            return rows[:, :message.width]
+        color = rows[:, :message.width * 3].reshape(message.height, message.width, 3)
+        return cv2.cvtColor(color, cv2.COLOR_BGR2GRAY if message.encoding == 'bgr8' else cv2.COLOR_RGB2GRAY)
+
+    def on_image(side, message):
+        stamp = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
+        s['frames'][side] = (stamp, monotonic(), message)
+        policy.on_image(monotonic())
+
+    def on_status(message):
+        try:
+            report = json.loads(message.data)
+        except ValueError:
+            return
+        if isinstance(report, dict):
+            policy.on_status(report, monotonic())
+
+    def on_pose(message):
+        try:
+            s['pose'] = json.loads(message.data)
+            s['pose_time'] = monotonic()
+        except ValueError:
+            pass
+
+    def run_check():
+        """Corridor check on the newest synchronized pair not checked yet."""
+        if {'left', 'right'} - set(s['frames']) or {'left', 'right'} - set(s['infos']):
+            return
+        (tl, ml, left), (tr, mr, right) = s['frames']['left'], s['frames']['right']
+        if abs(tl - tr) > .04 or s['last'] == (tl, tr):
+            return
+        s['last'] = (tl, tr)
+        if s['rectifier'] is None:
+            size = s['infos']['left']['size']
+            s['rectifier'] = Rectifier(cv2, s['infos'], size)
+            s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
+            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
+        t0 = monotonic()
+        # The pose as it was when these frames were taken, not after the ~0.3-0.6 s check.
+        pose_now, pose_age = s['pose'], t0 - s.get('pose_time', -1e9)
+        if pose_now and pose_now.get('since_marker_s') is not None:
+            pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
+        pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf,
+                            hint_pose)
+        color = s['rectifier']('left', to_color(left))
+        gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
+        blobs = []
+        disparity = s['checker'].filtered_disparity(gray[0], gray[1], info=blobs)
+        xyz, _, _ = so.points_from_disparity(disparity, s['geometry'])
+        offset = s['geometry']['baseline'] / 2
+        stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+        stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
+        t_stereo = monotonic()
+        info = s['infos']['left']
+        # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
+        # size found (2026-12-09 14:39), so full size is the default.
+        sc = args.wall_scale
+        small = color if sc == 1 else cv2.resize(color, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+        p_small = np.asarray(info['p'], float).reshape(3, 4).copy()
+        p_small[:2] *= sc
+        try:
+            walls = bw.model_partitions(small, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch,
+                                        partition_height_m=args.partition_height, min_panel_luma=75.,
+                                        mask_markers=True, floor_only=False)['walls']
+        except Exception as error:     # the experimental wall model raises on odd views
+            walls = []
+            s['wall_error'] = str(error)
+        t_wall = monotonic()
+        wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
+                             offset, args.check_distance)
+        std_limit = pose_std_limit(pose_now, planner.goal if planner is not None else None, s['walls'])
+        room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age, std_limit)
+        result = combine(stereo, wall, room)
+        if planner is not None:
+            result['goal'] = goal_advice(pose_now, pose_age, result['state'],
+                                         result['state'] == 'blocked' and result['source'] in ('stereo', 'wall'))
+            result = path_forward(result, result['goal'], args.forward_pulse * policy.forward_speed)
+            if patrol['snapshot']:
+                # Photo at the waypoint: the hook for later checks (fire, extinguisher).
+                photo_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(photo_dir / (patrol['snapshot'] + '.jpg')), color)
+                record('waypoint_photo', file=str(photo_dir / (patrol['snapshot'] + '.jpg')), pose=pose_now)
+                patrol['snapshot'] = None
+            status_pub_patrol.publish(String(data=json.dumps(dict(
+                goal=list(goals[patrol['index']]), index=patrol['index'], lap=patrol['laps'],
+                advice=list(result['goal'])))))
+        if pose_now and 'x_m' in pose_now:
+            result['pose_used'] = {k: pose_now.get(k) for k in ('x_m', 'y_m', 'yaw_deg', 'std_m', 'source', 'hint_travel_m')}
+        result['ms'] = dict(stereo=round((t_stereo - t0) * 1000), wall=round((t_wall - t_stereo) * 1000),
+                            rest=round((monotonic() - t_wall) * 1000))
+        s['check_ms'].append((monotonic() - t0) * 1000)
+        # Status messages queue up while a check runs; allow for that time.
+        policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
+        # A check finishes ~0.6 s after its frames arrived on the Nano; with a fixed 0.5 s age
+        # limit no view was ever fresh and the 2026-12-09 14:25 run stood still for 50 s.
+        policy.max_check_age = .5 + 1.5 * s['check_ms'][-1] / 1000
+        policy.continuous_max_age = min(CONTINUOUS_MAX_AGE_CAP_S,
+                                        max(CONTINUOUS_MAX_AGE_S, .3 + 1.2 * s['check_ms'][-1] / 1000))
+        del s['check_ms'][:-50]
+        # Capture time on this clock: arrival of the later frame of the pair.
+        with policy_lock:
+            policy.on_check(result, min(ml, mr))
+        s['result'] = result
+        moving = args.continuous and policy.command == 'forward'
+        if ((result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES)
+                or (moving and result['state'] != 'clear' and s['moving_saved'] < MAX_MOVING_FRAMES)):
+            # Keep the pair so a blocked view can be checked later (scripts/annotate_check.py);
+            # the 2026-12-10 patrol stopped on 'blocked' views nobody could look at. With
+            # --continuous also non-clear views taken while driving forward (17:01 m22 run:
+            # every one was stereo 'unknown', cause not yet known).
+            if moving:
+                s['moving_saved'] += 1
+            else:
+                s['blocked_saved'] += 1
+            name = '%s-%s' % ('moving' if moving else 'blocked', datetime.now().strftime('%H%M%S-%f')[:10])
+            photo_dir.mkdir(parents=True, exist_ok=True)
+            for side, raw in (('left', left), ('right', right)):
+                path = photo_dir / ('%s-%s.jpg' % (name, side))
+                if isinstance(raw, CompressedImage):
+                    path.write_bytes(bytes(raw.data))
+                else:
+                    cv2.imwrite(str(path), to_color(raw))
+            record('moving_frames' if moving else 'blocked_frames', file=str(photo_dir / name),
+                   source=result.get('source'), state=result['state'], stereo=result.get('stereo_state'),
+                   clearance_m=result.get('clearance_m'), pose=pose_now)
+
+    def call_enable(value):
+        if not enable.wait_for_service(timeout_sec=3):
+            raise RuntimeError('no /jetbot/enable service')
+        future = enable.call_async(SetBool.Request(data=value))
+        rclpy.spin_until_future_complete(node, future, timeout_sec=3)
+        if value and not (future.done() and future.result().success):
+            raise RuntimeError('enable failed')
+
+    for side in ('left', 'right'):
+        node.create_subscription(CameraInfo, '/stereo/%s/camera_info' % side,
+                                 lambda m, side=side: on_info(side, m), qos_profile_sensor_data)
+        if args.raw:
+            node.create_subscription(Image, '/stereo/%s/image_raw' % side,
+                                     lambda m, side=side: on_image(side, m), qos_profile_sensor_data)
+        else:
+            node.create_subscription(CompressedImage, '/stereo/%s/image_raw/compressed' % side,
+                                     lambda m, side=side: on_image(side, m), qos_profile_sensor_data)
+    node.create_subscription(String, '/jetbot/status', on_status, 10)
+    node.create_subscription(String, '/nano/pose_json', on_pose, 10)
+
+    record('start', execute=args.execute, duration_s=args.duration, check_distance_m=args.check_distance)
+    reason, last_report = 'not_started', 0.
+    enabled = False
+    worker_stop = threading.Event()
+    try:
+        end = monotonic() + 8
+        while monotonic() < end and (policy.status is None or len(s['frames']) < 2):
+            rclpy.spin_once(node, timeout_sec=.05)
+        if policy.status is None:
+            raise RuntimeError('no /jetbot/status')
+        if not args.skip_stereo_check:
+            offsets = []
+            end = monotonic() + 6
+            while monotonic() < end and len(offsets) < 3:
+                rclpy.spin_once(node, timeout_sec=.05)
+                if {'left', 'right'} - set(s['frames']) or {'left', 'right'} - set(s['infos']):
+                    continue
+                (tl, _, left), (tr, _, right) = s['frames']['left'], s['frames']['right']
+                if abs(tl - tr) > .04 or s.get('aligned_pair') == (tl, tr):
+                    continue
+                s['aligned_pair'] = (tl, tr)
+                rect = Rectifier(cv2, s['infos'], s['infos']['left']['size'])
+                offset, n = stereo_row_offset(cv2, rect('left', to_gray(left)), rect('right', to_gray(right)))
+                if offset is not None:
+                    offsets.append(offset)
+            row = float(np.median(offsets)) if offsets else None
+            record('stereo_alignment', row_offset_px=row, samples=len(offsets))
+            if row is not None and abs(row) > STEREO_MAX_ROW_OFFSET_PX:
+                print('STEREO MISALIGNED: rows %.0f px apart (limit %.0f)' % (row, STEREO_MAX_ROW_OFFSET_PX), flush=True)
+            if args.execute and row is not None and abs(row) > STEREO_MAX_ROW_OFFSET_PX:
+                raise RuntimeError('stereo cameras misaligned: rows %.0f px apart (limit %.0f); '
+                                   'stereo cannot see obstacles. Fix the camera mount / recalibrate, '
+                                   'or pass --skip-stereo-check' % (row, STEREO_MAX_ROW_OFFSET_PX))
+        if args.execute:
+            if policy.status.get('enabled'):
+                raise RuntimeError('motors already enabled by something else')
+            call_enable(True)
+            enabled = True
+        policy.begin(monotonic())
+        if args.continuous:
+            def check_worker():
+                # OpenCV releases the GIL: the main loop keeps spinning and refreshing /cmd_vel.
+                while not worker_stop.is_set() and not policy.ended:
+                    before = s['last']
+                    try:
+                        run_check()
+                    except Exception as error:      # never leave the robot driving on a dead check
+                        record('check_error', error=repr(error))
+                        with policy_lock:
+                            policy._end('check_error')
+                    if s['last'] == before:
+                        worker_stop.wait(.01)
+            s['worker'] = threading.Thread(target=check_worker, daemon=True)
+            s['worker'].start()
+        while rclpy.ok():
+            rclpy.spin_once(node, timeout_sec=.01)
+            # spin_once runs one callback; after a long check images, status and pose have
+            # queued up, and one per loop let /jetbot/status go stale (2026-12-09 17:26
+            # goal runs ended status_stale). Drain what is waiting.
+            for _ in range(5 if args.continuous else 20):
+                rclpy.spin_once(node, timeout_sec=0.)
+            if policy.command == 'stop' and not args.continuous:
+                # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
+                # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
+                run_check()
+                # A check can take 2-3 s when the view is cluttered (the TurtleBot, 17:26-17:29
+                # runs ended status_stale / camera_stale). Take in what arrived meanwhile so
+                # the stale checks judge the sources, not the check's length.
+                for _ in range(40):
+                    rclpy.spin_once(node, timeout_sec=0.)
+            with policy_lock:
+                command, reason = policy.step(monotonic())
+            if command != 'stop' and reason not in ('pulse', 'continued'):
+                s['pulses'].append((monotonic(), command, max(0., policy.until - monotonic())))
+                del s['pulses'][:-200]
+            elif reason == 'continued' and s['pulses']:
+                start, kind, _ = s['pulses'][-1]       # the forward pulse just got longer
+                s['pulses'][-1] = (start, kind, max(0., policy.until - start))
+            if args.execute:
+                twist = Twist()
+                twist.linear.x, twist.angular.z = twist_values(command)
+                cmd_pub.publish(twist)
+            if (command, reason) != s['decision'] and reason not in ('pulse', 'waiting_for_view'):
+                result = s.get('result') or {}
+                record('decision', command=command, reason=reason, corridor=result.get('state'), source=result.get('source'),
+                       wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
+                       clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'), ms=result.get('ms'),
+                       floating_blobs=result.get('floating_blobs'), path_forward_m=result.get('path_forward_m'),
+                       pose=s['pose'], pose_used=result.get('pose_used'),
+                       battery_v=(policy.status or {}).get('battery_voltage'))
+            s['decision'] = (command, reason)
+            now = monotonic()
+            if now - last_report >= .5:
+                last_report = now
+                ms = s['check_ms']
+                status_pub.publish(String(data=json.dumps(dict(
+                    execute=args.execute, command=command, reason=reason, counts=policy.counts,
+                    corridor=(s.get('result') or {}).get('state'), pose=s['pose'],
+                    check_ms=round(float(np.median(ms))) if ms else None,
+                    elapsed_s=round(now - policy.start, 1)))))
+            if policy.ended:
+                break
+            if args.continuous:
+                # Give the check thread the GIL: a busy main loop made checks 2.4 s instead
+                # of 1.0 s (2026-12-10 16:05 dry run). /cmd_vel still goes out every ~50 ms.
+                sleep(.04)
+    except KeyboardInterrupt:
+        reason = 'interrupted'
+    except Exception as error:
+        reason = 'error %s' % error
+    finally:
+        worker_stop.set()
+        if s.get('worker') is not None:
+            s['worker'].join(timeout=5)     # a check still running would write to the closed log
+        try:
+            cmd_pub.publish(Twist())
+            if enabled:
+                call_enable(False)
+        except Exception as error:     # context already shut down by a signal
+            reason += ' (stop: %s)' % error
+        ms = s['check_ms']
+        record('stop', reason=reason, counts=policy.counts,
+               check_ms_median=round(float(np.median(ms))) if ms else None)
+        log.close()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

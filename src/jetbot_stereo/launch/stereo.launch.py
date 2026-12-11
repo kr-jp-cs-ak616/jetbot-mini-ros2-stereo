@@ -1,6 +1,6 @@
 from pathlib import Path
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.actions import DeclareLaunchArgument, ExecuteProcess, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node, ComposableNodeContainer
@@ -52,6 +52,29 @@ def setup(context):
                           '--yaw', '-1.5707963267948966',
                           '--frame-id', 'stereo_camera_link',
                           '--child-frame-id', 'stereo_left_optical_frame']))
+    wall_scan = value('wall_scan').lower() == 'true'
+    if wall_scan:
+        # Same white-partition wall detector as reference localization, but fed by the
+        # mapping odometry and with its own topics, so it can run alongside localization.
+        mapping_topics = [('/partition/' + name, '/mapping/' + name) for name in (
+            'wall_scan', 'walls', 'wall_markers', 'preprocessed', 'odom_checked',
+            'left/image_rect', 'right/image_rect', 'left/camera_info', 'right/camera_info',
+            'tracking/left/image_rect', 'tracking/right/image_rect')]
+        nodes.append(Node(package='jetbot_stereo', executable='boundary_walls',
+                          name='mapping_wall_detector', output='screen',
+                          parameters=[{'localization_only': True, 'guard_reference_odometry': False,
+                                       'calibration_dir': directory,
+                                       'camera_height_m': float(value('camera_height_m')),
+                                       'camera_pitch_deg': float(value('camera_pitch_deg')),
+                                       'partition_height_m': 0.203,
+                                       'partition_pitch_tolerance_deg': 3.0,
+                                       'min_panel_luma': 100.0}],
+                          remappings=[('/partition/odom', '/stereo/odom')] + mapping_topics))
+        nodes.append(ExecuteProcess(cmd=['python3', '-m', 'jetbot_stereo.wall_scan_sync', '--ros-args',
+                                         '-p', 'odom_topic:=/stereo/odom',
+                                         '-p', 'scan_in:=/mapping/wall_scan',
+                                         '-p', 'scan_out:=/mapping/wall_scan_sync'],
+                                    output='screen'))
     database = Path(value('database_path')).expanduser().resolve()
     database.parent.mkdir(parents=True, exist_ok=True)
     nodes.append(IncludeLaunchDescription(PythonLaunchDescriptionSource(str(
@@ -70,6 +93,12 @@ def setup(context):
             'args': '--Stereo/MaxDisparity ' + value('max_disparity'),
             'qos': '2', 'rtabmap_viz': value('viz'), 'rviz': 'false',
             'database_path': str(database),
+            'cfg': value('rtabmap_cfg'),
+            # RTAB-Map's stereo input cannot be combined with a scan; stereo_sync packs the
+            # pair into one RGBD-image message, which can.
+            'rgbd_sync': 'true' if wall_scan else 'false',
+            'subscribe_scan': 'true' if wall_scan else 'false',
+            'scan_topic': '/mapping/wall_scan_sync',
         }.items()))
     return nodes
 
@@ -79,7 +108,8 @@ def generate_launch_description():
                 width='640', height='480', fps='15', left_sensor_id='0',
                 right_sensor_id='1', sensor_mode='-1', flip_method='0',
                 sync_tolerance='0.02', topic_queue_size='5', sync_queue_size='5',
-                max_disparity='256', viz='false',
+                max_disparity='256', viz='false', rtabmap_cfg='', wall_scan='false',
+                camera_height_m='0.094', camera_pitch_deg='2.8',
                 database_path='/data/maps/jetbot.db')
     return LaunchDescription([DeclareLaunchArgument(k, default_value=v) for k, v in args.items()]
                              + [OpaqueFunction(function=setup)])

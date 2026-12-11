@@ -185,6 +185,8 @@ JETBOT_MAP_YAML="$PWD/maps/my-room/map.yaml" bash start_reference_localization.s
 
 RViz에서 **2D Pose Estimate**를 선택하세요. 지도에서 카메라가 실제로 있는 위치를 누르고, 카메라가 보고 있는 방향으로 드래그합니다. 추정 위치는 `/amcl_pose`에 표시됩니다. 비슷한 벽이 반복되거나 카메라가 벽 하나만 바라보면 위치를 구분하기 어렵습니다. 자로 표시한 15 cm 이동에서 약 62 cm로 추정된 실험이 있었으므로, 실제 거리와 반복 비교하세요. SDF의 정적 박스형 벽으로 만든 `.world`가 있다면 `python3 scripts/world_to_occupancy.py room.world maps/my-room`으로 변환할 수 있습니다. 출력 폴더는 새 이름을 쓰고, 생성된 YAML 이름은 결과에서 확인하세요.
 
+키보드로 몰면서 지도 위치와 줄자로 잰 실제 위치를 비교하려면 [지도 위치와 실제 위치 비교](docs/pose-comparison.md)를 보세요. 마커가 보일 때마다 위치를 다시 잡으며 혼자 돌아다니게 하려면 [자율 탐색과 ArUco 위치 보정](docs/explore-localize.md)을 보세요.
+
 ## 7. 자주 막히는 곳
 
 | 증상 | 확인할 것 |

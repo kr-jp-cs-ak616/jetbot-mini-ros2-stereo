@@ -92,3 +92,11 @@ def test_scan_confirmation_uses_distinct_current_observations_in_odom_frame():
     assert not gate.confirm([wall], 2.8, rotation, translation)
     gate.clear()
     assert not gate.confirm([wall], 3.0, rotation, translation)
+
+def test_visual_pose_reset_is_adopted_once_the_new_pose_stays_continuous():
+ from jetbot_stereo.wall_tracks import PoseContinuity
+ g=PoseContinuity();assert g.accept(1.,[2.,0,0],0.)
+ assert not g.accept(1.2,[0.,0,0],0.)
+ assert not g.accept(1.4,[0.01,0,0],0.)
+ assert g.accept(1.6,[0.02,0,0],0.)
+ assert g.accept(1.8,[0.03,0,0],0.)

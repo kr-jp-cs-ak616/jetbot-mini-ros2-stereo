@@ -16,10 +16,13 @@ set +u
 source "$project_dir/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+# Multicast discovery does not cross this Wi-Fi; reach the nano (driver, /jetbot/status, /nano/pose) by unicast.
+export ROS_STATIC_PEERS="${ROS_STATIC_PEERS:-192.168.0.23}"
 unset ROS_LOCALHOST_ONLY
 bash "$project_dir/ros_cameras.sh" start
 exec ros2 launch jetbot_stereo reference_localization.launch.py \
     map_yaml:="$map_yaml" calibration_dir:="$project_dir/calibration" \
-    camera_height_m:=0.099 camera_pitch_deg:="${JETBOT_CAMERA_PITCH_DEG:-3.5}" partition_height_m:=0.203 \
-    partition_pitch_tolerance_deg:=3.0 min_panel_luma:=100.0 \
-    show_view:=true rviz_config:="$project_dir/assets/reference-map.rviz"
+    camera_height_m:=0.094 camera_pitch_deg:="${JETBOT_CAMERA_PITCH_DEG:-2.8}" partition_height_m:=0.203 \
+    partition_pitch_tolerance_deg:="${JETBOT_PITCH_FIT_DEG:-0.0}" min_panel_luma:=100.0 \
+    floor_only_walls:="${JETBOT_FLOOR_ONLY_WALLS:-true}" \
+    guard_odometry:="${JETBOT_GUARD_ODOMETRY:-true}" show_view:=true rviz_config:="$project_dir/assets/reference-map.rviz"

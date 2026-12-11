@@ -11,7 +11,7 @@ def generate_launch_description():
     c=LaunchConfiguration
     return LaunchDescription([
         DeclareLaunchArgument('calibration_dir'),DeclareLaunchArgument('map_file'),
-        DeclareLaunchArgument('camera_height_m',default_value='0.099'),
+        DeclareLaunchArgument('camera_height_m',default_value='0.094'),
         DeclareLaunchArgument('camera_pitch_deg',default_value='0.0'),
         DeclareLaunchArgument('tracking_masked_only',default_value='false'),
         DeclareLaunchArgument('show_view',default_value='false'),DeclareLaunchArgument('rviz_config',default_value=''),
