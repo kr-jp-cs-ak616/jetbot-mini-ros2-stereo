@@ -482,7 +482,7 @@ def main():
     parser.add_argument('--obstacle-source', choices=('depth', 'wall_scan'), default='depth',
                         help='depth: stereo camera corridor check (default); wall_scan: /partition/wall_scan')
     parser.add_argument('--camera-height', type=float, default=.103, help='left lens height above floor (m)')
-    parser.add_argument('--camera-pitch', type=float, default=1.3,
+    parser.add_argument('--camera-pitch', type=float, default=0.7,
                         help='downward camera tilt (deg), as start_reference_localization.sh assumes')
     parser.add_argument('--seed', type=int)
     parser.add_argument('--log', type=Path,
