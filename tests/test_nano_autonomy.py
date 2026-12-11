@@ -934,3 +934,18 @@ def test_corridor_hit_sees_a_wall_end_between_the_edge_rays():
     assert math.isinf(m.corridor_hit((0., 0.), (1., 0.), .04, wall))
     beside = [[[-.2, .08], [.3, .08]]]                 # alongside, inside the corridor
     assert m.corridor_hit((0., 0.), (1., 0.), .1, beside) == 0.
+
+
+def test_goal_step_is_capped_by_the_route_room():
+    """2026-12-11 07:33 m22 run: 'clear' 0.45 m steps with 0.07 m route room ended too close."""
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', source='wall', clearance_m=1., goal=('forward', 1., .45),
+                    map=dict(state="clear", clearance_m=1., path_clearance_m=.12)), .1)
+    assert p.step(.1) == ('forward', 'goal_forward')
+    assert p.until == pytest.approx(.1 + (.12 - m.STEP_ROOM_MARGIN_M) / .15)
+    q = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(q)
+    q.on_check(dict(state='clear', source='wall', clearance_m=1., goal=('forward', 1., .45), turn_hint='left',
+                    map=dict(state='clear', clearance_m=1., path_clearance_m=.07)), .1)
+    assert q.step(.1) == ('left', 'short_room')

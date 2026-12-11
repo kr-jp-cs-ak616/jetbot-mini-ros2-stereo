@@ -373,6 +373,7 @@ def marker_to_look_at(pose, markers, walls):
 
 
 NEAR_GOAL_M, NEAR_GOAL_MAX_STD_M = .3, .15
+STEP_ROOM_MARGIN_M, MIN_STEP_M = .04, .06   # forward step <= route room - margin; shorter: re-aim
 GOAL_TIMEOUT_CAP_S = 240.   # per goal: 60 s + 60 s per metre of route, at most this
 NARROW_MIN_WALL_M, NARROW_MAX_STD_M = .22, .15
 OPEN_MAX_STD_M = .2         # pose std usable on open floor (see pose_std_limit)
@@ -614,7 +615,7 @@ class GoalPlanner:
     up and another route, or the nearest reachable viewpoint, is tried.
     """
     GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .06, .8   # robot circle + 6 cm (route corridor + pose error), around the axle
-    LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
+    LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 10., .2   # ALIGN 20 -> 10 deg: 20 deg off over a 0.5 m step is 17 cm sideways (2026-12-11 07:33 m22 run: 8 reverses)
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
     MAX_TURN_S = .8               # one goal turn up to ~70 deg (was 0.35 s: six checks for a
                                   # half turn, 2026-12-11 07:26); the swept circle is checked first
@@ -1002,6 +1003,14 @@ class Policy:
                     seconds = forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
                                               self.max_forward_pulse, self.forward_speed)
                 seconds = min(seconds, goal[1] / self.forward_speed)
+                # The map route corridor (robot circle + pose std) bounds the step too: in the
+                # 07:33 m22 run 'clear' steps of 0.45 m with 0.07 m route room ended too close.
+                room = (self.check.get('map') or {}).get('path_clearance_m')
+                if room is not None and self.check.get('path_forward_m') is None:
+                    seconds = min(seconds, max(0., room - STEP_ROOM_MARGIN_M) / self.forward_speed)
+                    if seconds < MIN_STEP_M / self.forward_speed:
+                        self.counts['short_room'] = self.counts.get('short_room', 0) + 1
+                        return self._turn(self.check.get('turn_hint') or self.turn_dir, .15, now, 'short_room')
                 return self._pulse('forward', max(.1, seconds), now, 'goal_forward')
             # goal 'forward' but not clear, or 'search': fall through to the usual turn
         if state == 'clear' and goal is None:
