@@ -204,7 +204,8 @@ def test_map_needs_a_trusted_pose_inside_the_survey():
 
 def test_map_turn_hint_points_to_more_room():
     # facing the top wall with the right wall close on the right: turn left
-    r = m.map_corridor(pose(1.25, .9, 90), ROOM, .5)
+    # (lens pose; the body centreline is 5 cm right of it, 1.25 put the body into the wall)
+    r = m.map_corridor(pose(1.2, .9, 90), ROOM, .5)
     assert r['state'] == 'blocked' and r['turn_hint'] == 'left'
 
 
@@ -840,3 +841,67 @@ def test_stereo_row_offset_finds_a_vertical_shift():
     assert off == pytest.approx(43, abs=1.5)
     blank = np.full_like(img, 128)
     assert m.stereo_row_offset(cv2, img, blank)[0] is None
+
+
+def _body_gap(lens, walls):
+    """Smallest distance from the body outline (from the lens pose) to the walls."""
+    ax, ay, yaw = m.axle_pose(lens)
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    pts = [(ax + f * c - l * s_, ay + f * s_ + l * c)
+           for f in (m.BODY_FRONT_M, -m.BODY_REAR_M) for l in (m.BODY_WIDTH_M / 2, -m.BODY_WIDTH_M / 2)]
+    edge = [pts[0], pts[1], pts[3], pts[2], pts[0]]
+    return min(m.nearest_wall_m((p[0] + (q[0] - p[0]) * t / 10, p[1] + (q[1] - p[1]) * t / 10), walls)
+               for p, q in zip(edge, edge[1:]) for t in range(11))
+
+
+def test_body_geometry_from_the_left_lens():
+    ax, ay, _ = m.axle_pose((0., 0., 0.))           # facing +x: right is -y
+    assert ax == pytest.approx(-m.LENS_AHEAD_OF_AXLE_M) and ay == pytest.approx(-m.LENS_RIGHT_OF_LEFT_M)
+    assert .11 < m.SWEEP_RADIUS_M < .13
+
+
+def test_route_around_the_partition_end_keeps_the_body_off_it():
+    """07:01 m22 run: going east north of the partition, then south past its east end
+    (0.4765, 0.4515), the robot turned at the end and its body touched the partition.
+    Following the advice (ideal motion) now keeps the whole body >= 5 cm off every wall
+    and only turns south once past the end."""
+    walls, markers = _room()
+    planner = m.GoalPlanner(walls, marker=markers['22'])
+    lens, worst, south_x = (.214, .836, math.radians(-1.4)), 9., []
+    for _ in range(80):
+        advice = planner.advise(m.axle_pose(lens))
+        x, y, yaw = lens
+        if advice[0] == 'done':
+            break
+        if advice[0] == 'turn':
+            room, escape = m.turn_room(lens, walls, .06)
+            assert room >= 0 or escape is None
+            ax, ay, _ = m.axle_pose(lens)
+            turn = math.radians(85 * advice[2]) * (1 if advice[1] == 'left' else -1)
+            for k in range(1, 6):
+                a = yaw + turn * k / 5
+                lens = (ax - .05 * math.sin(a) + .03 * math.cos(a), ay + .05 * math.cos(a) + .03 * math.sin(a), a)
+                worst = min(worst, _body_gap(lens, walls))
+        else:
+            step = min(.125, advice[1])
+            for k in range(1, 6):
+                lens = (x + step * k / 5 * math.cos(yaw), y + step * k / 5 * math.sin(yaw), yaw)
+                worst = min(worst, _body_gap(lens, walls))
+            if math.sin(yaw) < -.7 and .3 < lens[1] < .6:
+                south_x.append(lens[0])
+    assert advice[0] == 'done'
+    assert worst >= .05
+    assert south_x and min(south_x) > .6
+
+
+def test_turn_too_close_to_a_wall_ahead_backs_up_first():
+    walls = [[[0., -1.], [0., 1.]]]                  # wall 8 cm ahead of the lens
+    room, escape = m.turn_room((-.08, 0., 0.), walls)
+    assert room < 0 and escape == 'reverse'
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='blocked', clearance_m=.08, map=dict(turn_room_m=room, turn_escape=escape)), .1)
+    p.on_status(OK, .2); p.on_image(.2)
+    assert p.step(.2) == ('reverse', 'turn_room')
+    room2, _ = m.turn_room((-.3, 0., 0.), walls)     # well clear: just turn
+    assert room2 > 0

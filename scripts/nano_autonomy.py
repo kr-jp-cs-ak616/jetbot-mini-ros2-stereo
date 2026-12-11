@@ -426,24 +426,79 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0., max_std_m=M
         return dict(state='unknown', clearance_m=None, reason='pose_not_trusted')
     if not any(x0 <= p['x_m'] <= x1 and y0 <= p['y_m'] <= y1 for x0, x1, y0, y1 in SURVEY_REGIONS):
         return dict(state='unknown', clearance_m=None, reason='outside_survey')
-    pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+    lens = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
+    pose = centreline_pose(lens)
     ahead = map_clearance(pose, walls)
     margin = 2 * p.get('std_m', .05)
+    room_m, escape = turn_room(lens, walls, margin)
+    turn = dict(turn_room_m=round(room_m, 3), turn_escape=escape)
     sides = [map_clearance(pose, walls, math.radians(a)) for a in (30, -30)]
     hint = None
     if all(math.isfinite(v) for v in sides) and abs(sides[0] - sides[1]) > .1:
         hint = 'left' if sides[0] > sides[1] else 'right'
     if not math.isfinite(ahead):
-        return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint)
+        return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint, **turn)
     state = 'clear' if ahead - margin > check_distance_m else 'blocked'
     path = map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M)
     return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint, margin_m=round(margin, 3),
-                path_clearance_m=round(path, 3) if math.isfinite(path) else None)
+                path_clearance_m=round(path, 3) if math.isfinite(path) else None, **turn)
 
 
 ROBOT_FRONT_M = .07        # robot front ahead of the pose point
 PATH_HALF_WIDTH_M = .09    # robot half width (6.5 cm) plus 2.5 cm, for steps along a planned route
 PATH_MARGIN_M = .15        # map room kept in front of the robot when following a planned route
+
+# Body geometry (2026-12-11). The pose is the LEFT LENS, not the robot. The body centreline is
+# half the stereo baseline to the lens' right, and the robot turns about the wheel axle
+# midpoint LENS_AHEAD_OF_AXLE_M behind the lens (mount design value, not tape-measured).
+# With map checks centred on the lens, the right side of the body had ~1 cm of the corridor
+# margin, and planned routes and in-place turns put the body onto partition ends
+# (2026-12-11 07:01 m22 run at the north partition's east end).
+LENS_RIGHT_OF_LEFT_M = .05
+LENS_AHEAD_OF_AXLE_M = .03
+BODY_LENGTH_M, BODY_WIDTH_M = .1705, .1265
+BODY_FRONT_M = ROBOT_FRONT_M + LENS_AHEAD_OF_AXLE_M        # axle to front
+BODY_REAR_M = BODY_LENGTH_M - BODY_FRONT_M                 # axle to rear
+SWEEP_RADIUS_M = math.hypot(max(BODY_FRONT_M, BODY_REAR_M), BODY_WIDTH_M / 2)   # ~0.12 m
+TURN_MARGIN_M = .02        # room kept around the swept circle of an in-place turn
+TURN_ESCAPE_M, MAX_TURN_ESCAPES = .06, 2
+
+
+def axle_pose(pose):
+    """(x, y, yaw) of the rotation centre for a left-lens pose."""
+    x, y, yaw = pose
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    return (x + LENS_RIGHT_OF_LEFT_M * s_ - LENS_AHEAD_OF_AXLE_M * c,
+            y - LENS_RIGHT_OF_LEFT_M * c - LENS_AHEAD_OF_AXLE_M * s_, yaw)
+
+
+def centreline_pose(pose):
+    """The body centreline at the lens' position along the heading (map corridor origin)."""
+    x, y, yaw = pose
+    return (x + LENS_RIGHT_OF_LEFT_M * math.sin(yaw), y - LENS_RIGHT_OF_LEFT_M * math.cos(yaw), yaw)
+
+
+def turn_room(pose, walls, margin_m=0.):
+    """(room_m, escape) for an in-place turn at a left-lens pose: room_m < 0 when the swept
+    circle of the body corners (+ margin) reaches a wall; escape 'reverse' when that wall is
+    ahead of the axle, 'forward' when behind."""
+    ax, ay, yaw = axle_pose(pose)
+    best, near = math.inf, None
+    for (x0, y0), (x1, y1) in walls:
+        ex, ey = x1 - x0, y1 - y0
+        length2 = ex * ex + ey * ey
+        t = 0. if length2 == 0 else min(1., max(0., ((ax - x0) * ex + (ay - y0) * ey) / length2))
+        q = (x0 + t * ex, y0 + t * ey)
+        d = math.hypot(ax - q[0], ay - q[1])
+        if d < best:
+            best, near = d, q
+    room = best - SWEEP_RADIUS_M - TURN_MARGIN_M - margin_m
+    if near is None:
+        return room, None
+    ahead = (near[0] - ax) * math.cos(yaw) + (near[1] - ay) * math.sin(yaw)
+    if abs(ahead) < .5 * best:
+        return room, None          # beside the body: moving along the heading does not help
+    return room, 'reverse' if ahead > 0 else 'forward'
 
 
 def path_forward(result, goal, pulse_m):
@@ -520,7 +575,7 @@ class GoalPlanner:
     added as obstacles (block_ahead), so a gap that is narrower than the map says is given
     up and another route, or the nearest reachable viewpoint, is tried.
     """
-    GRID_M, RADIUS_M, VIEW_M = .02, .14, .8
+    GRID_M, RADIUS_M, VIEW_M = .02, .15, .8   # RADIUS_M: swept circle (~0.12) + 3 cm, around the axle
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
 
@@ -627,8 +682,19 @@ class GoalPlanner:
             path.append(tuple(prev[path[-1]]))
         return [self.point(c) for c in path[::-1]], best_d * self.GRID_M
 
+    def line_clear(self, a, b):
+        """A straight drive from a to b stays off the inflated walls (near a, off the core)."""
+        n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / (self.GRID_M / 2)))
+        for i in range(1, n + 1):
+            x, y = a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n
+            grid = self.core if math.hypot(x - a[0], y - a[1]) < self.RADIUS_M else self.blocked
+            if grid[self.cell(x, y)]:
+                return False
+        return True
+
     def advise(self, pose):
-        """('turn', 'left'|'right', s) | ('forward', max_m) | ('done', None) for pose (x, y, yaw)."""
+        """('turn', 'left'|'right', s) | ('forward', max_m) | ('done', None) for the rotation
+        centre's pose (x, y, yaw) (axle_pose of the lens pose)."""
         path, miss = self.plan(pose[:2])
         end = path[-1]
         if math.hypot(pose[0] - end[0], pose[1] - end[1]) <= self.REACHED_M:
@@ -639,11 +705,17 @@ class GoalPlanner:
             if abs(err) <= self.ALIGN_DEG:
                 return ('done', round(miss, 2))
             return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
-        target = path[-1]
-        for p in path:
-            if math.hypot(p[0] - pose[0], p[1] - pose[1]) >= self.LOOKAHEAD_M:
-                target = p
+        # Steer to the farthest route point within LOOKAHEAD_M that a straight drive reaches
+        # without entering the inflated walls: aiming at a point past a partition end cut the
+        # corner (2026-12-11 07:01 m22 run).
+        target = None
+        for p in path[1:]:
+            if math.hypot(p[0] - pose[0], p[1] - pose[1]) > self.LOOKAHEAD_M:
                 break
+            if self.line_clear(pose[:2], p):
+                target = p
+        if target is None:
+            target = path[min(len(path) - 1, 3)]
         bearing = math.atan2(target[1] - pose[1], target[0] - pose[0])
         err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
         if abs(err) > self.ALIGN_DEG:
@@ -752,6 +824,7 @@ class Policy:
         self.counts = dict(forward=0, left=0, right=0, blocked=0, unknown=0)
         self.goal_turns, self.max_goal_turns = 0, 200
         self.last_forward_s, self.reverses = 0., 0
+        self.turn_escapes = 0
         self.battery_samples = []
         # Patrol: called with 'no_clear_way' / 'goal_turns_exhausted'; True when the goal was
         # skipped and the run goes on (2026-12-10: no_clear_way before m23 ended the whole lap).
@@ -863,7 +936,7 @@ class Policy:
                 if self.goal_turns > self.max_goal_turns:
                     return self._stuck('goal_turns_exhausted', now)
                 self.counts[goal[1]] += 1
-                return self._pulse(goal[1], goal[2], now, 'goal_turn')
+                return self._turn(goal[1], goal[2], now, 'goal_turn')
             if goal[0] == 'forward' and state == 'clear':
                 self.turns = 0
                 self.counts['forward'] += 1
@@ -888,7 +961,7 @@ class Policy:
             self.turn_dir = self.check['turn_hint']
         self.turns += 1
         self.counts[self.turn_dir] += 1
-        return self._pulse(self.turn_dir, self.turn_pulse, now, state)
+        return self._turn(self.turn_dir, self.turn_pulse, now, state)
 
     def _continue_s(self, now):
         """Seconds more of forward motion a view taken during the pulse allows, or None."""
@@ -915,7 +988,26 @@ class Policy:
             self.battery_samples.pop(0)
         return sum(v for _, v in self.battery_samples) / len(self.battery_samples)
 
+    def _turn(self, command, seconds, now, reason):
+        """An in-place turn, or first a short straight move when the map says the body's swept
+        circle would reach a wall (the partition end the 07:01 m22 run turned against)."""
+        room = (self.check or {}).get('map') or {}
+        short = room.get('turn_room_m')
+        escape = room.get('turn_escape')
+        if short is not None and short < 0 and escape and self.turn_escapes < MAX_TURN_ESCAPES:
+            if escape == 'forward' and (self.check.get('state') != 'clear'
+                                        or (self.check.get('clearance_m') or 0.) < .3):
+                escape = None
+            if escape:
+                self.turn_escapes += 1
+                self.counts['turn_escape'] = self.counts.get('turn_escape', 0) + 1
+                seconds = min(TURN_ESCAPE_M, -short + .01) / self.forward_speed
+                return self._pulse(escape, max(.1, seconds), now, 'turn_room')
+        return self._pulse(command, seconds, now, reason)
+
     def _pulse(self, command, seconds, now, reason):
+        if command == 'forward' and reason != 'turn_room':
+            self.turn_escapes = 0
         if command == 'forward':
             self.last_forward_s, self.reverses = seconds, 0
             self.pulse_start = now
@@ -1122,7 +1214,8 @@ def main():
                 record('hint_look', marker=look[0], pose=[round(v, 3) for v in pose[:2]])
         kind, value = goals[patrol['index']]
         target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
-        advice = planner.advise(pose)
+        axle = axle_pose(pose)
+        advice = planner.advise(axle)
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
@@ -1130,17 +1223,17 @@ def main():
                                                   patrol['laps'])
             if next_goal(pose, 'reached'):
                 return advice                        # patrol over: the policy ends the run
-            advice = planner.advise(pose)
+            advice = planner.advise(axle)
             if advice[0] == 'done':                  # the next goal is this same spot
                 advice = ('turn', 'left', .1)
         if camera_blocked is None:
             camera_blocked = state == 'blocked'
         if advice[0] == 'forward' and camera_blocked:
             # only what a camera saw: a map-only block is a wall the planner already knows
-            blocked_spots.append(pose)
-            near = [q for q in blocked_spots if math.hypot(q[0] - pose[0], q[1] - pose[1]) < .15]
+            blocked_spots.append(axle)
+            near = [q for q in blocked_spots if math.hypot(q[0] - axle[0], q[1] - axle[1]) < .15]
             if len(near) >= 3:
-                planner.block_ahead(pose)
+                planner.block_ahead(axle, distance_m=.3 + LENS_AHEAD_OF_AXLE_M)
                 record('goal_blocked_spot', x_m=round(pose[0], 3), y_m=round(pose[1], 3))
                 blocked_spots.clear()
         return advice
