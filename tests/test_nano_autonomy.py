@@ -516,7 +516,8 @@ def test_planner_keeps_wider_off_the_partition_where_the_room_allows():
         g = m.GoalPlanner(walls, markers['23'])
         path, miss = g.plan((-.206, .775))
         assert miss < .05
-        assert all(not g.wide[g.cell(*p)] for p in path[15:-15])
+        # A*: ~WIDE_M (0.24 m) off the walls along the open part of the route
+        assert min(g.wall_dist_m[g.cell(*p)] for p in path[15:-15]) > .22
         # the forward advice carries the distance to the next waypoint
         advice = g.advise((-.206, .775, math.atan2(path[25][1] - .775, path[25][0] + .206)))
         assert advice[0] == 'forward' and 0 < advice[2] <= .6

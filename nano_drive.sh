@@ -4,7 +4,7 @@
 #   ./nano_drive.sh start                   after power-on: driver, cameras, IMU, localizer
 #   ./nano_drive.sh status                  battery, motors, pose
 #   ./nano_drive.sh dry  24 [options]       decisions only, motors stay off (20 s)
-#   ./nano_drive.sh go   24 [options]       drive to marker 24's viewpoint (max 180 s)
+#   ./nano_drive.sh go   24 [options]       drive to marker 24's viewpoint (max 300 s)
 #   ./nano_drive.sh go   m24,m25,m22,m23    patrol in that order
 #   ./nano_drive.sh stop                    emergency stop: end autonomy, motors off
 #   ./nano_drive.sh logs                    copy the Nano's run logs and photos to captures/nano-logs/
@@ -35,7 +35,7 @@ run_autonomy() {   # $1 dry|go, $2 goal, rest options
     local mode="$1" goal="${2:?목표를 주세요: 예) 24 또는 m24,m25}"; shift 2
     local log="/tmp/jetbot-home/nano_autonomy_logs/autonomy-$mode-$(date +%Y%m%d-%H%M%S).jsonl"
     local extra=(--duration 20)
-    [[ "$mode" == go ]] && extra=(--execute --duration 180)
+    [[ "$mode" == go ]] && extra=(--execute --duration 300)
     trap 'echo; stop_robot; exit 130' INT TERM
     echo "로그: Nano $log"
     nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") ${extra[*]} $* --log $log" \

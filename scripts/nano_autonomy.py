@@ -373,6 +373,7 @@ def marker_to_look_at(pose, markers, walls):
 
 
 NEAR_GOAL_M, NEAR_GOAL_MAX_STD_M = .3, .15
+GOAL_TIMEOUT_CAP_S = 240.   # per goal: 60 s + 60 s per metre of route, at most this
 NARROW_MIN_WALL_M, NARROW_MAX_STD_M = .22, .15
 OPEN_MAX_STD_M = .2         # pose std usable on open floor (see pose_std_limit)
 RELOOK_MAX_STD_M = .3       # a little past MAP_MAX_STD_M: turn to a readable marker, not a full search turn
@@ -615,6 +616,8 @@ class GoalPlanner:
     GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .06, .8   # robot circle + 6 cm (route corridor + pose error), around the axle
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 20., .2
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
+    MAX_TURN_S = .8               # one goal turn up to ~70 deg (was 0.35 s: six checks for a
+                                  # half turn, 2026-12-11 07:26); the swept circle is checked first
 
     def __init__(self, walls, marker=None, bounds=(-3.1, 1.5, -.6, 2.4), point=None):
         import cv2 as _cv2
@@ -646,6 +649,7 @@ class GoalPlanner:
         return (self.x0 + (c[1] + .5) * self.GRID_M, self.y0 + (c[0] + .5) * self.GRID_M)
 
     CORE_M = .10                  # never plan through this close to an obstacle (robot circle 0.125)
+    WALL_COST = 2.                # A*: extra cost factor per step right at RADIUS_M, 0 past WIDE_M
     WIDE_M = .24                  # preferred distance off walls where the room allows
 
     def _inflate(self):
@@ -654,6 +658,9 @@ class GoalPlanner:
             kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
             return self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
         self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
+        obstacles = np.maximum(self.walls, self.extra)
+        self.wall_dist_m = self.cv2.distanceTransform((obstacles == 0).astype(np.uint8),
+                                                      self.cv2.DIST_L2, 5) * self.GRID_M
 
     def block_ahead(self, pose, distance_m=.3, width_m=.2):
         """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one)."""
@@ -680,9 +687,6 @@ class GoalPlanner:
         if self.extra[here].any():
             self.extra[here] = 0
             self._inflate()
-        wide = self._search(s0, self.wide, self.WIDE_M)
-        if wide[1] <= 2 * self.GRID_M:
-            return wide
         return self._search(s0, self.blocked, self.RADIUS_M)
 
     def _search(self, s0, blocked, radius_m):
@@ -697,23 +701,37 @@ class GoalPlanner:
         reach = (radius_m + 2 * self.GRID_M) / self.GRID_M
         free |= ((rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= reach ** 2) & ~self.core
         free[s0] = True
+        # A* (2026-12-11, replaced breadth-first search): step cost = length (diagonal sqrt 2)
+        # x (1 + WALL_COST inside WIDE_M of a wall, growing toward RADIUS_M), so the route is
+        # short and smooth and keeps away from walls where the room allows; RADIUS_M stays hard.
+        import heapq
+        near = np.clip((self.WIDE_M - self.wall_dist_m) / (self.WIDE_M - self.RADIUS_M), 0., 1.)
+        weight = 1. + self.WALL_COST * near
         prev = np.full(blocked.shape + (2,), -1, np.int32)
-        seen = np.zeros_like(blocked)
-        seen[s0] = True
-        queue, best, best_d = deque([s0]), s0, math.inf
-        while queue:
-            c = queue.popleft()
+        cost = np.full(blocked.shape, np.inf)
+        cost[s0] = 0.
+        done = np.zeros_like(blocked)
+        heap = [(math.hypot(s0[0] - g[0], s0[1] - g[1]), s0)]
+        best, best_d = s0, math.hypot(s0[0] - g[0], s0[1] - g[1])
+        while heap:
+            _, c = heapq.heappop(heap)
+            if done[c]:
+                continue
+            done[c] = True
             d = math.hypot(c[0] - g[0], c[1] - g[1])
             if d < best_d:
                 best, best_d = c, d
-                if d == 0:
-                    break
+            if d == 0:
+                break
             for dy, dx in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)):
                 n = (c[0] + dy, c[1] + dx)
-                if 0 <= n[0] < self.ny and 0 <= n[1] < self.nx and not seen[n] and free[n]:
-                    seen[n] = True
+                if not (0 <= n[0] < self.ny and 0 <= n[1] < self.nx) or done[n] or not free[n]:
+                    continue
+                step = (1.4142135623730951 if dy and dx else 1.) * (weight[c] + weight[n]) / 2
+                if cost[c] + step < cost[n]:
+                    cost[n] = cost[c] + step
                     prev[n] = c
-                    queue.append(n)
+                    heapq.heappush(heap, (cost[n] + math.hypot(n[0] - g[0], n[1] - g[1]), n))
         path = [best]
         while path[-1] != s0:
             path.append(tuple(prev[path[-1]]))
@@ -741,7 +759,7 @@ class GoalPlanner:
             err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
             if abs(err) <= self.ALIGN_DEG:
                 return ('done', round(miss, 2))
-            return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
+            return ('turn', 'left' if err > 0 else 'right', min(self.MAX_TURN_S, max(.1, abs(err) / self.TURN_DEG_PER_S)))
         # Steer to the farthest route point within LOOKAHEAD_M that a straight drive reaches
         # without entering the inflated walls: aiming at a point past a partition end cut the
         # corner (2026-12-11 07:01 m22 run).
@@ -756,7 +774,7 @@ class GoalPlanner:
         bearing = math.atan2(target[1] - pose[1], target[0] - pose[0])
         err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
         if abs(err) > self.ALIGN_DEG:
-            return ('turn', 'left' if err > 0 else 'right', min(.35, max(.1, abs(err) / self.TURN_DEG_PER_S)))
+            return ('turn', 'left' if err > 0 else 'right', min(self.MAX_TURN_S, max(.1, abs(err) / self.TURN_DEG_PER_S)))
         remaining = len(path) * self.GRID_M
         return ('forward', remaining, round(math.hypot(target[0] - pose[0], target[1] - pose[1]), 3))
 
@@ -1235,7 +1253,13 @@ def main():
         now = monotonic()
         if patrol['since'] is None:
             patrol['since'] = now
-        if now - patrol['since'] > args.goal_timeout:
+            # Time for this goal grows with the route: 22 -> 23 (~3 m round the partition)
+            # timed out at 90 s while still making progress (2026-12-11 07:26).
+            route, _ = planner.plan(axle_pose(pose)[:2])
+            length = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(route, route[1:]))
+            patrol['timeout'] = max(args.goal_timeout, min(GOAL_TIMEOUT_CAP_S, 60. + 60. * length))
+            record('goal_timeout', route_m=round(length, 2), timeout_s=round(patrol['timeout']))
+        if now - patrol['since'] > patrol.get('timeout', args.goal_timeout):
             if next_goal(pose, 'skipped_timeout'):
                 return ('end', 'goal_skipped_timeout')
             patrol['since'] = now
