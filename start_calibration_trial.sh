@@ -10,7 +10,7 @@ calibration="${JETBOT_TRIAL_CALIBRATION_DIR:-$project_dir/calibration/trial-106m
 map="${JETBOT_MAP_YAML:-$project_dir/maps/map2-room-reference-20261118/map2_room.yaml}"
 target="${JETBOT_SSH_TARGET:-ros2}"
 socket="${JETBOT_SSH_CONTROL_PATH:-/tmp/jetbot-small-area}"
-pitch="${JETBOT_CAMERA_PITCH_DEG:-10.1}"
+pitch="${JETBOT_CAMERA_PITCH_DEG:-1.3}"
 
 stop_trial() {
     for unit in "$localization" "$rviz" "$bridge"; do
@@ -82,7 +82,7 @@ if ! systemd-run --user --unit="$localization" --collect --working-directory="$p
         export ROS_LOG_DIR=/tmp/jetbot-calibration-trial
         unset ROS_LOCALHOST_ONLY
         exec ros2 launch jetbot_stereo reference_localization.launch.py \
-            map_yaml:="$3" calibration_dir:="$2" camera_height_m:=0.100 \
+            map_yaml:="$3" calibration_dir:="$2" camera_height_m:=0.103 \
             camera_pitch_deg:="$4" partition_height_m:=0.203 \
             partition_pitch_tolerance_deg:=3.0 min_panel_luma:=100.0 \
             show_view:=true rviz_config:="$1/assets/reference-map.rviz"

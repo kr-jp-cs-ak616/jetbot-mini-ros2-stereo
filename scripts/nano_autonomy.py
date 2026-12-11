@@ -985,7 +985,7 @@ def main():
     parser.add_argument('--turn-pulse', type=float, default=.35, help='s per turn pulse (~30 deg)')
     parser.add_argument('--settle', type=float, default=.3)
     parser.add_argument('--min-battery', type=float, default=10.7)
-    parser.add_argument('--camera-height', type=float, default=.100)
+    parser.add_argument('--camera-height', type=float, default=.103)
     parser.add_argument('--partition-height', type=float, default=.2,
                         help='height of the white partitions (m), for the floor-line wall model')
     parser.add_argument('--goal-marker', type=int, default=None,

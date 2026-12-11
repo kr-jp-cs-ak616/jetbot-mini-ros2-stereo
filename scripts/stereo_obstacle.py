@@ -24,7 +24,7 @@ FLOOR_TOLERANCE_M = .02
 MIN_OBSTACLE_POINTS = 25
 MIN_FLOOR_FRACTION = .25   # share of the floor strip that must be confirmed floor
 NEAREST_FLOOR_M = .40      # the camera cannot see the floor closer than ~0.37 m
-DEFAULT_PITCH_DEG = 10.1   # new mount 2026-12-11: wall-foot line at a tape-measured 0.79 m; same in start_reference_localization.sh
+DEFAULT_PITCH_DEG = 1.3    # new mount (re-fixed) 2026-12-11: wall-foot line at a tape-measured 0.66 m; same in start_reference_localization.sh
 FLOOR_FIT_MIN_POINTS = 200
 LR_MAX_DIFF_PX = 1.        # left-right consistency: left and right disparity agree within this
 GROUND_TOLERANCE_M = .06   # an obstacle blob's lowest pixel must come this close to the floor
@@ -222,7 +222,7 @@ def newest_pair(lefts, rights, tolerance_s=.04):
 class StereoObstacle:
     """Compute disparity with OpenCV SGBM and classify the corridor."""
 
-    def __init__(self, geometry, camera_height_m=.100, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True):
+    def __init__(self, geometry, camera_height_m=.103, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True):
         import cv2
         self.cv2, self.geometry, self.camera_height = cv2, geometry, camera_height_m
         self.pitch_deg, self.lr_check = pitch_deg, lr_check
@@ -290,7 +290,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--distance', type=float, default=.60, help='corridor check distance (m)')
-    parser.add_argument('--camera-height', type=float, default=.100)
+    parser.add_argument('--camera-height', type=float, default=.103)
     parser.add_argument('--camera-pitch', type=float, default=DEFAULT_PITCH_DEG,
                         help='downward camera tilt in degrees (floor is also fitted from data)')
     parser.add_argument('--save', type=Path,
