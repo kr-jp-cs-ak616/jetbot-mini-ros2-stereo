@@ -16,16 +16,20 @@ import numpy as np
 import yaml
 
 
-def walls_from_map(yaml_path, epsilon_px=1.0, min_len_m=.04):
+def walls_from_map(yaml_path, epsilon_px=1.0, min_len_m=.04, blocks=()):
     meta = yaml.safe_load(Path(yaml_path).read_text())
     image = cv2.imread(str(Path(yaml_path).parent / meta['image']), cv2.IMREAD_GRAYSCALE)
     res, (ox, oy) = float(meta['resolution']), meta['origin'][:2]
     free_v = 255 * (1 - meta.get('free_thresh', .196))
     free = (image >= free_v).astype(np.uint8)
+    h = image.shape[0]
+    for x0, y0, x1, y1 in blocks:     # closed by hand: openings the robot must not use
+        a = (int((x0 - ox) / res), int(h - 1 - (y0 - oy) / res))
+        b = (int((x1 - ox) / res), int(h - 1 - (y1 - oy) / res))
+        cv2.line(free, a, b, 0, 2)
     n, labels, stats, _ = cv2.connectedComponentsWithStats(free, connectivity=4)
     room = labels == 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
     boundary = cv2.dilate(room.astype(np.uint8), np.ones((3, 3), np.uint8)) & (~room).astype(np.uint8)
-    h = image.shape[0]
 
     def to_map(c, r):
         return [round(ox + (c + .5) * res, 3), round(oy + (h - 1 - r + .5) * res, 3)]
@@ -50,11 +54,14 @@ def main():
     ap.add_argument('map_yaml')
     ap.add_argument('--out', required=True)
     ap.add_argument('--keep-markers', help='copy "markers" from this room_walls.json')
+    ap.add_argument('--block', action='append', default=[], metavar='X0,Y0,X1,Y1',
+                    help='close an opening with a wall line (map m); repeat for more')
     a = ap.parse_args()
-    walls, region = walls_from_map(a.map_yaml)
+    blocks = [tuple(float(v) for v in b.split(',')) for b in a.block]
+    walls, region = walls_from_map(a.map_yaml, blocks=blocks)
     markers = json.loads(Path(a.keep_markers).read_text())['markers'] if a.keep_markers else {}
     out = dict(frame_id='map', source='walls_from_map.py %s' % a.map_yaml, walls=walls, markers=markers,
-               survey_regions=[region], obstacles={},
+               survey_regions=[region], obstacles={}, blocks=blocks,
                note='boundary of the largest free region of the occupancy map (occupied and unknown cells)')
     Path(a.out).write_text(json.dumps(out, indent=1))
     print('%d wall segments, room box x %.2f..%.2f y %.2f..%.2f, %d markers' % ((len(walls),) + tuple(region) + (len(markers),)))
