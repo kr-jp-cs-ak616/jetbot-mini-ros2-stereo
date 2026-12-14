@@ -190,6 +190,8 @@ def main():
     ap.add_argument('--transform', default=str(PROJECT / 'config/server_map_transform.json'),
                     help='nano map -> server map: {"x", "y", "yaw_deg"} (missing file: identity)')
     ap.add_argument('--image-topic', default='/stereo/left/image_raw/compressed')
+    ap.add_argument('--map-yaml', default=str(PROJECT / 'maps/map2-room-reference-20261118/map2_room.yaml'),
+                    help='nano map sent as /inspection/map every 5 s (the server draws it); "" = none')
     a = ap.parse_args()
 
     import rclpy
@@ -309,6 +311,31 @@ def main():
 
     node.create_timer(.2, tick_fast)
     node.create_timer(1., tick_slow)
+
+    # -- the nano's map for the server's map view (only right with an identity transform)
+    if a.map_yaml and Path(a.map_yaml).exists():
+        from nav_msgs.msg import OccupancyGrid
+        from rviz_room_publisher import load_grid
+        map_pub = node.create_publisher(OccupancyGrid, '/inspection/map', 1)
+        local['/inspection/map'] = True
+        grid = OccupancyGrid()
+        w, h, res, origin, cells = load_grid(a.map_yaml)
+        grid.header.frame_id = 'map'
+        grid.info.width, grid.info.height, grid.info.resolution = w, h, res
+        ox, oy, _ = tf.to_server(float(origin[0]), float(origin[1]))
+        grid.info.origin.position.x, grid.info.origin.position.y = ox, oy
+        grid.info.origin.orientation.z, grid.info.origin.orientation.w = math.sin(tf.yaw / 2), math.cos(tf.yaw / 2)
+        grid.data = cells
+        map_json = None
+
+        def tick_map():
+            nonlocal map_json
+            grid.header.stamp = node.get_clock().now().to_msg()
+            map_pub.publish(grid)
+            if map_json is None:
+                map_json = to_json_value(message_to_ordereddict(grid))
+            publish_local('/inspection/map', map_json)
+        node.create_timer(5., tick_map)
 
     # -- goals
     def goal_status(goal_id, state, code='', reason='', **extra):
