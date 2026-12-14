@@ -522,6 +522,21 @@ def centreline_pose(pose):
     return (x + LENS_RIGHT_OF_LEFT_M * math.sin(yaw), y - LENS_RIGHT_OF_LEFT_M * math.cos(yaw), yaw)
 
 
+def free_wall_ends(walls, gap_m=.05):
+    """Wall end points no other wall touches (partition ends), e.g. (0.4765, 0.4515)."""
+    def seg_dist(p, a, b):
+        ex, ey = b[0] - a[0], b[1] - a[1]
+        length2 = ex * ex + ey * ey
+        u = 0. if length2 == 0 else max(0., min(1., ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / length2))
+        return math.hypot(p[0] - a[0] - u * ex, p[1] - a[1] - u * ey)
+    ends = []
+    for i, (a, b) in enumerate(walls):
+        for e in (a, b):
+            if all(seg_dist(e, *w) >= gap_m for j, w in enumerate(walls) if j != i):
+                ends.append((float(e[0]), float(e[1])))
+    return ends
+
+
 def turn_room(pose, walls, margin_m=0.):
     """(room_m, escape) for an in-place turn at a left-lens pose: room_m < 0 when the swept
     circle of the body (+ margin) reaches a wall; escape: the straight move ('reverse' or
@@ -629,6 +644,13 @@ class GoalPlanner:
         self.walls = np.zeros((self.ny, self.nx), np.uint8)
         for a, b in walls:
             _cv2.line(self.walls, self.cell(*a)[::-1], self.cell(*b)[::-1], 255, 1)
+        # Free wall ends (partition ends): rounding them needs the pose most, and the 08:00
+        # m23 run hit the north partition's east end again 0.185 m off the route on an IMU
+        # pose (std 0.055-0.09): keep END_CLEAR_M off them where the room allows.
+        self.ends = np.zeros_like(self.walls)
+        r = int(round(self.END_CLEAR_M / self.GRID_M))
+        for e in free_wall_ends(walls):
+            _cv2.circle(self.ends, self.cell(*e)[::-1], r, 255, -1)
         self.extra = np.zeros_like(self.walls)
         self._inflate()
         self.set_goal(marker, point)
@@ -652,6 +674,7 @@ class GoalPlanner:
     CORE_M = .10                  # never plan through this close to an obstacle (robot circle 0.125)
     WALL_COST = 2.                # A*: extra cost factor per step right at RADIUS_M, 0 past WIDE_M
     WIDE_M = .24                  # preferred distance off walls where the room allows
+    END_CLEAR_M = .30             # axle off a free wall end (robot circle + 17.5 cm) where the room allows
 
     def _inflate(self):
         def grow(m):
@@ -659,6 +682,8 @@ class GoalPlanner:
             kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
             return self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
         self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
+        self.blocked_ends = self.blocked | (self.ends > 0)
+        self.route_mask = self.blocked_ends
         obstacles = np.maximum(self.walls, self.extra)
         self.wall_dist_m = self.cv2.distanceTransform((obstacles == 0).astype(np.uint8),
                                                       self.cv2.DIST_L2, 5) * self.GRID_M
@@ -688,6 +713,11 @@ class GoalPlanner:
         if self.extra[here].any():
             self.extra[here] = 0
             self._inflate()
+        wide = self._search(s0, self.blocked_ends, self.RADIUS_M)
+        if wide[1] <= 2 * self.GRID_M:
+            self.route_mask = self.blocked_ends
+            return wide
+        self.route_mask = self.blocked
         return self._search(s0, self.blocked, self.RADIUS_M)
 
     def _search(self, s0, blocked, radius_m):
@@ -743,7 +773,7 @@ class GoalPlanner:
         n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / (self.GRID_M / 2)))
         for i in range(1, n + 1):
             x, y = a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n
-            grid = self.core if math.hypot(x - a[0], y - a[1]) < self.RADIUS_M else self.blocked
+            grid = self.core if math.hypot(x - a[0], y - a[1]) < self.RADIUS_M else self.route_mask
             if grid[self.cell(x, y)]:
                 return False
         return True

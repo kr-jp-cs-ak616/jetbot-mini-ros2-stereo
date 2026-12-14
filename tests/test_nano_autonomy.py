@@ -331,7 +331,7 @@ def test_planner_advice_turns_toward_the_route_then_forward_then_done():
     try:
         g = m.GoalPlanner(walls, markers['23'])
         assert g.advise((.64, .66, math.radians(-90)))[0] == 'turn'          # route goes west
-        assert g.advise((.64, .66, math.radians(180)))[0] == 'forward'
+        assert g.advise((.64, .66, math.radians(155)))[0] == 'forward'   # wide of the partition end
         assert g.advise((g.goal[0], g.goal[1], 0.)) [0] == 'done'            # facing +x at marker 23
         assert g.advise((g.goal[0], g.goal[1], math.pi))[0] == 'turn'
     finally:
@@ -949,3 +949,21 @@ def test_goal_step_is_capped_by_the_route_room():
     q.on_check(dict(state='clear', source='wall', clearance_m=1., goal=('forward', 1., .45), turn_hint='left',
                     map=dict(state='clear', clearance_m=1., path_clearance_m=.07)), .1)
     assert q.step(.1) == ('left', 'short_room')
+
+
+def test_route_keeps_wide_of_the_partition_end():
+    """2026-12-11 08:00 m23 run hit the north partition's east end (0.4765, 0.4515) again: the
+    route passed 0.185 m from it (6 cm past the robot circle) on an IMU pose with std 0.055-0.09."""
+    walls, markers = _room()
+    end = (.4765, .4515)
+    assert end in m.free_wall_ends(walls)
+    g = m.GoalPlanner(walls, markers['23'])
+    path, miss = g.plan((.335, .057))
+    assert miss < .05
+    assert min(math.hypot(p[0] - end[0], p[1] - end[1]) for p in path) >= m.GoalPlanner.END_CLEAR_M - .02
+    # from where the robot was (inside that ring) the route moves away before passing it
+    for start in ((.571, .26), (.658, .377), (.654, .508)):
+        path, miss = g.plan(start)
+        here = math.hypot(start[0] - end[0], start[1] - end[1])
+        assert miss < .05
+        assert min(math.hypot(p[0] - end[0], p[1] - end[1]) for p in path) >= here - .03
