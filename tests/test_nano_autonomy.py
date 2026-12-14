@@ -967,3 +967,57 @@ def test_route_keeps_wide_of_the_partition_end():
         here = math.hypot(start[0] - end[0], start[1] - end[1])
         assert miss < .05
         assert min(math.hypot(p[0] - end[0], p[1] - end[1]) for p in path) >= here - .03
+
+
+G = 9.81
+
+
+def _feed(mon, t0, seconds, rate_dps=0., accel=(0., 0., G), hz=50):
+    kinds = []
+    for i in range(int(seconds * hz)):
+        k = mon.feed(t0 + i / hz, accel, (0., 0., math.radians(rate_dps)))
+        if k:
+            kinds.append(k)
+    return kinds
+
+
+def test_contact_monitor_turns_forward_and_bumps():
+    mon = m.ContactMonitor(turn_rate_dps=85.)
+    _feed(mon, 0., 1.)                                   # settle the vertical
+    mon.start('left', 1.)
+    assert _feed(mon, 1., .6, rate_dps=80.) == []        # a free turn
+    mon.start('right', 2.)
+    assert _feed(mon, 2., .6, rate_dps=-5.) == ['turn_stall']   # pinned: hardly turns, once
+    mon.start('forward', 3.)
+    assert _feed(mon, 3., 1., rate_dps=-7.) == []        # the 10.9 V drift is no contact
+    mon.start('forward', 4.)
+    assert _feed(mon, 4., .5, rate_dps=40.) == ['snag']  # scraping a partition end swings it
+    mon.start('forward', 5.)
+    _feed(mon, 5., .3)
+    assert mon.feed(5.31, (-6., 0., G), (0., 0., 0.)) == 'bump'
+    mon.start('forward', 6.)                             # spin-up jolt inside the grace time
+    assert mon.feed(6.05, (-6., 0., G), (0., 0., 0.)) is None
+
+
+def test_contact_stops_the_pulse_and_backs_off():
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=1., goal=('forward', 1., .45)), .1)
+    assert p.step(.1) == ('forward', 'goal_forward')
+    assert p.on_contact('bump', .5)
+    assert p.command == 'stop'
+    assert p.step(.51) == ('reverse', 'contact_bump')
+    assert p.until - .51 == pytest.approx(m.REVERSE_M / p.forward_speed)
+    q = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(q)
+    q.on_check(dict(state='clear', clearance_m=1., goal=('turn', 'left', .5)), .1)
+    assert q.step(.1) == ('left', 'goal_turn')
+    assert q.on_contact('turn_stall', .4)
+    assert q.step(.41) == ('right', 'contact_turn_stall')
+
+
+def test_pose_after_a_contact_is_less_trusted_until_a_fix():
+    p = dict(x_m=.5, y_m=.6, yaw_deg=150., std_m=.06, since_marker_s=20.)
+    assert m.after_contact(p, 100., 90.)['std_m'] == pytest.approx(.06 + m.CONTACT_STD_M)   # fix at 80, contact at 90
+    assert m.after_contact(dict(p, since_marker_s=5.), 100., 90.)['std_m'] == .06          # fix at 95
+    assert m.after_contact(p, 100., None) is p

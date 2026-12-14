@@ -877,6 +877,98 @@ CONTINUOUS_STOP_M = .3      # keep this much of the seen clearance in front at t
 REVERSE_BELOW_M = .35       # blocked nearer than this right after a forward pulse: back up
 REVERSE_M, MAX_REVERSES = .08, 2
 
+# ---- contact (IMU) -----------------------------------------------------------------------
+# The localizer moves the pose by commanded time, so a robot pinned on a wall kept "driving":
+# the 2026-12-11 08:00 m23 run snagged the north partition's east end and the pose ran 0.24 m
+# ahead before marker 22 corrected it. The IMU sees a contact three ways:
+CONTACT_GRACE_S = .2            # motor spin-up at a pulse start: ignored
+CONTACT_TURN_MIN_FRACTION = .3  # a turn yawing slower than this share of TURN_DEG_PER_S: pinned
+CONTACT_FORWARD_YAW_DPS = 25.   # driving straight yet yawing faster (a 10.9 V drift was ~7 deg/s): side snag
+CONTACT_SUSTAIN_S = .12         # ... for this long
+CONTACT_BUMP_MS2 = 4.           # horizontal acceleration jump (gravity removed): a hit
+CONTACT_STD_M = .12             # added to the pose std until the next marker fix
+MAX_CONTACTS = 4                # contacts on one goal before it is skipped
+
+
+def update_up(up, accel, alpha=.05):
+    """Low-pass unit vertical (sensor axes) from the accelerometer (as nano_localizer)."""
+    norm = math.sqrt(sum(a * a for a in accel))
+    if not 7. < norm < 12.5:
+        return up
+    new = tuple(a / norm for a in accel)
+    if up is None:
+        return new
+    mixed = tuple(u + alpha * (n - u) for u, n in zip(up, new))
+    length = math.sqrt(sum(m * m for m in mixed))
+    return tuple(m / length for m in mixed)
+
+
+class ContactMonitor:
+    """Pure logic: feed IMU samples and the command being driven; returns a contact kind
+    ('turn_stall' | 'snag' | 'bump') once per pulse, else None."""
+
+    def __init__(self, turn_rate_dps=None, bump_ms2=CONTACT_BUMP_MS2):
+        self.turn_rate = turn_rate_dps or GoalPlanner.TURN_DEG_PER_S
+        self.bump_ms2 = bump_ms2
+        self.up, self.lp = None, None
+        self.command, self.since, self.fired = 'stop', -math.inf, False
+        self.turned, self.turn_time, self.over_since, self.last_t = 0., 0., None, None
+        self.peak = dict(bump_ms2=0., rate_dps=0.)
+
+    def start(self, command, now):
+        """A new pulse (or 'stop')."""
+        self.command, self.since, self.fired = command, now, False
+        self.turned, self.turn_time, self.over_since = 0., 0., None
+        self.peak = dict(bump_ms2=0., rate_dps=0.)
+
+    def feed(self, now, accel, gyro):
+        dt = 0. if self.last_t is None else min(max(now - self.last_t, 0.), .1)
+        self.last_t = now
+        self.up = update_up(self.up, accel)
+        if self.up is None:
+            return None
+        rate = math.degrees(sum(g * u for g, u in zip(gyro, self.up)))   # yaw rate, ccw +
+        along = sum(a * u for a, u in zip(accel, self.up))
+        horizontal = tuple(a - along * u for a, u in zip(accel, self.up))
+        if self.lp is None:
+            self.lp = horizontal
+        jump = math.sqrt(sum((h - l) ** 2 for h, l in zip(horizontal, self.lp)))
+        self.lp = tuple(l + .1 * (h - l) for h, l in zip(horizontal, self.lp))
+        if self.command == 'stop' or self.fired or now - self.since < CONTACT_GRACE_S:
+            return None
+        self.peak['bump_ms2'] = max(self.peak['bump_ms2'], jump)
+        self.peak['rate_dps'] = max(self.peak['rate_dps'], abs(rate))
+        if self.command in ('forward', 'reverse'):
+            if jump > self.bump_ms2:
+                return self._fire('bump')
+            if abs(rate) > CONTACT_FORWARD_YAW_DPS:
+                self.over_since = now if self.over_since is None else self.over_since
+                if now - self.over_since >= CONTACT_SUSTAIN_S:
+                    return self._fire('snag')
+            else:
+                self.over_since = None
+        elif self.command in ('left', 'right'):
+            self.turned += rate * dt * (1 if self.command == 'left' else -1)
+            self.turn_time += dt
+            if (self.turn_time >= CONTACT_SUSTAIN_S + .1
+                    and self.turned < CONTACT_TURN_MIN_FRACTION * self.turn_rate * self.turn_time):
+                return self._fire('turn_stall')
+        return None
+
+    def _fire(self, kind):
+        self.fired = True
+        return kind
+
+
+def after_contact(pose_report, now, contact_time):
+    """Pose std + CONTACT_STD_M when the robot touched something after its last marker fix."""
+    p = pose_report or {}
+    if contact_time is None or 'x_m' not in p or p.get('since_marker_s') is None:
+        return p
+    if now - p['since_marker_s'] > contact_time:
+        return p                       # fixed since
+    return dict(p, std_m=p.get('std_m', .05) + CONTACT_STD_M, contact=True)
+
 
 class Policy:
     """Stop-and-go decisions. Pure logic: feed it times and observations, read commands."""
@@ -911,6 +1003,7 @@ class Policy:
         self.goal_turns, self.max_goal_turns = 0, 200
         self.last_forward_s, self.reverses = 0., 0
         self.turn_escapes = 0
+        self.contact, self.contacts = None, 0
         self.battery_samples = []
         # Patrol: called with 'no_clear_way' / 'goal_turns_exhausted'; True when the goal was
         # skipped and the run goes on (2026-12-10: no_clear_way before m23 ended the whole lap).
@@ -940,6 +1033,18 @@ class Policy:
     def _end(self, reason):
         self.ended, self.command, self.until = reason, 'stop', -math.inf
         return 'stop', reason
+
+    def on_contact(self, kind, now):
+        """The IMU felt a contact during the current pulse: stop now, back off at the next step."""
+        if self.command == 'stop':
+            return False
+        if self.command == 'forward':
+            self.last_forward_s -= max(0., self.until - now)      # only what was driven
+        self.contact = (kind, self.command)
+        self.contacts += 1
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        self.command, self.until, self.stopped_at, self.check = 'stop', -math.inf, now, None
+        return True
 
     def step(self, now):
         """Command to apply now: ('forward'|'left'|'right'|'stop', reason)."""
@@ -998,6 +1103,23 @@ class Policy:
         settle = self.turn_settle if self.last_pulse in ('left', 'right') else self.settle
         fresh = (self.check is not None and self.check_time >= self.stopped_at + settle
                  and now - self.check_time <= self.max_check_age)
+        if self.contact is not None:
+            # Back off what touched: straight back after a forward hit (the stretch just driven
+            # was clear), straight ahead a little after a reverse one, a short counter-turn
+            # after a pinned turn. No fresh view needed: the move retraces the last one.
+            kind, was = self.contact
+            self.contact = None
+            if self.contacts > MAX_CONTACTS:
+                self.contacts = 0
+                return self._stuck('contacts', now)
+            back = {'forward': 'reverse', 'reverse': 'forward', 'left': 'right', 'right': 'left'}[was]
+            if back in ('forward', 'reverse'):
+                seconds = REVERSE_M / self.forward_speed
+                if was == 'forward':
+                    seconds = max(.1, min(seconds, self.last_forward_s + REVERSE_M / self.forward_speed))
+                self.last_forward_s = 0.
+                return self._pulse(back, seconds, now, 'contact_' + kind)
+            return self._pulse(back, .2, now, 'contact_' + kind)
         if not fresh:
             return 'stop', 'waiting_for_view'
         state = self.check['state']
@@ -1180,6 +1302,9 @@ def main():
                         help="goals in order, e.g. 'm24,m25,m22,m23,0.5:0.2' (mN: viewpoint of marker N; x:y)")
     parser.add_argument('--laps', type=int, default=1, help='patrol rounds before stopping')
     parser.add_argument('--goal-timeout', type=float, default=90., help='s before a goal is skipped')
+    parser.add_argument('--contact-bump', type=float, default=CONTACT_BUMP_MS2,
+                        help='m/s^2 horizontal acceleration jump taken as a hit (IMU contact check)')
+    parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
@@ -1205,7 +1330,7 @@ def main():
     import rclpy
     from geometry_msgs.msg import Twist
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+    from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu
     from std_msgs.msg import String
     from std_srvs.srv import SetBool
 
@@ -1255,6 +1380,7 @@ def main():
                pose=None if pose is None else [round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
         patrol['index'] += 1
         patrol['since'] = None
+        policy.contacts = 0
         if patrol['index'] == len(goals):
             patrol['index'], patrol['laps'] = 0, patrol['laps'] + 1
             if patrol['laps'] >= args.laps:
@@ -1390,6 +1516,27 @@ def main():
         if isinstance(report, dict):
             policy.on_status(report, monotonic())
 
+    contact = ContactMonitor(bump_ms2=args.contact_bump)
+
+    def on_imu(message):
+        a, g = message.linear_acceleration, message.angular_velocity
+        now = monotonic()
+        kind = contact.feed(now, (a.x, a.y, a.z), (g.x, g.y, g.z))
+        if kind is None:
+            return
+        pose = s['pose'] or {}
+        record('contact', kind=kind, command=contact.command, after_s=round(now - contact.since, 2),
+               peak=dict((k, round(v, 2)) for k, v in contact.peak.items()), act=not args.no_contact,
+               pose=[pose.get('x_m'), pose.get('y_m'), pose.get('yaw_deg')])
+        if args.no_contact:
+            return
+        with policy_lock:
+            stopped = policy.on_contact(kind, now)
+        if stopped:
+            s['contact_time'] = now
+            if args.execute:
+                cmd_pub.publish(Twist())
+
     def on_pose(message):
         try:
             s['pose'] = json.loads(message.data)
@@ -1417,6 +1564,7 @@ def main():
             pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
         pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf,
                             hint_pose)
+        pose_now = after_contact(pose_now, t0, s.get('contact_time'))
         color = s['rectifier']('left', to_color(left))
         gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
         blobs = []
@@ -1518,6 +1666,7 @@ def main():
                                      lambda m, side=side: on_image(side, m), qos_profile_sensor_data)
     node.create_subscription(String, '/jetbot/status', on_status, 10)
     node.create_subscription(String, '/nano/pose_json', on_pose, 10)
+    node.create_subscription(Imu, '/nano/imu', on_imu, qos_profile_sensor_data)
 
     record('start', execute=args.execute, duration_s=args.duration, check_distance_m=args.check_distance)
     reason, last_report = 'not_started', 0.
@@ -1591,6 +1740,15 @@ def main():
                     rclpy.spin_once(node, timeout_sec=0.)
             with policy_lock:
                 command, reason = policy.step(monotonic())
+            if command != 'stop' and reason not in ('pulse', 'continued'):
+                if contact.command != 'stop':
+                    record('pulse_imu', command=contact.command, s=round(monotonic() - contact.since, 2),
+                           **dict((k, round(v, 2)) for k, v in contact.peak.items()))
+                contact.start(command, monotonic())
+            elif command == 'stop' and contact.command != 'stop':
+                record('pulse_imu', command=contact.command, s=round(monotonic() - contact.since, 2),
+                       **dict((k, round(v, 2)) for k, v in contact.peak.items()))
+                contact.start('stop', monotonic())
             if command != 'stop' and reason not in ('pulse', 'continued'):
                 s['pulses'].append((monotonic(), command, max(0., policy.until - monotonic())))
                 del s['pulses'][:-200]
