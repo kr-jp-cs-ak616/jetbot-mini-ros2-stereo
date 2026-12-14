@@ -24,7 +24,10 @@ WALLS = [   # plan m
 OBSTACLES = {   # plan m, closed outlines that may move
     'nargo_parking': [(1.0, 3.7), (1.7, 3.7), (1.7, 2.7), (1.0, 2.7)],     # 나르고 정차 구역 700 x 1000
 }
-MARKERS = {     # id: plan x, y (marker centre on the wall), normal yaw (deg, plan) - fill in when placed
+MARKERS = {     # id: plan x, y (marker centre on the wall), normal yaw (deg, plan)
+    # recommended spots (2026-12-14), to be replaced by the measured ones once placed
+    26: (0., 1.0, 0.), 27: (2.5, 4.1, -90.), 28: (4.9, 2.5, 180.), 29: (3.7, .7, 90.),
+    30: (1.2, 0., 90.), 31: (.3, 3.0, 0.),
 }
 
 
