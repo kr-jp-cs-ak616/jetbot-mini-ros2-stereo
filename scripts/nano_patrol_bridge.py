@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Laptop bridge: the fire-inspection web server (team_project3, robot-service) <-> the nano.
+
+The server talks to each robot through rosbridge (WebSocket JSON) and web_video_server
+(HTTP JPEG). Nothing extra is installed for that: this file serves both itself, with the
+standard library, and relays to the nano's ROS 2 topics (ROS_DOMAIN_ID 16) through rclpy.
+
+  ws://<laptop>:9090   rosbridge v2 subset: advertise / subscribe (throttle_rate) / unsubscribe /
+                       publish / call_service /rosapi/topics. Any ROS topic and type is relayed.
+  http://<laptop>:8081 /snapshot?topic=..  and  /stream?topic=..  (JPEG / MJPEG from the nano's
+                       compressed left camera)
+
+Contract topics it makes (docs/design/INTERFACES.md of team_project3, 2.1 / 2.3), all in the
+SERVER's map frame (--transform maps nano map -> server map):
+  /inspection/map_pose     geometry_msgs/PoseStamped 5 Hz   rotation centre (wheel axle), not the lens
+  /odom                    nav_msgs/Odometry 5 Hz          same pose (the server's "connected" check)
+  /battery_state           sensor_msgs/BatteryState 1 Hz  from /jetbot/status
+  /inspection/bridge_status String 1 Hz  {"navReady", "localized", "poseQuality"}
+  /inspection/goal         <- {"goalId", "x", "y", "yaw"}  runs ./nano_drive.sh go x:y on the nano
+                              (dry, motors off, unless --execute)
+  /inspection/goal_cancel  <- {"goalId"} | "*"              ./nano_drive.sh stop
+  /inspection/goal_status  -> {"goalId", "state", "code", "reason", "traveled", "arrivalError"}
+  /patrol/align            <- {"cmdId", "kind", "markerId"}  START: is the pose from a fresh marker fix?
+  /patrol/align_status     -> {"cmdId", "state", "code", "reason", "error"}
+
+  python3 scripts/nano_patrol_bridge.py [--execute] [--transform config/server_map_transform.json]
+
+Register the nano in the web admin (로봇 등록) with config like
+  {"kind": "PATROL", "rosbridgeUrl": "ws://<laptop>:9090", "videoUrl": "http://<laptop>:8081",
+   "topics": {"image": "/stereo/left/image_raw", "camera": "/stereo/left/camera_info"}}
+"""
+
+import argparse
+import base64
+import hashlib
+import json
+import math
+from pathlib import Path
+import re
+import socket
+import struct
+import subprocess
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent
+PROJECT = HERE.parent
+WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+FIX_FRESH_S = 5.          # align START: a marker fix this recent counts as aligned
+LOCALIZED_MAX_STD_M = .15
+
+
+# ---- pure helpers (tested without ROS) ---------------------------------------------------
+class MapTransform:
+    """server = R(yaw) * nano + (x, y); yaw_server = yaw_nano + yaw."""
+
+    def __init__(self, x=0., y=0., yaw_deg=0.):
+        self.x, self.y, self.yaw = float(x), float(y), math.radians(float(yaw_deg))
+
+    @classmethod
+    def load(cls, path):
+        if path is None or not Path(path).exists():
+            return cls()
+        d = json.loads(Path(path).read_text())
+        return cls(d.get('x', 0.), d.get('y', 0.), d.get('yaw_deg', 0.))
+
+    def to_server(self, x, y, yaw=0.):
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        return self.x + c * x - s * y, self.y + s * x + c * y, wrap(yaw + self.yaw)
+
+    def to_nano(self, x, y, yaw=0.):
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        dx, dy = x - self.x, y - self.y
+        return c * dx + s * dy, -s * dx + c * dy, wrap(yaw - self.yaw)
+
+
+def wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+STOP_CODES = {
+    'goal_reached': ('SUCCEEDED', ''),
+    'goal_skipped_timeout': ('ABORTED', 'NO_PROGRESS'),
+    'time_limit': ('ABORTED', 'NO_PROGRESS'),
+    'no_clear_way': ('ABORTED', 'BLOCKED_NO_PATH'),
+    'goal_turns_exhausted': ('ABORTED', 'NAV_FAILED'),
+    'contacts': ('ABORTED', 'NAV_FAILED'),
+    'interrupted': ('CANCELED', ''),
+}
+
+
+def stop_status(reason, dry):
+    """(state, code) for nano_autonomy's stop reason."""
+    if dry:
+        return 'ABORTED', 'DRY_RUN'
+    for key, value in STOP_CODES.items():
+        if reason.startswith(key):
+            return value
+    if reason.startswith('battery'):
+        return 'ABORTED', 'BATTERY_LOW'
+    return 'ABORTED', 'NAV_FAILED'
+
+
+def parse_drive_line(line):
+    """nano_drive.sh output -> ('stop', reason) | ('pose', (x, y)) | None."""
+    m = re.match(r"^\d\d:\d\d:\d\d stop \{'reason': '([^']*)'", line)
+    if m:
+        return 'stop', m.group(1)
+    m = re.search(r'위치: (-?[\d.]+) (-?[\d.]+) ', line)
+    if m:
+        return 'pose', (float(m.group(1)), float(m.group(2)))
+    return None
+
+
+def bridge_status(pose, status_age_s, now_age_s=0.):
+    """The contract's bridge status from the nano's pose report."""
+    nav = status_age_s is not None and status_age_s < 3.
+    std = (pose or {}).get('std_m')
+    localized = bool(pose and pose.get('x_m') is not None and std is not None and std <= LOCALIZED_MAX_STD_M
+                     and now_age_s < 2.)
+    return {'navReady': nav, 'localized': localized, 'poseQuality': None if std is None else round(std, 3)}
+
+
+def align_result(kind, pose):
+    """(state, code, reason, error) for /patrol/align with the nano's current pose."""
+    if kind != 'START':
+        return 'ABORTED', 'UNSUPPORTED', '%s 정렬은 아직 없음' % kind, None
+    p = pose or {}
+    since = p.get('since_marker_s')
+    if p.get('source') == 'marker' or (since is not None and since <= FIX_FRESH_S):
+        return 'SUCCEEDED', '', '', {'xy': 0., 'yaw': 0.}
+    return 'ABORTED', 'MARKER_NOT_FOUND', '최근 %s초 안에 본 마커가 없음' % FIX_FRESH_S, None
+
+
+# ---- WebSocket (RFC 6455, server side, text frames) ----------------------------------------
+def ws_accept_key(key):
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+def ws_frame(text):
+    data = text.encode()
+    n = len(data)
+    if n < 126:
+        head = struct.pack('!BB', 0x81, n)
+    elif n < 65536:
+        head = struct.pack('!BBH', 0x81, 126, n)
+    else:
+        head = struct.pack('!BBQ', 0x81, 127, n)
+    return head + data
+
+
+def ws_read_frame(read):
+    """(opcode, payload bytes) from read(n) (blocking), client frames are masked."""
+    b0, b1 = read(2)
+    opcode, masked, n = b0 & 0x0F, b1 & 0x80, b1 & 0x7F
+    if n == 126:
+        n = struct.unpack('!H', read(2))[0]
+    elif n == 127:
+        n = struct.unpack('!Q', read(8))[0]
+    mask = read(4) if masked else b'\0\0\0\0'
+    payload = bytearray(read(n))
+    for i in range(n):
+        payload[i] ^= mask[i % 4]
+    return opcode, bytes(payload), bool(b0 & 0x80)
+
+
+def to_json_value(value):
+    """rosbridge JSON for a converted message value (uint8[] as base64, like rosbridge)."""
+    if isinstance(value, (bytes, bytearray)):
+        return base64.b64encode(bytes(value)).decode()
+    if isinstance(value, dict):
+        return {k: to_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [to_json_value(v) for v in value]
+    if hasattr(value, 'tolist'):
+        return value.tolist()
+    if hasattr(value, 'typecode'):          # array.array
+        return base64.b64encode(value.tobytes()).decode() if value.typecode == 'B' else list(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+# ---- the bridge -----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--port', type=int, default=9090)
+    ap.add_argument('--video-port', type=int, default=8081)
+    ap.add_argument('--execute', action='store_true', help='drive (motors on); default: dry runs only')
+    ap.add_argument('--transform', default=str(PROJECT / 'config/server_map_transform.json'),
+                    help='nano map -> server map: {"x", "y", "yaw_deg"} (missing file: identity)')
+    ap.add_argument('--image-topic', default='/stereo/left/image_raw/compressed')
+    a = ap.parse_args()
+
+    import rclpy
+    from rclpy.qos import qos_profile_sensor_data
+    from rosidl_runtime_py.convert import message_to_ordereddict
+    from rosidl_runtime_py.set_message import set_message_fields
+    from rosidl_runtime_py.utilities import get_message
+    from geometry_msgs.msg import PoseStamped
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import BatteryState, CompressedImage
+    from std_msgs.msg import String
+    import nano_autonomy as na
+
+    tf = MapTransform.load(a.transform)
+    rclpy.init()
+    node = rclpy.create_node('nano_patrol_bridge')
+    s = dict(pose=None, pose_t=None, status=None, status_t=None, jpeg=None, goal=None)
+    lock = threading.Lock()
+    clients = []                                      # Client objects
+
+    # -- ROS side: relay any topic for the websocket clients
+    ros_pubs, ros_subs = {}, {}
+
+    def ros_publisher(topic, type_name):
+        if topic not in ros_pubs:
+            ros_pubs[topic] = node.create_publisher(get_message(type_name), topic, 10)
+        return ros_pubs[topic]
+
+    def ros_subscribe(topic, type_name):
+        if topic in ros_subs:
+            return
+        cls = get_message(type_name)
+
+        def on_msg(msg, topic=topic):
+            payload = to_json_value(message_to_ordereddict(msg))
+            for c in list(clients):
+                c.deliver(topic, payload)
+        qos = qos_profile_sensor_data if 'Image' in type_name or 'CameraInfo' in type_name else 10
+        ros_subs[topic] = node.create_subscription(cls, topic, on_msg, qos)
+
+    local = {}                                        # topics this bridge itself answers
+
+    def publish_local(topic, payload):
+        for c in list(clients):
+            c.deliver(topic, payload)
+
+    # -- contract outputs
+    pose_pub = node.create_publisher(PoseStamped, '/inspection/map_pose', 10)
+    odom_pub = node.create_publisher(Odometry, '/odom', 10)
+    battery_pub = node.create_publisher(BatteryState, '/battery_state', 10)
+    bridge_pub = node.create_publisher(String, '/inspection/bridge_status', 10)
+    goal_status_pub = node.create_publisher(String, '/inspection/goal_status', 10)
+    align_status_pub = node.create_publisher(String, '/patrol/align_status', 10)
+    for topic in ('/inspection/map_pose', '/odom', '/battery_state', '/inspection/bridge_status',
+                  '/inspection/goal_status', '/patrol/align_status'):
+        local[topic] = True
+
+    def emit(pub, topic, msg):
+        pub.publish(msg)
+        publish_local(topic, to_json_value(message_to_ordereddict(msg)))
+
+    def server_pose():
+        p = s['pose']
+        if not p or p.get('x_m') is None:
+            return None
+        ax, ay, yaw = na.axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
+        return tf.to_server(ax, ay, yaw)
+
+    def on_pose(msg):
+        try:
+            s['pose'], s['pose_t'] = json.loads(msg.data), time.monotonic()
+        except ValueError:
+            pass
+
+    def on_status(msg):
+        try:
+            s['status'], s['status_t'] = json.loads(msg.data), time.monotonic()
+        except ValueError:
+            pass
+
+    def on_image(msg):
+        s['jpeg'] = bytes(msg.data)
+
+    node.create_subscription(String, '/nano/pose_json', on_pose, 10)
+    node.create_subscription(String, '/jetbot/status', on_status, 10)
+    node.create_subscription(CompressedImage, a.image_topic, on_image, qos_profile_sensor_data)
+
+    def tick_fast():
+        q = server_pose()
+        if q is None:
+            return
+        stamp = node.get_clock().now().to_msg()
+        ps = PoseStamped()
+        ps.header.frame_id, ps.header.stamp = 'map', stamp
+        ps.pose.position.x, ps.pose.position.y = q[0], q[1]
+        ps.pose.orientation.z, ps.pose.orientation.w = math.sin(q[2] / 2), math.cos(q[2] / 2)
+        emit(pose_pub, '/inspection/map_pose', ps)
+        od = Odometry()
+        od.header = ps.header
+        od.child_frame_id = 'base_link'
+        od.pose.pose = ps.pose
+        emit(odom_pub, '/odom', od)
+
+    def tick_slow():
+        now = time.monotonic()
+        age = None if s['status_t'] is None else now - s['status_t']
+        pose_age = 1e9 if s['pose_t'] is None else now - s['pose_t']
+        emit(bridge_pub, '/inspection/bridge_status',
+             String(data=json.dumps(bridge_status(s['pose'], age, pose_age))))
+        st = s['status'] or {}
+        if st.get('battery_voltage') is not None:
+            b = BatteryState()
+            b.voltage = float(st['battery_voltage'])
+            b.percentage = float(min(1., max(0., (b.voltage - 10.5) / (12.4 - 10.5))))   # 3S pack, rough
+            b.present = True
+            emit(battery_pub, '/battery_state', b)
+
+    node.create_timer(.2, tick_fast)
+    node.create_timer(1., tick_slow)
+
+    # -- goals
+    def goal_status(goal_id, state, code='', reason='', **extra):
+        d = dict(goalId=goal_id, state=state, code=code, reason=reason, detoured=False, recoveries=0, **extra)
+        emit(goal_status_pub, '/inspection/goal_status', String(data=json.dumps(d, ensure_ascii=False)))
+        node.get_logger().info('goal %s %s %s %s' % (goal_id, state, code, reason))
+
+    def run_goal(goal_id, x, y, yaw):
+        nx, ny, _ = tf.to_nano(x, y, yaw)
+        mode = 'go' if a.execute else 'dry'
+        cmd = [str(PROJECT / 'nano_drive.sh'), mode, '%.3f:%.3f' % (nx, ny)]
+        start = server_pose()
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(PROJECT))
+        with lock:
+            s['goal'] = dict(id=goal_id, proc=proc, canceled=False)
+        goal_status(goal_id, 'ACTIVE', plannedLength=None)
+        reason = None
+        for line in proc.stdout:
+            parsed = parse_drive_line(line.strip())
+            if parsed and parsed[0] == 'stop':
+                reason = parsed[1]
+        proc.wait()
+        with lock:
+            canceled = s['goal'] is not None and s['goal']['canceled']
+            s['goal'] = None
+        end = server_pose()
+        extra = {}
+        if start and end:
+            extra['traveled'] = round(math.hypot(end[0] - start[0], end[1] - start[1]), 3)
+            extra['arrivalError'] = round(math.hypot(end[0] - x, end[1] - y), 3)
+        if canceled:
+            goal_status(goal_id, 'CANCELED', '', 'canceled', **extra)
+            return
+        state, code = stop_status(reason or 'no_output', not a.execute)
+        goal_status(goal_id, state, code, reason or 'nano_drive.sh ended without a stop line', **extra)
+
+    def on_goal(msg):
+        try:
+            g = json.loads(msg.data)
+            goal_id, x, y, yaw = str(g['goalId']), float(g['x']), float(g['y']), float(g.get('yaw', 0.))
+        except (ValueError, KeyError, TypeError):
+            node.get_logger().warning('bad goal: %r' % msg.data)
+            return
+        with lock:
+            busy = s['goal'] is not None
+        if busy:
+            goal_status(goal_id, 'ABORTED', 'BUSY', '다른 목표 진행 중')
+            return
+        threading.Thread(target=run_goal, args=(goal_id, x, y, yaw), daemon=True).start()
+
+    def on_cancel(msg):
+        try:
+            gid = json.loads(msg.data).get('goalId')
+        except (ValueError, AttributeError):
+            gid = msg.data
+        with lock:
+            g = s['goal']
+            if g is None or gid not in ('*', g['id']):
+                return
+            g['canceled'] = True
+        subprocess.run([str(PROJECT / 'nano_drive.sh'), 'stop'], cwd=str(PROJECT), timeout=30)
+        g['proc'].terminate()
+
+    def on_align(msg):
+        try:
+            c = json.loads(msg.data)
+        except ValueError:
+            return
+        state, code, reason, error = align_result(c.get('kind'), s['pose'])
+        d = dict(cmdId=c.get('cmdId'), state=state, code=code, reason=reason, error=error)
+        emit(align_status_pub, '/patrol/align_status', String(data=json.dumps(d, ensure_ascii=False)))
+
+    node.create_subscription(String, '/inspection/goal', on_goal, 10)
+    node.create_subscription(String, '/inspection/goal_cancel', on_cancel, 10)
+    node.create_subscription(String, '/patrol/align', on_align, 10)
+
+    # -- websocket clients
+    class Client:
+        def __init__(self, conn):
+            self.conn, self.subs, self.send_lock = conn, {}, threading.Lock()
+
+        def send(self, obj):
+            data = ws_frame(json.dumps(obj, ensure_ascii=False))
+            with self.send_lock:
+                self.conn.sendall(data)
+
+        def deliver(self, topic, payload):
+            sub = self.subs.get(topic)
+            if sub is None:
+                return
+            now = time.monotonic()
+            if now - sub['last'] < sub['throttle']:
+                return
+            sub['last'] = now
+            try:
+                self.send({'op': 'publish', 'topic': topic, 'msg': payload})
+            except OSError:
+                pass
+
+        def handle(self, m):
+            op = m.get('op')
+            topic = m.get('topic')
+            if op == 'subscribe':
+                self.subs[topic] = dict(throttle=m.get('throttle_rate', 0) / 1000., last=0.)
+                if topic not in local:
+                    ros_subscribe(topic, m.get('type') or type_of(topic))
+            elif op == 'unsubscribe':
+                self.subs.pop(topic, None)
+            elif op == 'advertise':
+                ros_publisher(topic, m['type'])
+            elif op == 'publish':
+                pub = ros_pubs.get(topic)
+                if pub is None:
+                    t = m.get('type') or type_of(topic)
+                    if not t:
+                        return
+                    pub = ros_publisher(topic, t)
+                msg = pub.msg_type()
+                set_message_fields(msg, m.get('msg', {}))
+                pub.publish(msg)
+            elif op == 'call_service' and m.get('service') == '/rosapi/topics':
+                names = node.get_topic_names_and_types()
+                topics = sorted(set([n for n, _ in names]) | set(local) | {a.image_topic})
+                types = [dict(names).get(t, [''])[0] for t in topics]
+                self.send({'op': 'service_response', 'service': '/rosapi/topics', 'id': m.get('id'),
+                           'values': {'topics': topics, 'types': types}, 'result': True})
+
+    def type_of(topic):
+        for name, types in node.get_topic_names_and_types():
+            if name == topic and types:
+                return types[0]
+        return None
+
+    def serve_ws(conn):
+        f = conn.makefile('rb')
+        request = b''
+        while not request.endswith(b'\r\n\r\n'):
+            line = f.readline()
+            if not line:
+                return
+            request += line
+        key = re.search(rb'Sec-WebSocket-Key: *(\S+)', request, re.I)
+        if not key:
+            conn.close()
+            return
+        conn.sendall(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                      'Sec-WebSocket-Accept: %s\r\n\r\n' % ws_accept_key(key.group(1).decode())).encode())
+        client = Client(conn)
+        clients.append(client)
+        node.get_logger().info('server connected %s' % (conn.getpeername(),))
+
+        def read(n):
+            data = f.read(n)
+            if len(data) < n:
+                raise EOFError
+            return data
+        text = b''
+        try:
+            while True:
+                opcode, payload, fin = ws_read_frame(read)
+                if opcode == 8:
+                    break
+                if opcode == 9:
+                    with client.send_lock:
+                        conn.sendall(struct.pack('!BB', 0x8A, len(payload)) + payload)
+                    continue
+                if opcode in (1, 0):
+                    text += payload
+                    if fin:
+                        try:
+                            client.handle(json.loads(text))
+                        except Exception as error:        # one bad message must not drop the link
+                            node.get_logger().warning('ws message: %r' % error)
+                        text = b''
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            clients.remove(client)
+            conn.close()
+            node.get_logger().info('server disconnected')
+
+    def ws_loop():
+        srv = socket.socket()
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(('0.0.0.0', a.port))
+        srv.listen(4)
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=serve_ws, args=(conn,), daemon=True).start()
+
+    # -- video (web_video_server subset)
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Video(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith('/snapshot'):
+                jpeg = s['jpeg']
+                if jpeg is None:
+                    self.send_error(503, 'no image yet')
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'image/jpeg')
+                self.send_header('Content-Length', str(len(jpeg)))
+                self.end_headers()
+                self.wfile.write(jpeg)
+            elif self.path.startswith('/stream'):
+                self.send_response(200)
+                self.send_header('Content-Type', 'multipart/x-mixed-replace;boundary=boundarydonotcross')
+                self.end_headers()
+                last = None
+                try:
+                    while True:
+                        jpeg = s['jpeg']
+                        if jpeg is not None and jpeg is not last:
+                            last = jpeg
+                            self.wfile.write(b'--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n'
+                                             % len(jpeg) + jpeg + b'\r\n')
+                        time.sleep(.1)
+                except OSError:
+                    pass
+            else:
+                self.send_error(404)
+
+    threading.Thread(target=ws_loop, daemon=True).start()
+    video = ThreadingHTTPServer(('0.0.0.0', a.video_port), Video)
+    threading.Thread(target=video.serve_forever, daemon=True).start()
+    node.get_logger().info('rosbridge ws :%d, video :%d, %s, transform x %.3f y %.3f yaw %.1f deg' % (
+        a.port, a.video_port, 'EXECUTE (motors on)' if a.execute else 'dry runs only',
+        tf.x, tf.y, math.degrees(tf.yaw)))
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        with lock:
+            g = s['goal']
+        if g is not None:
+            subprocess.run([str(PROJECT / 'nano_drive.sh'), 'stop'], cwd=str(PROJECT), timeout=30)
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    import sys
+    sys.path[:0] = [str(HERE), str(PROJECT / 'src/jetbot_stereo')]
+    main()

@@ -1,0 +1,53 @@
+import math
+import struct
+
+import pytest
+
+import nano_patrol_bridge as b
+
+
+def test_transform_round_trip():
+    t = b.MapTransform(1., -2., 90.)
+    x, y, yaw = t.to_server(1., 0., 0.)
+    assert (x, y) == pytest.approx((1., -1.)) and yaw == pytest.approx(math.pi / 2)
+    assert t.to_nano(x, y, yaw) == pytest.approx((1., 0., 0.))
+    assert b.MapTransform.load('/nonexistent').to_server(.3, .4) == pytest.approx((.3, .4, 0.))
+
+
+def test_stop_reasons_map_to_goal_states():
+    assert b.stop_status('goal_reached', False) == ('SUCCEEDED', '')
+    assert b.stop_status('no_clear_way', False) == ('ABORTED', 'BLOCKED_NO_PATH')
+    assert b.stop_status('battery 10.6 V', False) == ('ABORTED', 'BATTERY_LOW')
+    assert b.stop_status('goal_reached', True) == ('ABORTED', 'DRY_RUN')      # motors were off
+
+
+def test_parse_drive_output():
+    assert b.parse_drive_line("08:03:41 stop {'reason': 'goal_reached', 'counts': {}}") == ('stop', 'goal_reached')
+    line = '08:03:39 left goal_turn | 앞: clear wall | 위치: -1.066 0.044 imu | 배터리: 11.84'
+    assert b.parse_drive_line(line) == ('pose', (-1.066, .044))
+    assert b.parse_drive_line('로그: Nano /tmp/x.jsonl') is None
+
+
+def test_bridge_status_and_align():
+    pose = dict(x_m=.1, y_m=.2, yaw_deg=0., std_m=.05, source='imu', since_marker_s=3.)
+    assert b.bridge_status(pose, .5) == {'navReady': True, 'localized': True, 'poseQuality': .05}
+    assert b.bridge_status(dict(pose, std_m=.4), 5.)['navReady'] is False
+    assert b.align_result('START', pose)[0] == 'SUCCEEDED'
+    assert b.align_result('START', dict(pose, since_marker_s=30.))[1] == 'MARKER_NOT_FOUND'
+    assert b.align_result('END', pose)[1] == 'UNSUPPORTED'
+
+
+def test_websocket_codec():
+    assert b.ws_accept_key('dGhlIHNhbXBsZSBub25jZQ==') == 's3pPLMBiTxaQ9kYGzzhZRbK+xOo='   # RFC 6455 example
+    payload = b'{"op":"subscribe"}'
+    mask = b'\x01\x02\x03\x04'
+    frame = struct.pack('!BB', 0x81, 0x80 | len(payload)) + mask + bytes(p ^ mask[i % 4] for i, p in enumerate(payload))
+    buf = [frame]
+
+    def read(n):
+        data, buf[0] = buf[0][:n], buf[0][n:]
+        return data
+    assert b.ws_read_frame(read) == (1, payload, True)
+    big = 'x' * 70000
+    assert b.ws_frame(big)[:2] == bytes([0x81, 127])
+    assert b.to_json_value({'data': b'\x00\xff', 'v': [1.5, float('nan')]}) == {'data': 'AP8=', 'v': [1.5, None]}

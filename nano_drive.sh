@@ -29,7 +29,7 @@ stop_robot() {
     echo '정지: 자율주행 종료, 모터 정지 명령 보냄.'
 }
 goal_args() {
-    if [[ "$1" =~ ^[0-9]+$ ]]; then echo "--goal-marker $1"; else echo "--patrol $1"; fi
+    if [[ "$1" =~ ^[0-9]+$ ]]; then echo "--goal-marker $1"; else echo "--patrol=$1"; fi
 }
 run_autonomy() {   # $1 dry|go, $2 goal, rest options
     local mode="$1" goal="${2:?목표를 주세요: 예) 24 또는 m24,m25}"; shift 2
