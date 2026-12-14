@@ -635,9 +635,13 @@ class GoalPlanner:
     MAX_TURN_S = .8               # one goal turn up to ~70 deg (was 0.35 s: six checks for a
                                   # half turn, 2026-12-11 07:26); the swept circle is checked first
 
-    def __init__(self, walls, marker=None, bounds=(-3.1, 1.5, -.6, 2.4), point=None):
+    def __init__(self, walls, marker=None, bounds=None, point=None):
         import cv2 as _cv2
         self.cv2 = _cv2
+        if bounds is None:        # the walls' box + 0.3 m (map2 room: about (-3.1, 1.5, -0.6, 2.4))
+            xs = [p[0] for w in walls for p in w]
+            ys = [p[1] for w in walls for p in w]
+            bounds = (min(xs) - .3, max(xs) + .3, min(ys) - .3, max(ys) + .3)
         self.x0, self.x1, self.y0, self.y1 = bounds
         self.nx = int((self.x1 - self.x0) / self.GRID_M)
         self.ny = int((self.y1 - self.y0) / self.GRID_M)

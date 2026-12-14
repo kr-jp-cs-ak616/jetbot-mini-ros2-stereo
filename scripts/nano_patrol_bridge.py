@@ -190,7 +190,7 @@ def main():
     ap.add_argument('--transform', default=str(PROJECT / 'config/server_map_transform.json'),
                     help='nano map -> server map: {"x", "y", "yaw_deg"} (missing file: identity)')
     ap.add_argument('--image-topic', default='/stereo/left/image_raw/compressed')
-    ap.add_argument('--map-yaml', default=str(PROJECT / 'maps/map2-room-reference-20261118/map2_room.yaml'),
+    ap.add_argument('--map-yaml', default=str(PROJECT / 'maps/old_map-20261214/old_map.yaml'),
                     help='nano map sent as /inspection/map every 5 s (the server draws it); "" = none')
     a = ap.parse_args()
 
