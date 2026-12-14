@@ -24,10 +24,14 @@ WALLS = [   # plan m
 OBSTACLES = {   # plan m, closed outlines that may move
     'nargo_parking': [(1.0, 3.7), (1.7, 3.7), (1.7, 2.7), (1.0, 2.7)],     # 나르고 정차 구역 700 x 1000
 }
-MARKERS = {     # id: plan x, y (marker centre on the wall), normal yaw (deg, plan)
-    # recommended spots (2026-12-14), to be replaced by the measured ones once placed
-    26: (0., 1.0, 0.), 27: (2.5, 4.1, -90.), 28: (4.9, 2.5, 180.), 29: (3.7, .7, 90.),
-    30: (1.2, 0., 90.), 31: (.3, 3.0, 0.),
+MARKERS = {     # id: plan x, y (marker centre on the wall), normal yaw (deg, plan), centre height (m)
+    # owner's tape measurements 2026-12-14, 150 mm markers; "left/right" as seen facing the wall,
+    # measured from that end of the wall to the marker's centre or near edge (+75 mm)
+    26: (0., 1.8 - .498, 0., .148),               # west wall, 498 from the cabinet corner to the centre
+    27: (4.9 - 1.795, 4.1, -90., .052 + .075),     # north wall, 1795 from the east corner to the centre
+    28: (4.9, 4.1 - 1.213 - .075, 180., .040 + .075),  # east wall, 1213 from the north corner to its edge
+    29: (2.5 + .843 + .075, .7, 90., .036 + .075),  # notch wall, 843 from the inner corner to its edge
+    30: (1.256 + .075, 0., 90., .034 + .075),      # south wall, 1256 from the west corner to its edge
 }
 
 
@@ -42,7 +46,7 @@ def room(skip=()):
         if name not in skip:
             walls += [[to_map(a), to_map(b)] for a, b in zip(poly, poly[1:] + poly[:1])]
     markers = {str(k): dict(x_m=to_map(v[:2])[0], y_m=to_map(v[:2])[1], normal_yaw_deg=v[2] + PLAN_TO_MAP[2],
-                            plan_xy=list(v[:2])) for k, v in MARKERS.items()}
+                            z_m=round(v[3], 3), plan_xy=[round(v[0], 3), round(v[1], 3)]) for k, v in MARKERS.items()}
     xs = [p[0] for w in walls for p in w]
     ys = [p[1] for w in walls for p in w]
     return dict(frame_id='map', source='walls_from_plan.py (floor plan 2026-12-14 on old_map.pgm)',
