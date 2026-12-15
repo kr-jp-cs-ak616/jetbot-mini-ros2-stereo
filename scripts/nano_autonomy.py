@@ -460,8 +460,8 @@ class HintPose:
     (map_pose stops calling this).
     """
 
-    def __init__(self, hint, budget_m=HINT_BUDGET_M):
-        self.hint, self.budget = tuple(hint), budget_m
+    def __init__(self, hint, budget_m=HINT_BUDGET_M, std_m=HINT_STD_M):
+        self.hint, self.budget, self.std0 = tuple(hint), budget_m, std_m
         self.anchor = self.last = None
         self.travel = 0.
 
@@ -482,7 +482,7 @@ class HintPose:
                    source='hint', hint_travel_m=round(self.travel, 3))
         if self.travel > self.budget:
             return dict(out, std_m=SPENT_STD_M, source='hint_spent')
-        return dict(out, std_m=round(HINT_STD_M + HINT_STD_PER_M * self.travel, 3))
+        return dict(out, std_m=round(self.std0 + HINT_STD_PER_M * self.travel, 3))
 
 
 LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2.2, 55., 15., .3   # localizer reads to 2.3 m since 2026-12-11 (was 1.8: marker 25 at 1.85-2.0 m never read)
@@ -1798,6 +1798,9 @@ def main():
                         help="'x,y,yaw_deg' where the robot was put by hand: stands in for a marker fix from "
                              "before the run (std %.1f m + %.1f/m, at most %.1f m driven) until a new fix"
                              % (HINT_STD_M, HINT_STD_PER_M, HINT_BUDGET_M))
+    parser.add_argument('--hint-std', type=float, default=HINT_STD_M,
+                        help='std (m) of the --pose-hint at the start: the map check keeps 2 std off the walls '
+                             '(0.2 left no heading free in the 1.5 m home room)')
     parser.add_argument('--hint-budget', type=float, default=HINT_BUDGET_M,
                         help='m driven on --pose-hint before it is spent (a room without markers: its size)')
     parser.add_argument('--skip-stereo-check', action='store_true',
@@ -1859,7 +1862,7 @@ def main():
     goals = parse_goals(args.patrol, markers) if args.patrol else (
         [('marker', args.goal_marker)] if args.goal_marker is not None else [])
     patrol = dict(index=0, laps=0, since=None, snapshot=None)
-    hint_pose = HintPose(args.pose_hint, args.hint_budget) if args.pose_hint else None
+    hint_pose = HintPose(args.pose_hint, args.hint_budget, args.hint_std) if args.pose_hint else None
     hint_look = {}
     photo_dir = args.log.parent / ('patrol-' + args.log.stem.split('-', 1)[-1])
 

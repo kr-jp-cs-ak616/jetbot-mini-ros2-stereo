@@ -26,7 +26,7 @@ source "$project/scripts/nano_env.sh"
 nano_map="${NANO_MAP:-$([[ "$NANO_IP" == 192.168.35.* ]] && echo home || echo school)}"
 home_start="${NANO_HOME_START:-0.30,0.75,0}"
 map_args() {
-    [[ "$nano_map" == home ]] && echo "--room /config/nano_autonomy/home_room_walls.json --pose-hint=$home_start --hint-budget 6"
+    [[ "$nano_map" == home ]] && echo "--room /config/nano_autonomy/home_room_walls.json --pose-hint=$home_start --hint-budget 6 --hint-std ${NANO_HOME_STD:-0.05}"
     return 0
 }
 
