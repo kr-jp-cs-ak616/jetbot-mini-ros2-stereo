@@ -1062,3 +1062,33 @@ def test_point_goal_with_an_arrival_heading_turns_to_it_on_the_spot():
     assert g.advise((.5, .2, math.radians(85.)))[0] == 'done'
     g.set_goal(point=(.5, .2))                       # no heading: done on arrival
     assert g.advise((.5, .2, 0.))[0] == 'done'
+
+
+def test_heading_hold_turns_back_when_a_forward_pulse_drifts():
+    h = m.HeadingHold()
+    assert h.command('forward') == 'forward'
+    for _ in range(10):                    # drifting right at 40 deg/s for 0.1 s: -4 deg
+        h.feed(.01, -40.)
+    assert h.command('forward') == 'left'
+    h.feed(.05, 50.)                       # the tick turned it back to -1.5 deg
+    assert h.command('forward') == 'left'
+    h.feed(.02, 50.)                       # -0.5: within HOLD_STOP_DEG
+    assert h.command('forward') == 'forward'
+    assert h.ticks == 2
+    for _ in range(4):
+        h.feed(.01, 100.)                  # +3.5 deg: correct to the right
+    assert h.command('forward') == 'right'
+    assert h.command('left') == 'left'     # other commands pass through, correction dropped
+    h.start()
+    assert h.command('forward') == 'forward' and h.yaw == 0.
+
+
+def test_heading_hold_ticks_are_no_side_snag():
+    c = m.ContactMonitor()
+    up = (0., 0., 9.8)
+    for i in range(20):
+        c.feed(i * .01, up, (0., 0., 0.))
+    c.start('forward', .2)
+    c.hold_turn_t = 1.
+    fired = [c.feed(1. + i * .01, up, (0., 0., math.radians(80.))) for i in range(20)]
+    assert not any(fired)

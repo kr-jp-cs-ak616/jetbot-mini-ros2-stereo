@@ -968,6 +968,8 @@ class ContactMonitor:
         self.command, self.since, self.fired = 'stop', -math.inf, False
         self.turned, self.turn_time, self.over_since, self.last_t = 0., 0., None, None
         self.peak = dict(bump_ms2=0., rate_dps=0.)
+        self.rate = None               # last yaw rate (deg/s, ccw +), for HeadingHold
+        self.hold_turn_t = -math.inf   # last heading-hold correction tick: its yaw is no snag
 
     def start(self, command, now):
         """A new pulse (or 'stop')."""
@@ -982,6 +984,7 @@ class ContactMonitor:
         if self.up is None:
             return None
         rate = math.degrees(sum(g * u for g, u in zip(gyro, self.up)))   # yaw rate, ccw +
+        self.rate = rate
         along = sum(a * u for a, u in zip(accel, self.up))
         horizontal = tuple(a - along * u for a, u in zip(accel, self.up))
         if self.lp is None:
@@ -995,7 +998,7 @@ class ContactMonitor:
         if self.command in ('forward', 'reverse'):
             if jump > self.bump_ms2:
                 return self._fire('bump')
-            if abs(rate) > CONTACT_FORWARD_YAW_DPS:
+            if abs(rate) > CONTACT_FORWARD_YAW_DPS and now - self.hold_turn_t > HOLD_SNAG_IGNORE_S:
                 self.over_since = now if self.over_since is None else self.over_since
                 if now - self.over_since >= CONTACT_SUSTAIN_S:
                     return self._fire('snag')
@@ -1012,6 +1015,48 @@ class ContactMonitor:
     def _fire(self, kind):
         self.fired = True
         return kind
+
+
+HOLD_START_DEG = 3.     # forward pulse off its starting heading by this much: correct
+HOLD_STOP_DEG = 1.      # ... until within this (in-place turn ticks overshoot ~1-2 deg)
+HOLD_SNAG_IGNORE_S = .3 # yaw from a correction tick is not a side snag
+
+
+class HeadingHold:
+    """IMU heading hold for forward pulses. Pure logic: feed the gyro yaw rate, ask what to
+    send. The driver clamps every wheel to min_pwm 100, so a forward twist with a small
+    angular part drives both wheels at 100: steering while driving is impossible. Instead,
+    when the heading drifts HOLD_START_DEG off the pulse's start, the forward command is
+    swapped for in-place turn ticks (~4 deg per 50 ms) until within HOLD_STOP_DEG.
+    (2026-12-15 afternoon, new battery: forward pulses yawed ~40 deg/m to the right.)"""
+
+    def __init__(self):
+        self.start()
+        self.total_ticks = 0
+
+    def start(self):
+        self.yaw, self.correcting, self.ticks, self.peak = 0., None, 0, 0.
+
+    def feed(self, dt, rate_dps):
+        if rate_dps is not None:
+            self.yaw += rate_dps * dt
+            self.peak = max(self.peak, abs(self.yaw))
+
+    def command(self, base):
+        """The command to send instead of base ('forward' may become 'left' / 'right')."""
+        if base != 'forward':
+            self.correcting = None
+            return base
+        err = -self.yaw                       # turn left (ccw +) when yawed right
+        if self.correcting == 'left' and err <= HOLD_STOP_DEG or \
+                self.correcting == 'right' and err >= -HOLD_STOP_DEG:
+            self.correcting = None
+        if self.correcting is None and abs(err) > HOLD_START_DEG:
+            self.correcting = 'left' if err > 0 else 'right'
+        if self.correcting:
+            self.ticks += 1
+            self.total_ticks += 1
+        return self.correcting or 'forward'
 
 
 def after_contact(pose_report, now, contact_time):
@@ -1359,6 +1404,7 @@ def main():
     parser.add_argument('--contact-bump', type=float, default=CONTACT_BUMP_MS2,
                         help='m/s^2 horizontal acceleration jump taken as a hit (IMU contact check)')
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
+    parser.add_argument('--no-heading-hold', action='store_true', help='forward pulses without IMU heading hold')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
     parser.add_argument('--wall-scale', type=float, default=1., help='image scale for the wall model')
@@ -1573,11 +1619,15 @@ def main():
             policy.on_status(report, monotonic())
 
     contact = ContactMonitor(bump_ms2=args.contact_bump)
+    hold = HeadingHold()
 
     def on_imu(message):
         a, g = message.linear_acceleration, message.angular_velocity
         now = monotonic()
+        last = contact.last_t
         kind = contact.feed(now, (a.x, a.y, a.z), (g.x, g.y, g.z))
+        if last is not None:
+            hold.feed(min(max(now - last, 0.), .1), contact.rate)
         if kind is None:
             return
         pose = s['pose'] or {}
@@ -1796,14 +1846,18 @@ def main():
                     rclpy.spin_once(node, timeout_sec=0.)
             with policy_lock:
                 command, reason = policy.step(monotonic())
+            def pulse_record():
+                extra = dict(hold_ticks=hold.ticks, hold_peak_deg=round(hold.peak, 1),
+                             hold_end_deg=round(hold.yaw, 1)) if contact.command == 'forward' else {}
+                record('pulse_imu', command=contact.command, s=round(monotonic() - contact.since, 2),
+                       **dict(dict((k, round(v, 2)) for k, v in contact.peak.items()), **extra))
             if command != 'stop' and reason not in ('pulse', 'continued'):
                 if contact.command != 'stop':
-                    record('pulse_imu', command=contact.command, s=round(monotonic() - contact.since, 2),
-                           **dict((k, round(v, 2)) for k, v in contact.peak.items()))
+                    pulse_record()
                 contact.start(command, monotonic())
+                hold.start()
             elif command == 'stop' and contact.command != 'stop':
-                record('pulse_imu', command=contact.command, s=round(monotonic() - contact.since, 2),
-                       **dict((k, round(v, 2)) for k, v in contact.peak.items()))
+                pulse_record()
                 contact.start('stop', monotonic())
             if command != 'stop' and reason not in ('pulse', 'continued'):
                 s['pulses'].append((monotonic(), command, max(0., policy.until - monotonic())))
@@ -1813,7 +1867,10 @@ def main():
                 s['pulses'][-1] = (start, kind, max(0., policy.until - start))
             if args.execute:
                 twist = Twist()
-                twist.linear.x, twist.angular.z = twist_values(command)
+                sent = command if args.no_heading_hold else hold.command(command)
+                if sent != command:
+                    contact.hold_turn_t = monotonic()
+                twist.linear.x, twist.angular.z = twist_values(sent)
                 cmd_pub.publish(twist)
             if (command, reason) != s['decision'] and reason not in ('pulse', 'waiting_for_view'):
                 result = s.get('result') or {}
