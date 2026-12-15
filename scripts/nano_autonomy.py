@@ -2034,6 +2034,12 @@ def main():
                     advice = detour
                 else:
                     advice = ('wait', meet)
+        if advice[0] == 'done' and (advice[1] or 0.) > planner.REACHED_M:
+            # At the reachable cell nearest the goal, not at the goal: the marks closed the way.
+            # This was counted as reached (2026-12-16 home run: 'done' 2.16 m short, 4 laps
+            # 'reached' on the spot). Turn and look again; the turn limits end the run.
+            record('goal_unreachable', miss_m=advice[1], x_m=round(pose[0], 3), y_m=round(pose[1], 3))
+            advice = ('turn', 'left', .3)
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
