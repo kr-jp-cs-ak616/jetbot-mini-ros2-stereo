@@ -191,3 +191,10 @@ def test_far_fix_starts_less_trusted():
     assert t.std() == pytest.approx(.03)
     t.fix(25, dict(x=1., y=1., yaw=0., range_m=2.), now=2.)
     assert t.std() == pytest.approx(.06)
+
+
+def test_seed_starts_odometry_only_without_a_fix():
+    t = m.PoseTracker({})
+    assert t.seed(.3, .75, 0., 10.) and t.report(11.)['source'] == 'seed'
+    t.fix(26, dict(x=1., y=1., yaw=0.), 12.)
+    assert not t.seed(0., 0., 0., 13.) and t.report(13.)['x_m'] == 1.

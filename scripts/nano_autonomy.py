@@ -1796,6 +1796,8 @@ def main():
                         help="'x,y,yaw_deg' where the robot was put by hand: stands in for a marker fix from "
                              "before the run (std %.1f m + %.1f/m, at most %.1f m driven) until a new fix"
                              % (HINT_STD_M, HINT_STD_PER_M, HINT_BUDGET_M))
+    parser.add_argument('--hint-budget', type=float, default=HINT_BUDGET_M,
+                        help='m driven on --pose-hint before it is spent (a room without markers: its size)')
     parser.add_argument('--skip-stereo-check', action='store_true',
                         help='drive although the startup stereo row alignment check fails')
     parser.add_argument('--continuous', action='store_true',
@@ -1855,7 +1857,7 @@ def main():
     goals = parse_goals(args.patrol, markers) if args.patrol else (
         [('marker', args.goal_marker)] if args.goal_marker is not None else [])
     patrol = dict(index=0, laps=0, since=None, snapshot=None)
-    hint_pose = HintPose(args.pose_hint) if args.pose_hint else None
+    hint_pose = HintPose(args.pose_hint, args.hint_budget) if args.pose_hint else None
     hint_look = {}
     photo_dir = args.log.parent / ('patrol-' + args.log.stem.split('-', 1)[-1])
 

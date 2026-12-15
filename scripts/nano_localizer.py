@@ -268,6 +268,16 @@ class PoseTracker:
         self.motion_seconds[self.motion] = self.motion_seconds.get(self.motion, 0.) + dt
         self.source = 'imu' if imu else 'motor'
 
+    def seed(self, x, y, yaw, now):
+        """A start pose for a room without markers (nano_drive.sh home map): only when no fix
+        exists, so it never replaces a marker fix. nano_autonomy's --pose-hint then sets
+        the real start; this just starts the odometry."""
+        if self.pose is not None:
+            return False
+        self.fix('seed', dict(x=x, y=y, yaw=yaw), now)
+        self.source = 'seed'
+        return True
+
     def fix(self, marker_id, fix, now):
         self.pose = (fix['x'], fix['y'], fix['yaw'])
         self.marker_id, self.fix_time, self.moving_time, self.source = marker_id, now, 0., 'marker'
@@ -507,6 +517,17 @@ def main():
         node.create_subscription(CompressedImage, '/stereo/left/image_raw/compressed', on_image,
                                  qos_profile_sensor_data)
     node.create_subscription(String, '/jetbot/status', on_status, 10)
+
+    def on_seed(message):
+        try:
+            d = json.loads(message.data)
+            seeded = tracker.seed(float(d['x_m']), float(d['y_m']), math.radians(float(d.get('yaw_deg', 0.))),
+                                  monotonic())
+        except (ValueError, KeyError, TypeError):
+            return
+        record('seed_pose', applied=seeded, **{k: d.get(k) for k in ('x_m', 'y_m', 'yaw_deg')})
+
+    node.create_subscription(String, '/nano/seed_pose', on_seed, 10)
     if not args.no_imu:
         node.create_subscription(Imu, '/nano/imu', on_imu, qos_profile_sensor_data)
     node.create_timer(1. / args.rate, publish)

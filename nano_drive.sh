@@ -19,6 +19,16 @@ project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ssh_options=(-o "ControlPath=$control" -o ConnectTimeout=10)
 container=jetbot-mini-ros2
 ros='source /opt/ros/humble/setup.bash; export ROS_DOMAIN_ID=16'
+# Map: school old_map (room_walls.json, markers) or the home room (home_room_walls.json,
+# 3 m x 1.5 m, no markers: the robot starts at NANO_HOME_START x,y,heading). NANO_MAP=home|school;
+# by default home when the laptop is on the home Wi-Fi.
+source "$project/scripts/nano_env.sh"
+nano_map="${NANO_MAP:-$([[ "$NANO_IP" == 192.168.35.* ]] && echo home || echo school)}"
+home_start="${NANO_HOME_START:-0.30,0.75,0}"
+map_args() {
+    [[ "$nano_map" == home ]] && echo "--room /config/nano_autonomy/home_room_walls.json --pose-hint=$home_start --hint-budget 6"
+    return 0
+}
 
 nano() { ssh "${ssh_options[@]}" "$target" "$@"; }
 in_container() { nano "docker exec $container bash -c '$1'"; }
@@ -43,6 +53,15 @@ start_laptop_check() {   # image half of the checks on this laptop (scripts/lapt
     echo '노트북 장애물 판독 시작 (로그: captures/laptop_check.log)'
     sleep 3
 }
+seed_home_pose() {   # home map: start the localizer's odometry (it has no marker to fix on)
+    [[ "$nano_map" == home ]] || return 0
+    local x y h
+    IFS=, read -r x y h <<< "$home_start"
+    (set +u; source /opt/ros/jazzy/setup.bash; export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+     timeout 15 ros2 topic pub --once -w 1 /nano/seed_pose std_msgs/msg/String \
+         "{data: '{\"x_m\": $x, \"y_m\": $y, \"yaw_deg\": ${h:-0}}'}" >/dev/null) \
+        || echo '경고: 시작 위치를 localizer에 보내지 못했습니다' >&2
+}
 run_autonomy() {   # $1 dry|go, $2 goal, rest options
     local mode="$1" goal="${2:?목표를 주세요: 예) 24 또는 m24,m25}"; shift 2
     local log="/tmp/jetbot-home/nano_autonomy_logs/autonomy-$mode-$(date +%Y%m%d-%H%M%S).jsonl"
@@ -51,9 +70,11 @@ run_autonomy() {   # $1 dry|go, $2 goal, rest options
     # NANO_GO_OPTS= (empty) for stop-and-go
     [[ "$mode" == go ]] && extra=(--execute --duration 300 ${NANO_GO_OPTS---continuous})
     start_laptop_check
+    seed_home_pose
     trap 'echo; stop_robot; exit 130' INT TERM
     echo "로그: Nano $log"
-    nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") ${extra[*]} $* --log $log" \
+    if [[ "$nano_map" == home ]]; then echo "지도: 집 (3m x 1.5m), 시작 위치 $home_start"; else echo '지도: 학교 old_map'; fi
+    nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") $(map_args) ${extra[*]} $* --log $log" \
         2> >(grep -v 'sequence size' >&2) | python3 -u -c '
 import json, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_IGN)     # Ctrl+C is for the robot, not this printer

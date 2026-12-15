@@ -1,0 +1,14 @@
+{
+ "frame_id": "map",
+ "source": "home room, 3 m x 1.5 m rectangle (owner's estimate, 2026-12-16); origin = bottom-left corner, +x along the long side. No markers: start with --pose-hint",
+ "walls": [
+  [[0.0, 0.0], [3.0, 0.0]],
+  [[3.0, 0.0], [3.0, 1.5]],
+  [[3.0, 1.5], [0.0, 1.5]],
+  [[0.0, 1.5], [0.0, 0.0]]
+ ],
+ "markers": {},
+ "survey_regions": [[0.0, 3.0, 0.0, 1.5]],
+ "obstacles": {},
+ "movable": []
+}
