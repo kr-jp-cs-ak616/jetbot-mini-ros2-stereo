@@ -79,3 +79,9 @@ def test_remaining_route_from_the_peer_on_and_empty_at_its_end():
     rest = b.remaining_route(route, (1., .05))
     assert rest[0] == [1.0, 0.0] and rest[-1] == [2.0, 0.0] and len(rest) == 11
     assert b.remaining_route(route, (1.9, 0.)) == []
+
+
+def test_remaining_route_fills_in_long_theta_star_legs():
+    rest = b.remaining_route([(0., 0.), (2., 0.), (2., 1.)], (0.5, 0.1))
+    assert rest[0] == [0.5, 0.0] and rest[-1] == [2.0, 1.0]
+    assert all(math.hypot(q[0] - p[0], q[1] - p[1]) <= .11 for p, q in zip(rest, rest[1:]))

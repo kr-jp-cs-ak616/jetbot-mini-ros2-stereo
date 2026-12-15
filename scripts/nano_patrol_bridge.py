@@ -246,13 +246,19 @@ def remaining_route(route, pose):
         return []
     if math.hypot(route[-1][0] - pose[0], route[-1][1] - pose[1]) <= PEER_ROUTE_DONE_M:
         return []
-    i = min(range(len(route)), key=lambda k: math.hypot(route[k][0] - pose[0], route[k][1] - pose[1]))
-    out = [route[i]]
-    for q in route[i + 1:]:
-        if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) >= PEER_ROUTE_STEP_M:
+    # Theta* (the TurtleBot's planner) gives few vertices joined by long straight legs:
+    # fill the legs in at PEER_ROUTE_STEP_M first, then cut at the point nearest pose.
+    dense = [tuple(route[0])]
+    for a, b in zip(route, route[1:]):
+        n = max(1, int(math.hypot(b[0] - a[0], b[1] - a[1]) / PEER_ROUTE_STEP_M))
+        dense += [(a[0] + (b[0] - a[0]) * k / n, a[1] + (b[1] - a[1]) * k / n) for k in range(1, n + 1)]
+    i = min(range(len(dense)), key=lambda k: math.hypot(dense[k][0] - pose[0], dense[k][1] - pose[1]))
+    out = [dense[i]]
+    for q in dense[i + 1:]:
+        if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) >= PEER_ROUTE_STEP_M - 1e-9:
             out.append(q)
-    if out[-1] != route[-1]:
-        out.append(route[-1])
+    if out[-1] != dense[-1]:
+        out.append(dense[-1])
     return [[round(x, 3), round(y, 3)] for x, y in out]
 
 
