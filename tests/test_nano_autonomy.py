@@ -1180,3 +1180,22 @@ def test_policy_stands_while_yielding():
     p.on_status(OK, .2); p.on_image(.2)
     assert p.step(.2) == ('stop', 'yield') and p.counts['yield'] == 1
     assert p.step(.3) == ('stop', 'waiting_for_view')
+
+
+def test_marks_expire_and_a_swipe_patch_sits_on_its_side():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        g.block_ahead((.6, .6, 0.), distance_m=.2, width_m=.16, right_m=.1)   # facing +x: right is -y
+        ys = [g.y0 + (r + .5) * g.GRID_M for r, _ in zip(*np.nonzero(g.extra))]
+        assert max(ys) < .6 and min(ys) < .45
+        assert not g.expire_marks(now=m.monotonic())
+        assert g.expire_marks(now=m.monotonic() + m.MARK_KEEP_S + 1) and not g.extra.any()
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def test_wall_marks_keep_near_floor_line_points_only():
+    pts = np.array([[.05, .3], [.1, .32], [.9, .3], [0., 1.5]])
+    assert m.wall_marks(pts, 0., .5) == [(.04, .3), (.1, .32)]
+    assert m.wall_marks(np.zeros((0, 2)), 0., .5) == []

@@ -71,7 +71,13 @@ def route_conflict(route, peer_robots, peer_route, look_m=YIELD_LOOK_M, gap_m=YI
 MARK_GRID_M = .02           # obstacle points the planner marks: this grid,
 MARK_BEYOND_M = .3          # ... out to the check distance + this,
 MARK_HALF_WIDTH_M = .35     # ... this far to each side of the centreline
-MARK_MAX_STD_M = .1         # ... and only on a pose this good (a mark off by more misleads)
+MARK_MAX_STD_M = .15        # ... and only on a pose this good (a mark off by more misleads; was
+                            # 0.1: 2026-12-15 06:57:21 the box was seen at std 0.12, not marked, hit)
+MARK_KEEP_S = 600.          # marks outlive the goal this long (06:57: the box marked at 06:20 was
+                            # forgotten at the next goal and hit again)
+SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
+                            # something with a front corner (06:57:31, 11.5 deg, no bump; normal
+                            # pulses peak at 5.4 deg)
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
 SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
@@ -255,6 +261,16 @@ def floor_points(walls, projection, rectification, height_m, pitch_deg, step_px=
         foot = rays[ok] * (height_m / rays[ok, 1:2])
         out.append(foot[:, [0, 2]])
     return np.vstack(out) if out else np.zeros((0, 2))
+
+
+def wall_marks(points, lens_offset_m, check_distance_m):
+    """Wall floor-line points near ahead as obstacle marks (right +, forward), MARK_GRID_M grid."""
+    if not len(points):
+        return []
+    lateral, depth = points[:, 0] - lens_offset_m, points[:, 1]
+    near = (depth <= check_distance_m + MARK_BEYOND_M) & (np.abs(lateral) <= MARK_HALF_WIDTH_M)
+    cells = np.unique(np.round(np.stack([lateral[near], depth[near]], 1) / MARK_GRID_M).astype(int), axis=0)
+    return [(round(float(a) * MARK_GRID_M, 3), round(float(b) * MARK_GRID_M, 3)) for a, b in cells]
 
 
 def wall_corridor(points, lens_offset_m, check_distance_m, half_width_m=WALL_CORRIDOR_HALF_WIDTH_M):
@@ -763,6 +779,7 @@ class GoalPlanner:
         for e in free_wall_ends(walls):
             _cv2.circle(self.ends, self.cell(*e)[::-1], r, 255, -1)
         self.extra = np.zeros_like(self.walls)
+        self.extra_t = np.zeros(self.walls.shape, np.float64)   # monotonic time each mark was set
         self.peer = np.zeros_like(self.walls)     # another robot and its lidar (set_peer)
         self.peer_key = None
         self._inflate()
@@ -803,13 +820,16 @@ class GoalPlanner:
         self.wall_dist_m = self.cv2.distanceTransform((obstacles == 0).astype(np.uint8),
                                                       self.cv2.DIST_L2, 5) * self.GRID_M
 
-    def block_ahead(self, pose, distance_m=.3, width_m=.2):
-        """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one)."""
+    def block_ahead(self, pose, distance_m=.3, width_m=.2, right_m=0.):
+        """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one);
+        right_m shifts the patch to the right of the heading (- left)."""
         x, y, yaw = pose
         c, s_ = math.cos(yaw), math.sin(yaw)
+        now = monotonic()
         for along in np.arange(distance_m - .05, distance_m + .051, self.GRID_M):
-            for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M):
-                self.extra[self.cell(x + along * c - side * s_, y + along * s_ + side * c)] = 255
+            for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M) - right_m:
+                cell = self.cell(x + along * c - side * s_, y + along * s_ + side * c)
+                self.extra[cell], self.extra_t[cell] = 255, now
         self._inflate()
 
     def mark_seen(self, pose, points):
@@ -820,6 +840,7 @@ class GoalPlanner:
         new = 0
         for lat, fwd in points:
             cell = self.cell(x + fwd * c + lat * s_, y + fwd * s_ - lat * c)
+            self.extra_t[cell] = monotonic()
             if not self.extra[cell]:
                 self.extra[cell] = 255
                 new += 1
@@ -853,6 +874,16 @@ class GoalPlanner:
         rows, cols = np.nonzero(self.extra)
         return [(round(self.x0 + (c + .5) * self.GRID_M, 3), round(self.y0 + (r + .5) * self.GRID_M, 3))
                 for r, c in list(zip(rows, cols))[::step]]
+
+    def expire_marks(self, keep_s=MARK_KEEP_S, now=None):
+        """Forget marks older than keep_s. True if any went."""
+        now = monotonic() if now is None else now
+        old = (self.extra > 0) & (now - self.extra_t > keep_s)
+        if old.any():
+            self.extra[old] = 0
+            self._inflate()
+            return True
+        return False
 
     def clear_marks(self):
         """Forget every camera mark (new goal, or the marks shut the goal off)."""
@@ -1650,7 +1681,10 @@ def main():
             if patrol['laps'] >= args.laps:
                 return True
         planner.set_goal(**goal_target())
-        planner.clear_marks()
+        # Marks stay (MARK_KEEP_S) for the next goals; drop them only if they close it off.
+        if pose is not None and planner.extra.any() and planner.plan(axle_pose(pose)[:2])[1] > planner.REACHED_M:
+            planner.clear_marks()
+            record('avoid_cleared', miss_m=None, why='next_goal')
         blocked_spots.clear()
         return False
 
@@ -1720,11 +1754,16 @@ def main():
             if planner.set_peer(robots, [tuple(q) for q in (peer or {}).get('pts', ())], keep_clear=axle[:2]) and moved:
                 record('peer_update', robots=[[r.get('x'), r.get('y')] for r in robots],
                        points=len((peer or {}).get('pts', [])))
+        if planner.expire_marks():
+            record('avoid_expired')
         hit = s.pop('contact_mark', None)
         if hit is not None and not args.no_avoid:
             # Bumped into something driving forward (a plain box stereo could not range,
-            # 2026-12-15 06:03): it is right in front of where the bump happened.
-            planner.block_ahead(axle_pose(hit), distance_m=ROBOT_RADIUS_M + .06, width_m=.26)
+            # 2026-12-15 06:03): it is right in front of where the bump happened; a swipe
+            # (yawed off by a front corner) leaves it ahead on that side.
+            side = hit[3] if len(hit) > 3 else 0.
+            planner.block_ahead(axle_pose(hit[:3]), distance_m=ROBOT_RADIUS_M + .06,
+                                width_m=.26 if not side else .16, right_m=.1 * side)
             record('avoid_contact_marked', pose=[round(v, 3) for v in hit])
             advice = planner.advise(axle)
         else:
@@ -1860,6 +1899,11 @@ def main():
         kind = contact.feed(now, (a.x, a.y, a.z), (g.x, g.y, g.z))
         if last is not None:
             hold.feed(min(max(now - last, 0.), .1), contact.rate)
+        side = 0.
+        if (kind is None and contact.command == 'forward' and not contact.fired
+                and not args.no_heading_hold and abs(hold.yaw) > SWIPE_DEG):
+            kind = contact._fire('swipe')
+            side = 1. if hold.yaw > 0 else -1.      # nose pushed left (ccw +): the thing is on the right
         if kind is None:
             return
         pose = s['pose'] or {}
@@ -1872,8 +1916,8 @@ def main():
             stopped = policy.on_contact(kind, now)
         if stopped:
             s['contact_time'] = now
-        if kind in ('bump', 'snag') and contact.command == 'forward' and 'x_m' in pose:
-            s['contact_mark'] = (pose['x_m'], pose['y_m'], math.radians(pose['yaw_deg']))
+        if kind in ('bump', 'snag', 'swipe') and contact.command == 'forward' and 'x_m' in pose:
+            s['contact_mark'] = (pose['x_m'], pose['y_m'], math.radians(pose['yaw_deg']), side)
             if args.execute:
                 cmd_pub.publish(Twist())
 
@@ -1935,8 +1979,8 @@ def main():
             walls = []
             s['wall_error'] = str(error)
         t_wall = monotonic()
-        wall = wall_corridor(floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch),
-                             offset, args.check_distance)
+        wall_pts = floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch)
+        wall = wall_corridor(wall_pts, offset, args.check_distance)
         std_limit = pose_std_limit(pose_now, planner.goal if planner is not None else None, s['walls'])
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age, std_limit)
         if stereo['state'] != 'clear' and not args.no_floor_end:
@@ -1950,9 +1994,15 @@ def main():
                     wall = dict(wall, state='unknown')   # a seen floor line beyond does not clear it
         result = combine(stereo, wall, room)
         if planner is not None:
+            seen = stereo.get('obstacle_xz') if result['source'] == 'stereo' else None
+            if result['source'] == 'wall' and result['state'] == 'blocked':
+                # A floor line close ahead that the map does not have: a box's foot (06:57:21).
+                ahead = room.get('clearance_m') if room.get('clearance_m') is not None else MAP_MAX_RANGE_M
+                if wall['clearance_m'] is not None and wall['clearance_m'] < ahead - FLOOR_END_MAP_MARGIN_M:
+                    seen = wall_marks(wall_pts, offset, args.check_distance) or None
             result['goal'] = goal_advice(pose_now, pose_age, result['state'],
                                          result['state'] == 'blocked' and result['source'] in ('stereo', 'wall'),
-                                         stereo.get('obstacle_xz') if result['source'] == 'stereo' else None)
+                                         seen)
             result = path_forward(result, result['goal'], args.forward_pulse * policy.forward_speed)
             if patrol['snapshot']:
                 # Photo at the waypoint: the hook for later checks (fire, extinguisher).
