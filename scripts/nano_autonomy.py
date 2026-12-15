@@ -43,7 +43,8 @@ except ImportError:
     from jetbot_stereo import boundary_walls as bw  # noqa: E402
 
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
-UNREACHABLE_LOOKS = 25         # 'goal unreachable' turns (~0.3 s each, ~1.5 full turns) before giving up the goal
+BLOCKED_SPOT_GAP_S = .8       # camera-blocked 'forward' advice counts once per this (3 -> block_ahead)
+UNREACHABLE_LOOK_S = 10.       # s of turning to look while the goal is unreachable before giving it up
 PEER_FRESH_S = 3.           # peer robot data (/nano/peer_json) older than this is dropped
 PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each costs a replan)
 YIELD_LOOK_M = 1.           # our next this much of route ...
@@ -2039,18 +2040,19 @@ def main():
             # At the reachable cell nearest the goal, not at the goal: the marks closed the way.
             # This was counted as reached (2026-12-16 home run: 'done' 2.16 m short, 4 laps
             # 'reached' on the spot). Turn and look again; the turn limits end the run.
-            patrol['unreachable'] = patrol.get('unreachable', 0) + 1
-            if patrol['unreachable'] == 1 or patrol['unreachable'] % 10 == 0:
-                record('goal_unreachable', miss_m=advice[1], x_m=round(pose[0], 3), y_m=round(pose[1], 3),
-                       times=patrol['unreachable'])
-            if patrol['unreachable'] >= UNREACHABLE_LOOKS:
-                # A full turn and more found no way (2026-12-16 box run: 2 min of turning on the spot).
+            if patrol.get('unreachable_since') is None:
+                patrol['unreachable_since'] = monotonic()
+                record('goal_unreachable', miss_m=advice[1], x_m=round(pose[0], 3), y_m=round(pose[1], 3))
+            if monotonic() - patrol['unreachable_since'] >= UNREACHABLE_LOOK_S:
+                # Turned and looked this long, still no way (2026-12-16 box run: 2 min of
+                # turning on the spot). Counted in time: checks come ~15 a second.
+                record('goal_unreachable_end', miss_m=advice[1], looked_s=round(monotonic() - patrol['unreachable_since'], 1))
                 with policy_lock:
                     policy._stuck('goal_unreachable', monotonic())
-                patrol['unreachable'] = 0
+                patrol['unreachable_since'] = None
             advice = ('turn', 'left', .3)
         elif advice[0] != 'done':
-            patrol['unreachable'] = 0
+            patrol['unreachable_since'] = None
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
@@ -2065,7 +2067,11 @@ def main():
             camera_blocked = state == 'blocked'
         if advice[0] == 'forward' and camera_blocked:
             # only what a camera saw: a map-only block is a wall the planner already knows
-            blocked_spots.append(axle)
+            # One entry per BLOCKED_SPOT_GAP_S: with laptop checks (~15/s) three came in 0.2 s and
+            # marked the way beside the robot after one glance (2026-12-16 home box runs).
+            if monotonic() - patrol.get('spot_time', -math.inf) >= BLOCKED_SPOT_GAP_S:
+                blocked_spots.append(axle)
+                patrol['spot_time'] = monotonic()
             near = [q for q in blocked_spots if math.hypot(q[0] - axle[0], q[1] - axle[1]) < .15]
             if len(near) >= 3:
                 planner.block_ahead(axle, distance_m=.3 + LENS_AHEAD_OF_AXLE_M)
@@ -2341,8 +2347,10 @@ def main():
             policy.on_check(result, min(ml, mr))
         s['result'] = result
         moving = args.continuous and policy.command == 'forward'
-        if ((result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES)
+        if monotonic() - s.get('saved_time', -math.inf) >= .5 and (
+                (result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES)
                 or (moving and result['state'] != 'clear' and s['moving_saved'] < MAX_MOVING_FRAMES)):
+            s['saved_time'] = monotonic()   # at most 2 pairs a second (laptop checks come ~15/s)
             # Keep the pair so a blocked view can be checked later (scripts/annotate_check.py);
             # the 2026-12-10 patrol stopped on 'blocked' views nobody could look at. With
             # --continuous also non-clear views taken while driving forward (17:01 m22 run:
