@@ -219,10 +219,65 @@ def newest_pair(lefts, rights, tolerance_s=.04):
     return None if best is None else (best[1], best[2])
 
 
+GPU_STEREO_ADDR = ('127.0.0.1', 7712)    # docker/gpu_stereo/gpu_stereo_server.py on the Nano host
+
+
+class GpuMatcher:
+    """StereoSGBM-like compute() from the Nano GPU server; falls back to the CPU matcher.
+
+    The server (VPI 1.2 CUDA SGM, ~50 ms a pair vs ~370 ms for SGBM on the CPU) runs on the
+    Nano host because the ROS container has no GPU. On any error this pair and the next
+    RETRY_S use the CPU, so a stopped server only costs speed.
+    """
+    RETRY_S = 10.
+
+    def __init__(self, cpu_matcher, max_disparity, addr=GPU_STEREO_ADDR):
+        self.cpu, self.maxdisp, self.addr = cpu_matcher, int(max_disparity), addr
+        self.sock, self.down_until, self.used = None, 0., None
+
+    def _ask(self, left, right):
+        import socket
+        import struct
+        if self.sock is None:
+            self.sock = socket.create_connection(self.addr, timeout=1.)
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        h, w = left.shape
+        self.sock.sendall(struct.pack('<4sHHH', b'DSP1', h, w, self.maxdisp)
+                          + np.ascontiguousarray(left, np.uint8).tobytes()
+                          + np.ascontiguousarray(right, np.uint8).tobytes())
+        head = self._recv(10)
+        if struct.unpack('<4sHHH', head)[1] != h:
+            raise OSError('gpu stereo refused the pair')
+        return np.frombuffer(self._recv(h * w * 2), np.int16).reshape(h, w)
+
+    def _recv(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.sock.recv(n - len(buf))
+            if not chunk:
+                raise OSError('gpu stereo closed')
+            buf += chunk
+        return bytes(buf)
+
+    def compute(self, left, right):
+        import time
+        if time.monotonic() >= self.down_until:
+            try:
+                out = self._ask(left, right)
+                self.used = 'gpu'
+                return out
+            except (OSError, ValueError):
+                if self.sock is not None:
+                    self.sock.close()
+                self.sock, self.down_until = None, time.monotonic() + self.RETRY_S
+        self.used = 'cpu'
+        return self.cpu.compute(left, right)
+
+
 class StereoObstacle:
     """Compute disparity with OpenCV SGBM and classify the corridor."""
 
-    def __init__(self, geometry, camera_height_m=.103, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True):
+    def __init__(self, geometry, camera_height_m=.103, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True, use_gpu=False):
         import cv2
         self.cv2, self.geometry, self.camera_height = cv2, geometry, camera_height_m
         self.pitch_deg, self.lr_check = pitch_deg, lr_check
@@ -230,6 +285,8 @@ class StereoObstacle:
             minDisparity=0, numDisparities=NUM_DISPARITIES, blockSize=5, P1=8 * 25, P2=32 * 25,
             disp12MaxDiff=1, uniquenessRatio=12, speckleWindowSize=60, speckleRange=2,
             mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+        if use_gpu:
+            self.matcher = GpuMatcher(self.matcher, NUM_DISPARITIES)
 
     def disparity(self, left_gray, right_gray):
         cv2 = self.cv2
