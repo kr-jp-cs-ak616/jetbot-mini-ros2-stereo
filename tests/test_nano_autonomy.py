@@ -236,10 +236,10 @@ def test_policy_uses_clearance_for_the_pulse_length():
     ready(p)
     p.on_check(dict(state='clear', clearance_m=1.2), .1)
     assert p.step(.1) == ('forward', 'clear')
-    p.on_status(OK, .9)
-    assert p.step(.9) == ('forward', 'pulse')
-    p.on_status(OK, 1.11)
-    assert p.step(1.11) == ('stop', 'pulse_done')
+    p.on_status(OK, 1.9)
+    assert p.step(1.9) == ('forward', 'pulse')            # up to MAX_FORWARD_PULSE_S (2 s)
+    p.on_status(OK, 2.11)
+    assert p.step(2.11) == ('stop', 'pulse_done')
 
 
 def test_in_place_turns_do_not_grow_the_map_position_std():
@@ -1032,3 +1032,22 @@ def test_far_wall_beyond_map_range_counts_as_clear():
     finally:
         m.SURVEY_REGIONS = saved
     assert out['state'] == 'clear' and out['clearance_m'] == pytest.approx(m.MAP_MAX_RANGE_M, abs=.2)
+
+
+def test_route_is_reused_while_the_robot_stays_on_it():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]],
+             [[0., -2.], [0., .8]]]
+    g = m.GoalPlanner(walls, point=(1.2, -1.))
+    route, miss = g.plan((-1.2, -1.))
+    calls = []
+    search = g._search
+    g._search = lambda *a: calls.append(1) or search(*a)
+    on = route[len(route) // 3]
+    again, miss2 = g.plan((on[0] + .02, on[1]))
+    assert not calls and again[-1] == route[-1] and miss2 == miss
+    g.plan((on[0] + .3, on[1] + .3))            # off the route: a new search
+    assert calls
+    calls.clear()
+    g.block_ahead((-1.2, -1., 0.))               # the grid changed: a new search
+    g.plan((-1.2, -1.))
+    assert calls

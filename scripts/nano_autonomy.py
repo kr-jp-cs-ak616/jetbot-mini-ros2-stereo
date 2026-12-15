@@ -720,12 +720,39 @@ class GoalPlanner:
         if self.extra[here].any():
             self.extra[here] = 0
             self._inflate()
+        cached = self._reuse(start)
+        if cached is not None:
+            return cached
         wide = self._search(s0, self.blocked_ends, self.RADIUS_M)
         if wide[1] <= 2 * self.GRID_M:
             self.route_mask = self.blocked_ends
+            self.last_route = (wide, self.blocked_ends)
             return wide
         self.route_mask = self.blocked
-        return self._search(s0, self.blocked, self.RADIUS_M)
+        route = self._search(s0, self.blocked, self.RADIUS_M)
+        self.last_route = (route, self.blocked)
+        return route
+
+    REUSE_OFF_M = .06        # still this near the last route: follow its rest, no new search
+
+    def _reuse(self, start):
+        """The rest of the last route when start is still on it (A* took ~1 s a check on the
+        Nano in the 2026-12-15 old_map room, 'rest' in the decision timings)."""
+        last = getattr(self, 'last_route', None)
+        if last is None or last[1] is not self.route_mask:
+            return None
+        (points, miss), _ = last
+        if len(points) < 2:
+            return None
+        d = [math.hypot(p[0] - start[0], p[1] - start[1]) for p in points]
+        i = int(np.argmin(d))
+        if d[i] > self.REUSE_OFF_M:
+            return None
+        rest = [tuple(start)] + [tuple(p) for p in points[i + 1:]]
+        if len(rest) < 2:
+            rest = [tuple(start), tuple(points[-1])]
+        self.last_route = ((rest, miss), last[1])
+        return rest, miss
 
     def _search(self, s0, blocked, radius_m):
         from collections import deque
@@ -853,6 +880,12 @@ class Rectifier:
 
 # ---- behaviour ---------------------------------------------------------------------------
 STOP_MARGIN_M = .4          # a forward pulse never ends nearer than this to the seen clearance
+
+
+# Longest forward pulse. 1 s gave ~0.12 m steps and each step costs a ~2-4 s stop-and-look
+# cycle (2026-12-15 m28 run: 4 min for 3.3 m in the big old_map room); the clearance, the
+# stop margin and the route room still cap every step.
+MAX_FORWARD_PULSE_S = 2.
 
 
 def forward_pulse_s(clearance_m, base_s=.25, max_s=1., speed_mps=.15, check_distance_m=.5):
@@ -985,7 +1018,7 @@ class Policy:
     # check made turning stutter (2026-12-09: 46 such pulses per minute).
     def __init__(self, duration_s=60., forward_pulse_s=.25, turn_pulse_s=.35, settle_s=.3,
                  max_check_age_s=.5, status_timeout_s=1., image_timeout_s=3., min_battery_v=10.7,
-                 max_turns_without_clear=13, max_forward_pulse_s=1., forward_speed_mps=.15,
+                 max_turns_without_clear=13, max_forward_pulse_s=MAX_FORWARD_PULSE_S, forward_speed_mps=.15,
                  turn_settle_s=.2, continuous=False):
         self.turn_settle = turn_settle_s
         self.continuous, self.pulse_start, self.extended_by = continuous, -math.inf, -math.inf
