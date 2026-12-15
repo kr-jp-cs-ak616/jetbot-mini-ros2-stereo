@@ -58,3 +58,17 @@ def test_teleop_keys_map_to_the_nano_drive_commands():
     assert b.teleop_command(-.18, 0.) == (-.04, 0.)
     assert b.teleop_command(0., -.9) == (0., -.5)
     assert b.teleop_command(0., 0.) == (0., 0.)
+
+
+def test_peer_message_drops_points_on_the_nano_and_far_away():
+    msg = b.peer_message((1., 2., 0.), [(0., 0.), (0.5, 0.), (5., 5.), (0.51, 0.01)], (0., 0.))
+    assert msg['robots'][0]['radius_m'] == b.PEER_RADIUS_M and msg['robots'][0]['x'] == 1.
+    assert msg['pts'] == [[0.5, 0.0]]
+
+
+def test_client_frame_is_masked_and_readable():
+    import io
+    frame = b.ws_client_frame('{"op":"x"}')
+    assert frame[1] & 0x80
+    op, payload, fin = b.ws_read_frame(io.BytesIO(frame).read)
+    assert op == 1 and payload == b'{"op":"x"}' and fin

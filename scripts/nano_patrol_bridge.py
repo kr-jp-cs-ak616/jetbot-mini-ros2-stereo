@@ -35,6 +35,7 @@ import base64
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import socket
@@ -196,6 +197,58 @@ def to_json_value(value):
     return value
 
 
+# ---- peer robot (TurtleBot) over its rosbridge -------------------------------------------------
+PEER_RADIUS_M = .22      # TurtleBot3 Waffle Pi: Nav2 robot_radius
+PEER_FRESH_S = 2.        # pose older than this: the peer is not shown to the nano
+PEER_GRID_M = .05        # its lidar points thinned to this grid
+PEER_REACH_M = 3.        # ... and to this far from the nano
+NANO_RADIUS_M = .125     # sent to the peer: the nano's footprint
+
+
+def ws_client_connect(host, port, timeout=5.):
+    """A websocket client socket (handshake done)."""
+    import socket
+    sock = socket.create_connection((host, port), timeout=timeout)
+    key = base64.b64encode(os.urandom(16)).decode()
+    sock.sendall(('GET / HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                  'Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n' % (host, port, key)).encode())
+    head = b''
+    while b'\r\n\r\n' not in head:
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError('closed during handshake')
+        head += chunk
+    if b' 101 ' not in head.split(b'\r\n', 1)[0]:
+        raise ConnectionError(head.split(b'\r\n', 1)[0].decode(errors='replace'))
+    sock.settimeout(None)
+    return sock
+
+
+def ws_client_frame(text):
+    """A masked text frame (client to server)."""
+    data = text.encode()
+    mask = os.urandom(4)
+    n = len(data)
+    head = bytes([0x81]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack('>H', n)
+                            if n < 65536 else bytes([0x80 | 127]) + struct.pack('>Q', n))
+    return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def peer_message(peer_pose, peer_pts, nano_xy, name='waffle-pi'):
+    """What the nano gets about the peer: its footprint and its lidar points near the nano
+    (thinned; none on the nano itself, which a lidar at nano height would see)."""
+    robots = [dict(name=name, x=round(peer_pose[0], 3), y=round(peer_pose[1], 3),
+                   yaw_deg=round(math.degrees(peer_pose[2]), 1), radius_m=PEER_RADIUS_M)]
+    cells = set()
+    for x, y in peer_pts:
+        if nano_xy is not None:
+            d = math.hypot(x - nano_xy[0], y - nano_xy[1])
+            if d > PEER_REACH_M or d < NANO_RADIUS_M + .1:
+                continue
+        cells.add((round(x / PEER_GRID_M), round(y / PEER_GRID_M)))
+    return dict(robots=robots, pts=[[round(cx * PEER_GRID_M, 3), round(cy * PEER_GRID_M, 3)] for cx, cy in sorted(cells)])
+
+
 # ---- the bridge -----------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -208,6 +261,9 @@ def main():
     ap.add_argument('--image-topic', default='/stereo/left/image_raw/compressed')
     ap.add_argument('--map-yaml', default=str(PROJECT / 'maps/old_map-20261214/old_map.yaml'),
                     help='nano map sent as /inspection/map every 5 s (the server draws it); "" = none')
+    ap.add_argument('--peer', default='',
+                    help='peer robot rosbridge host:port (TurtleBot, same map): its pose and lidar go to the '
+                         'nano as /nano/peer_json, the nano footprint and marks to it as /inspection/peer_obstacles')
     a = ap.parse_args()
 
     import rclpy
@@ -349,6 +405,71 @@ def main():
                 dict(pose=dict(position=dict(x=round(x, 3), y=round(y, 3), z=0.))) for x, y in route]))
 
     node.create_timer(.5, tick_avoid)
+
+    # -- peer robot: read its map pose and lidar (map frame), send ours
+    peer_pub = node.create_publisher(String, '/nano/peer_json', 10)
+    peer = dict(pose=None, pose_t=None, pts=[], sock=None)
+
+    def peer_loop(host, port):
+        while True:
+            try:
+                sock = ws_client_connect(host, port)
+                for topic, typ in (('/inspection/map_pose', 'geometry_msgs/msg/PoseStamped'),
+                                   ('/inspection/scan_map', 'std_msgs/msg/String')):
+                    sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ))))
+                sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic='/inspection/peer_obstacles',
+                                                             type='std_msgs/msg/String'))))
+                peer['sock'] = sock
+                node.get_logger().info('peer connected %s:%d' % (host, port))
+                read = sock.makefile('rb')
+                while True:
+                    op, payload, _ = ws_read_frame(read.read)
+                    if op == 8:
+                        raise ConnectionError('peer closed')
+                    if op != 1:
+                        continue
+                    m = json.loads(payload)
+                    if m.get('op') != 'publish':
+                        continue
+                    if m['topic'] == '/inspection/map_pose':
+                        q = m['msg']['pose']
+                        o = q['orientation']
+                        yaw = 2 * math.atan2(o['z'], o['w'])
+                        x, y, yaw = tf.to_nano(q['position']['x'], q['position']['y'], yaw)
+                        peer['pose'], peer['pose_t'] = (x, y, yaw), time.monotonic()
+                    elif m['topic'] == '/inspection/scan_map':
+                        pts = json.loads(m['msg']['data']).get('pts', [])
+                        peer['pts'] = [tf.to_nano(px, py)[:2] for px, py in pts]
+            except Exception as error:
+                peer['sock'] = None
+                node.get_logger().warning('peer %s:%d: %s (retry in 5 s)' % (host, port, error))
+                time.sleep(5)
+
+    def tick_peer():
+        now = time.monotonic()
+        p = s['pose'] or {}
+        nano = (p['x_m'], p['y_m']) if p.get('x_m') is not None else None
+        if peer['pose'] is not None and now - peer['pose_t'] <= PEER_FRESH_S:
+            peer_pub.publish(String(data=json.dumps(peer_message(peer['pose'], peer['pts'], nano))))
+        sock = peer['sock']
+        if sock is not None and nano is not None:
+            ax, ay, ayaw = na.axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
+            sx, sy, syaw = tf.to_server(ax, ay, ayaw)
+            av = s.get('avoid') if s.get('avoid_t') and now - s['avoid_t'] <= AVOID_FRESH_S else None
+            marks = [list(tf.to_server(x, y)[:2]) for x, y in (av or {}).get('marks', [])]
+            body = dict(robots=[dict(name='jetbot-nano', x=round(sx, 3), y=round(sy, 3),
+                                     yaw_deg=round(math.degrees(syaw), 1), radius_m=NANO_RADIUS_M)],
+                        pts=[[round(x, 3), round(y, 3)] for x, y in marks])
+            try:
+                sock.sendall(ws_client_frame(json.dumps(dict(op='publish', topic='/inspection/peer_obstacles',
+                                                             msg=dict(data=json.dumps(body))))))
+            except OSError:
+                pass
+
+    if a.peer:
+        host, _, port = a.peer.rpartition(':')
+        threading.Thread(target=peer_loop, args=(host, int(port)), daemon=True).start()
+        node.create_timer(.5, tick_peer)
     node.create_timer(.2, tick_fast)
     node.create_timer(1., tick_slow)
 

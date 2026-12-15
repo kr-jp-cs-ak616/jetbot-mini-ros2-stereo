@@ -42,6 +42,8 @@ except ImportError:
     from jetbot_stereo import boundary_walls as bw  # noqa: E402
 
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
+PEER_FRESH_S = 3.           # peer robot data (/nano/peer_json) older than this is dropped
+PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each costs a replan)
 MARK_GRID_M = .02           # obstacle points the planner marks: this grid,
 MARK_BEYOND_M = .3          # ... out to the check distance + this,
 MARK_HALF_WIDTH_M = .35     # ... this far to each side of the centreline
@@ -737,6 +739,8 @@ class GoalPlanner:
         for e in free_wall_ends(walls):
             _cv2.circle(self.ends, self.cell(*e)[::-1], r, 255, -1)
         self.extra = np.zeros_like(self.walls)
+        self.peer = np.zeros_like(self.walls)     # another robot and its lidar (set_peer)
+        self.peer_key = None
         self._inflate()
         self.set_goal(marker, point, heading_deg)
 
@@ -767,11 +771,11 @@ class GoalPlanner:
         def grow(m):
             r = int(round(m / self.GRID_M))
             kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-            return self.cv2.dilate(np.maximum(self.walls, self.extra), kernel) > 0
+            return self.cv2.dilate(np.maximum(np.maximum(self.walls, self.extra), self.peer), kernel) > 0
         self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
         self.blocked_ends = self.blocked | (self.ends > 0)
         self.route_mask = self.blocked_ends
-        obstacles = np.maximum(self.walls, self.extra)
+        obstacles = np.maximum(np.maximum(self.walls, self.extra), self.peer)
         self.wall_dist_m = self.cv2.distanceTransform((obstacles == 0).astype(np.uint8),
                                                       self.cv2.DIST_L2, 5) * self.GRID_M
 
@@ -798,6 +802,27 @@ class GoalPlanner:
         if new:
             self._inflate()
         return new
+
+    def set_peer(self, robots=(), points=(), keep_clear=None):
+        """The other robots (dict x, y, radius_m: their footprint disk) and their lidar points
+        (map x, y) as obstacles; replaces the last set. keep_clear (x, y): no point within
+        PEER_KEEP_CLEAR_M of it (our own body, seen by their lidar). Returns True if changed."""
+        grid = np.zeros_like(self.walls)
+        for r in robots:
+            centre = self.cell(r['x'], r['y'])[::-1]
+            self.cv2.circle(grid, centre, int(round(r.get('radius_m', .22) / self.GRID_M)), 255, -1)
+        for x, y in points:
+            if keep_clear is not None and math.hypot(x - keep_clear[0], y - keep_clear[1]) < self.PEER_KEEP_CLEAR_M:
+                continue
+            grid[self.cell(x, y)] = 255
+        key = grid.tobytes()
+        if key == self.peer_key:
+            return False
+        self.peer, self.peer_key = grid, key
+        self._inflate()
+        return True
+
+    PEER_KEEP_CLEAR_M = .25
 
     def marks_xy(self, step=1):
         """Centres of the marked cells (map x, y)."""
@@ -1507,6 +1532,7 @@ def main():
                         help='m/s^2 horizontal acceleration jump taken as a hit (IMU contact check)')
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
     parser.add_argument('--no-floor-end', action='store_true', help='no floor-colour obstacle check')
+    parser.add_argument('--no-peer', action='store_true', help='ignore the other robot (/nano/peer_json)')
     parser.add_argument('--no-avoid', action='store_true', help='do not mark camera obstacles on the route map')
     parser.add_argument('--no-heading-hold', action='store_true', help='forward pulses without IMU heading hold')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
@@ -1649,6 +1675,20 @@ def main():
         kind, value = goals[patrol['index']]
         target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
         axle = axle_pose(pose)
+        # Another robot on the same map (the TurtleBot, via the laptop bridge): its footprint
+        # and its lidar points are obstacles for the route while fresh.
+        # Lidar points change every scan and each change costs a new A* search (~1 s here):
+        # refresh every PEER_REFRESH_S, or at once when a robot moved or (dis)appeared.
+        peer = s.get('peer') if monotonic() - s.get('peer_time', -1e9) <= PEER_FRESH_S and not args.no_peer else None
+        robots = (peer or {}).get('robots', [])
+        last = s.get('peer_applied')
+        moved = last is None or len(last[1]) != len(robots) or any(
+            math.hypot(a['x'] - b['x'], a['y'] - b['y']) > .1 for a, b in zip(last[1], robots))
+        if moved or monotonic() - last[0] > PEER_REFRESH_S:
+            s['peer_applied'] = (monotonic(), robots)
+            if planner.set_peer(robots, [tuple(q) for q in (peer or {}).get('pts', ())], keep_clear=axle[:2]) and moved:
+                record('peer_update', robots=[[r.get('x'), r.get('y')] for r in robots],
+                       points=len((peer or {}).get('pts', [])))
         hit = s.pop('contact_mark', None)
         if hit is not None and not args.no_avoid:
             # Bumped into something driving forward (a plain box stereo could not range,
@@ -1778,6 +1818,12 @@ def main():
         try:
             s['pose'] = json.loads(message.data)
             s['pose_time'] = monotonic()
+        except ValueError:
+            pass
+
+    def on_peer(message):
+        try:
+            s['peer'], s['peer_time'] = json.loads(message.data), monotonic()
         except ValueError:
             pass
 
@@ -1916,6 +1962,7 @@ def main():
                                      lambda m, side=side: on_image(side, m), qos_profile_sensor_data)
     node.create_subscription(String, '/jetbot/status', on_status, 10)
     node.create_subscription(String, '/nano/pose_json', on_pose, 10)
+    node.create_subscription(String, '/nano/peer_json', on_peer, 10)
     node.create_subscription(Imu, '/nano/imu', on_imu, qos_profile_sensor_data)
 
     record('start', execute=args.execute, duration_s=args.duration, check_distance_m=args.check_distance)

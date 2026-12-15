@@ -1148,3 +1148,15 @@ def test_floor_end_finds_a_plain_box_and_ignores_floor_tape():
     assert all(-.32 <= a <= .32 and abs(b - .67) < .04 for a, b in r['marks'])
     img, p = _floor_scene(tape_at_m=.6)
     assert m.floor_end(img, p, .103, 0., .0) is None
+
+
+def test_planner_routes_round_the_other_robot_and_keeps_its_own_spot_free():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = m.GoalPlanner(walls, point=(1., 0.))
+    assert g.set_peer([dict(x=0., y=0., radius_m=.22)], [(-1., 0.)], keep_clear=(-1., 0.))
+    assert not g.set_peer([dict(x=0., y=0., radius_m=.22)], [(-1., 0.)], keep_clear=(-1., 0.))   # same
+    route, miss = g.plan((-1., 0.))
+    assert miss < .05
+    assert all(math.hypot(x, y) > .22 + g.RADIUS_M - .03 for x, y in route)
+    assert g.set_peer([], [])
+    assert max(abs(p[1]) for p in g.plan((-1., 0.))[0]) < .05
