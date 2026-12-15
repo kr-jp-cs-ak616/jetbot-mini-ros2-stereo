@@ -2076,7 +2076,10 @@ def main():
                     policy._stuck('goal_unreachable', monotonic())
                 patrol['unreachable_since'] = None
             advice = ('turn', 'left', .3)
-        elif advice[0] != 'done':
+        elif advice[0] != 'done' and planner.plan(axle[:2])[1] <= planner.REACHED_M:
+            # A route to the goal again. While it stays shut, turning toward the nearest
+            # reachable cell does not restart the look (2026-12-16 home run: 'unreachable'
+            # 21 times in 85 s, never given up).
             patrol['unreachable_since'] = None
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
