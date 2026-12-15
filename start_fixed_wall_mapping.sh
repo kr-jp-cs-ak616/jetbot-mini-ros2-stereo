@@ -25,7 +25,7 @@ source "$project_dir/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 # Multicast discovery does not cross this Wi-Fi; reach the nano (driver, /jetbot/status, /nano/pose) by unicast.
-export ROS_STATIC_PEERS="${ROS_STATIC_PEERS:-192.168.0.23}"
+source "$project_dir/scripts/nano_env.sh"
 unset ROS_LOCALHOST_ONLY
 if ! ros2 node list 2>/dev/null | grep -qx /amcl; then
     echo '먼저 start_reference_localization.sh를 실행해주세요 (AMCL이 없습니다).' >&2

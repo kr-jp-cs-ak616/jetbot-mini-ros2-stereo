@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live room map with the nano's pose (read only: subscribes, never commands).
 
-    ROS_DOMAIN_ID=16 ROS_STATIC_PEERS=192.168.0.23 python3 scripts/live_map_view.py \
+    ROS_DOMAIN_ID=16 ROS_STATIC_PEERS=$NANO_IP python3 scripts/live_map_view.py \
         --goal-marker 23 [--pose-hint 0.2,1.85,180 --hint-anchor -0.228,0.821,-176.7]
 
 Draws the surveyed walls (docker/nano_autonomy/room_walls.json), markers 22-25, the pose from

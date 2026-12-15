@@ -17,7 +17,7 @@ source "$project_dir/install/setup.bash"
 set -u
 export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
 # Multicast discovery does not cross this Wi-Fi; reach the nano (driver, /jetbot/status, /nano/pose) by unicast.
-export ROS_STATIC_PEERS="${ROS_STATIC_PEERS:-192.168.0.23}"
+source "$project_dir/scripts/nano_env.sh"
 unset ROS_LOCALHOST_ONLY
 bash "$project_dir/ros_cameras.sh" start
 exec ros2 launch jetbot_stereo reference_localization.launch.py \
