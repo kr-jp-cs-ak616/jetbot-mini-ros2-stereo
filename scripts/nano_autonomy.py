@@ -583,6 +583,20 @@ def depth_messages(disparity, geometry, depth_xz, stamp, Image, CameraInfo, Lase
     return img, info, scan
 
 
+def depth_color_jpeg(cv2, disparity, geometry, near_m=.3, far_m=2.5):
+    """Colour JPEG of the depth (red near, blue far, black none): a few kB, for viewing over
+    Wi-Fi (the 32FC1 /stereo/depth is ~300 kB and did not get through to the laptop)."""
+    g = geometry
+    d = np.asarray(disparity, np.float32)
+    ok = np.isfinite(d) & (d > .5)
+    depth = np.zeros(d.shape, np.float32)
+    depth[ok] = g['fx'] * so.SCALE * g['baseline'] / d[ok]
+    level = np.clip((depth - near_m) / (far_m - near_m), 0, 1)
+    color = cv2.applyColorMap((255 - level * 255).astype(np.uint8), cv2.COLORMAP_JET)
+    color[~ok] = 0
+    return cv2.imencode('.jpg', color, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
+
+
 def depth_off_walls(pose, points, walls, skip_m=DEPTH_WALL_SKIP_M):
     """Depth marks (right +, forward from pose) not within skip_m of a map wall."""
     x, y, yaw = pose
@@ -1710,6 +1724,7 @@ def main():
     depth_pub = node.create_publisher(Image, '/stereo/depth', 1)        # 32FC1 metres, half size
     depth_info_pub = node.create_publisher(CameraInfo, '/stereo/depth/camera_info', 1)
     scan_pub = node.create_publisher(LaserScan, '/nano/obstacle_scan', 1)
+    depth_color_pub = node.create_publisher(CompressedImage, '/stereo/depth_color/compressed', 1)
     enable = node.create_client(SetBool, '/jetbot/enable')
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
@@ -2016,6 +2031,9 @@ def main():
         depth_pub.publish(img)
         depth_info_pub.publish(info)
         scan_pub.publish(scan)
+        jpg = CompressedImage()
+        jpg.header, jpg.format, jpg.data = img.header, 'jpeg', depth_color_jpeg(cv2, disparity, s['geometry'])
+        depth_color_pub.publish(jpg)
 
     def run_check():
         """Corridor check on the newest synchronized pair not checked yet."""

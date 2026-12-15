@@ -1,0 +1,39 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.25
+      Plane Cell Count: 8
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/LaserScan
+      Name: 장애물 스캔
+      Enabled: true
+      Topic:
+        Value: /nano/obstacle_scan
+        Reliability Policy: Reliable
+      Size (m): 0.04
+      Style: Flat Squares
+      Color Transformer: FlatColor
+      Color: 255; 60; 60
+    - Class: rviz_default_plugins/Image
+      Name: 깊이
+      Enabled: true
+      Topic:
+        Value: /stereo/depth
+        Reliability Policy: Reliable
+      Normalize Range: false
+      Min Value: 0.3
+      Max Value: 2.5
+  Global Options:
+    Fixed Frame: stereo_left
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 300
+      X: 0.5
+      Y: 0

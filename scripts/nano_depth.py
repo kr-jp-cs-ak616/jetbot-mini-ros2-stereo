@@ -46,6 +46,7 @@ def main():
     pubs = (node.create_publisher(Image, '/stereo/depth', 1),
             node.create_publisher(CameraInfo, '/stereo/depth/camera_info', 1),
             node.create_publisher(LaserScan, '/nano/obstacle_scan', 1))
+    color_pub = node.create_publisher(CompressedImage, '/stereo/depth_color/compressed', 1)
     s = dict(infos={}, frames={}, last=None, rect=None, geometry=None, checker=None, busy_check=-math.inf,
              busy=False, next=0.)
 
@@ -86,6 +87,10 @@ def main():
             for pub, msg in zip(pubs, na.depth_messages(disparity, s['geometry'], a.get('depth_xz'),
                                                          left.header.stamp, Image, CameraInfo, LaserScan)):
                 pub.publish(msg)
+            jpg = CompressedImage()
+            jpg.header.stamp, jpg.header.frame_id, jpg.format = left.header.stamp, 'stereo_left', 'jpeg'
+            jpg.data = na.depth_color_jpeg(cv2, disparity, s['geometry'])
+            color_pub.publish(jpg)
         except Exception as error:   # an odd frame: skip it
             node.get_logger().warn('depth: %r' % error)
     rclpy.shutdown()
