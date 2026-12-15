@@ -75,6 +75,14 @@ MARK_MAX_STD_M = .15        # ... and only on a pose this good (a mark off by mo
                             # 0.1: 2026-12-15 06:57:21 the box was seen at std 0.12, not marked, hit)
 MARK_KEEP_S = 600.          # marks outlive the goal this long (06:57: the box marked at 06:20 was
                             # forgotten at the next goal and hit again)
+DEPTH_MARK_REACH_M = 1.     # depth avoidance: standing points this near (forward),
+DEPTH_MARK_HALF_M = .5      # ... this far to each side of the centreline,
+DEPTH_MARK_GRID_M = .04     # ... on this grid,
+DEPTH_MARK_MIN_POINTS = 6   # ... with this many points in a cell, go on the route map every check
+                            # (not only when the corridor ahead is blocked): the planner keeps the
+                            # robot clear of a box beside the way before a corner reaches it
+DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (partitions beside the
+                            # robot: re-marked off by the pose error they would narrow passages)
 SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
                             # something with a front corner (06:57:31, 11.5 deg, no bump; normal
                             # pulses peak at 5.4 deg)
@@ -154,6 +162,15 @@ def assess(points, camera_height_m, lens_offset_m, check_distance_m, pitch_deg):
             cells = np.unique(np.round(np.stack([lateral[near], xyz[near, 2]], 1) / MARK_GRID_M).astype(int), axis=0)
             marks = [(round(float(a) * MARK_GRID_M, 3), round(float(b) * MARK_GRID_M, 3)) for a, b in cells]
     result['obstacle_xz'] = marks
+    depth = []
+    if len(xyz):
+        near = standing & (xyz[:, 2] <= DEPTH_MARK_REACH_M) & (np.abs(lateral) <= DEPTH_MARK_HALF_M)
+        if near.any():
+            cells, counts = np.unique(np.round(np.stack([lateral[near], xyz[near, 2]], 1) / DEPTH_MARK_GRID_M)
+                                      .astype(int), axis=0, return_counts=True)
+            depth = [(round(float(a) * DEPTH_MARK_GRID_M, 3), round(float(b) * DEPTH_MARK_GRID_M, 3))
+                     for (a, b), n in zip(cells, counts) if n >= DEPTH_MARK_MIN_POINTS]
+    result['depth_xz'] = depth
     hint = None
     if max(left, right) >= so.MIN_OBSTACLE_POINTS and abs(left - right) >= max(20, .2 * max(left, right)):
         hint = 'left' if left < right else 'right'
@@ -531,6 +548,47 @@ def pose_std_limit(p, goal, walls=None):
             # left, and the stereo/wall checks still guard ahead.
             limit = max(limit, NARROW_MAX_STD_M)
     return limit
+
+
+def depth_messages(disparity, geometry, depth_xz, stamp, Image, CameraInfo, LaserScan):
+    """ROS messages for /stereo/depth (32FC1 metres, NaN = none, at stereo SCALE), its
+    camera_info, and /nano/obstacle_scan (LaserScan of the depth cells, x forward, ccw +)."""
+    g, sc = geometry, so.SCALE
+    d = np.asarray(disparity, np.float32)
+    depth = np.full(d.shape, np.nan, np.float32)
+    ok = np.isfinite(d) & (d > .5)
+    depth[ok] = g['fx'] * sc * g['baseline'] / d[ok]
+    img = Image()
+    img.header.stamp, img.header.frame_id = stamp, 'stereo_left'
+    img.height, img.width, img.encoding, img.is_bigendian = d.shape[0], d.shape[1], '32FC1', 0
+    img.step, img.data = d.shape[1] * 4, depth.tobytes()
+    info = CameraInfo()
+    info.header = img.header
+    info.height, info.width = d.shape
+    info.k = [g['fx'] * sc, 0., g['cx'] * sc, 0., g['fy'] * sc, g['cy'] * sc, 0., 0., 1.]
+    info.p = [g['fx'] * sc, 0., g['cx'] * sc, 0., 0., g['fy'] * sc, g['cy'] * sc, 0., 0., 0., 1., 0.]
+    info.r = [1., 0., 0., 0., 1., 0., 0., 0., 1.]
+    scan = LaserScan()
+    scan.header = img.header
+    half = math.radians(40)
+    scan.angle_min, scan.angle_max, scan.angle_increment = -half, half, math.radians(1)
+    scan.range_min, scan.range_max = MIN_DEPTH_M, DEPTH_MARK_REACH_M
+    n = int(round(2 * half / scan.angle_increment)) + 1
+    ranges = [math.inf] * n
+    for lat, fwd in depth_xz or ():
+        i = int(round((math.atan2(-lat, fwd) + half) / scan.angle_increment))
+        if 0 <= i < n:
+            ranges[i] = min(ranges[i], math.hypot(lat, fwd))
+    scan.ranges = ranges
+    return img, info, scan
+
+
+def depth_off_walls(pose, points, walls, skip_m=DEPTH_WALL_SKIP_M):
+    """Depth marks (right +, forward from pose) not within skip_m of a map wall."""
+    x, y, yaw = pose
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    return [(lat, fwd) for lat, fwd in points
+            if nearest_wall_m((x + fwd * c + lat * s_, y + fwd * s_ - lat * c), walls) >= skip_m]
 
 
 def nearest_wall_m(point, walls):
@@ -1596,6 +1654,8 @@ def main():
     parser.add_argument('--no-yield', action='store_true', help='do not wait for the other robot')
     parser.add_argument('--no-peer', action='store_true', help='ignore the other robot (/nano/peer_json)')
     parser.add_argument('--no-avoid', action='store_true', help='do not mark camera obstacles on the route map')
+    parser.add_argument('--no-depth-avoid', action='store_true',
+                        help='mark obstacles only when the corridor ahead is blocked, not every check')
     parser.add_argument('--no-heading-hold', action='store_true', help='forward pulses without IMU heading hold')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
@@ -1622,7 +1682,7 @@ def main():
     import rclpy
     from geometry_msgs.msg import Twist
     from rclpy.qos import qos_profile_sensor_data
-    from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu
+    from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu, LaserScan
     from std_msgs.msg import String
     from std_srvs.srv import SetBool
 
@@ -1647,6 +1707,9 @@ def main():
     status_pub = node.create_publisher(String, '/nano/autonomy_status', 10)
     status_pub_patrol = node.create_publisher(String, '/nano/patrol_status', 10)
     avoid_pub = node.create_publisher(String, '/nano/avoid_json', 10)   # marks + route for the web map
+    depth_pub = node.create_publisher(Image, '/stereo/depth', 1)        # 32FC1 metres, half size
+    depth_info_pub = node.create_publisher(CameraInfo, '/stereo/depth/camera_info', 1)
+    scan_pub = node.create_publisher(LaserScan, '/nano/obstacle_scan', 1)
     enable = node.create_client(SetBool, '/jetbot/enable')
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
@@ -1768,6 +1831,18 @@ def main():
             advice = planner.advise(axle)
         else:
             advice = planner.advise(axle)
+        depth_xz = s.pop('depth_xz', None)
+        if depth_xz and not args.no_avoid and not args.no_depth_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M:
+            # Depth avoidance: what stands within 1 m, beside the way too, goes on the route map.
+            new = planner.mark_seen(centreline_pose(pose), depth_off_walls(centreline_pose(pose), depth_xz, s['walls']))
+            if new:
+                if planner.plan(axle[:2])[1] > planner.REACHED_M:
+                    planner.clear_marks()
+                    record('avoid_cleared', miss_m=None, why='depth')
+                else:
+                    record('depth_marked', cells=new,
+                           pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
+                advice = planner.advise(axle)
         if (advice[0] == 'forward' and camera_blocked and obstacle_xz and not args.no_avoid
                 and p.get('std_m', 1.) <= MARK_MAX_STD_M):
             # Avoidance: put what the camera sees on the planner's map at once and route round
@@ -1934,6 +2009,14 @@ def main():
         except ValueError:
             pass
 
+    def publish_depth(disparity, stereo, stamp_msg):
+        stamp = stamp_msg.header.stamp if hasattr(stamp_msg, 'header') else node.get_clock().now().to_msg()
+        img, info, scan = depth_messages(disparity, s['geometry'], stereo.get('depth_xz'), stamp,
+                                         Image, CameraInfo, LaserScan)
+        depth_pub.publish(img)
+        depth_info_pub.publish(info)
+        scan_pub.publish(scan)
+
     def run_check():
         """Corridor check on the newest synchronized pair not checked yet."""
         if {'left', 'right'} - set(s['frames']) or {'left', 'right'} - set(s['infos']):
@@ -1962,6 +2045,13 @@ def main():
         xyz, _, _ = so.points_from_disparity(disparity, s['geometry'])
         offset = s['geometry']['baseline'] / 2
         stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+        s['depth_xz'] = stereo.get('depth_xz')
+        try:
+            publish_depth(disparity, stereo, left)
+        except Exception as error:      # the topics are for viewing; never stop a check
+            if s.get('depth_error') != str(error):
+                record('depth_publish_error', error=repr(error))
+            s['depth_error'] = str(error)
         stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
         t_stereo = monotonic()
         info = s['infos']['left']

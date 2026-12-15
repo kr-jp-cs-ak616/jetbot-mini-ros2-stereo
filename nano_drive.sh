@@ -67,7 +67,7 @@ start)
     nano "~/jetbot_ros2/jetbotctl start" >/dev/null
     sleep 5
     JETBOT_SSH_CONTROL_PATH="$control" bash "$project/ros_cameras.sh" start 2>&1 | tail -1
-    for service in nano_imu nano_localizer; do
+    for service in nano_imu nano_localizer nano_depth; do
         if nano "docker exec $container pgrep -f $service.py" >/dev/null; then
             echo "$service: 이미 실행 중"
         else

@@ -1199,3 +1199,17 @@ def test_wall_marks_keep_near_floor_line_points_only():
     pts = np.array([[.05, .3], [.1, .32], [.9, .3], [0., 1.5]])
     assert m.wall_marks(pts, 0., .5) == [(.04, .3), (.1, .32)]
     assert m.wall_marks(np.zeros((0, 2)), 0., .5) == []
+
+
+def test_depth_marks_skip_points_on_map_walls():
+    walls = [((1., -1.), (1., 1.))]                      # a wall 1 m ahead of a robot facing +x
+    pts = [(0., .95), (0., .6), (.3, .5)]
+    assert m.depth_off_walls((0., 0., 0.), pts, walls) == [(0., .6), (.3, .5)]
+
+
+def test_assess_reports_depth_cells_of_a_box_beside_the_way():
+    rng = np.random.default_rng(0)
+    floor = np.column_stack((rng.uniform(-.5, .5, 4000), np.full(4000, .103), rng.uniform(.4, 1.5, 4000)))
+    box = np.column_stack((rng.uniform(.25, .35, 600), rng.uniform(.0, .08, 600), rng.uniform(.6, .62, 600)))
+    a = m.assess(np.vstack([floor, box]), .103, 0., .5, 0.)
+    assert a['depth_xz'] and all(.2 <= lat <= .4 and .55 <= fwd <= .66 for lat, fwd in a['depth_xz'])
