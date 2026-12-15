@@ -268,11 +268,12 @@ class PoseTracker:
         self.motion_seconds[self.motion] = self.motion_seconds.get(self.motion, 0.) + dt
         self.source = 'imu' if imu else 'motor'
 
-    def seed(self, x, y, yaw, now):
-        """A start pose for a room without markers (nano_drive.sh home map): only when no fix
-        exists, so it never replaces a marker fix. nano_autonomy's --pose-hint then sets
-        the real start; this just starts the odometry."""
-        if self.pose is not None:
+    def seed(self, x, y, yaw, now, replace=False):
+        """A start pose for a room without markers (nano_drive.sh home map): when no fix
+        exists, or with replace when the pose came from an earlier seed (each run starts
+        from the hand-placed start), never over a marker fix. nano_autonomy's --pose-hint
+        then sets the real start; this keeps the map view at the same place."""
+        if self.pose is not None and not (replace and self.marker_id == 'seed'):
             return False
         self.fix('seed', dict(x=x, y=y, yaw=yaw), now)
         self.source = 'seed'
@@ -522,7 +523,7 @@ def main():
         try:
             d = json.loads(message.data)
             seeded = tracker.seed(float(d['x_m']), float(d['y_m']), math.radians(float(d.get('yaw_deg', 0.))),
-                                  monotonic())
+                                  monotonic(), replace=bool(d.get('replace')))
         except (ValueError, KeyError, TypeError):
             return
         record('seed_pose', applied=seeded, **{k: d.get(k) for k in ('x_m', 'y_m', 'yaw_deg')})

@@ -1107,6 +1107,18 @@ def test_planner_routes_round_obstacle_points_the_camera_saw():
     assert max(abs(p[1]) for p in g.plan((-1., 0.))[0]) < .05
 
 
+def test_drop_last_marks_undoes_only_the_newest_marks():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = m.GoalPlanner(walls, point=(1., 0.))
+    box = [(lat / 100., .5 + fwd / 100.) for lat in range(-12, 13, 2) for fwd in (0, 2)]
+    g.mark_seen((-1., 0., 0.), box)
+    old = int((g.extra > 0).sum())
+    g.mark_seen((-1., 0., 0.), [(.6, .5), (-.6, .5), (0., .5)])   # two new cells, one already marked
+    assert int((g.extra > 0).sum()) == old + 2
+    assert g.drop_last_marks() == 2 and int((g.extra > 0).sum()) == old
+    assert g.drop_last_marks() == 0
+
+
 def test_assess_lists_obstacle_points_for_marking():
     # a box face 0.45 m ahead, 10 cm wide, 3-12 cm high (camera 0.103 m up, level)
     pts = [(x / 100. + .03, .103 - h / 100., .45) for x in range(-5, 6) for h in range(3, 13)]

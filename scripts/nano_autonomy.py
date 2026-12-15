@@ -188,6 +188,11 @@ FLOOR_END_HALF_WIDTH_M = .12 # corridor checked for the floor's end
 FLOOR_END_RUN_M = .2         # non-floor this far on: an object, not tape on the floor
 FLOOR_END_MARK_HALF_M = .3   # how far to each side its foot is looked for (marks)
 FLOOR_END_MAP_MARGIN_M = .2  # nearer than the map's wall by this: something not on the map
+FLOOR_END_BLOCK_EXTRA_M = .1 # the floor's end blocks only this past the check distance; out to
+                             # check + MARK_BEYOND_M it only goes on the route map (home 2026-12-16:
+                             # a cabinet 0.66-0.78 m off at +30 deg blocked every way round the box)
+DEPTH_MARK_EVERY_S = .4      # depth marks go on the route map at most this often (each new mark
+                             # meant a fresh A*: 'rest' 260 ms a check, 2026-12-16 home run)
 
 
 def floor_end(color, projection, camera_height_m, pitch_deg, lens_offset_m):
@@ -913,16 +918,28 @@ class GoalPlanner:
         (centreline_pose), points (right +, forward) in metres. Returns the cells newly marked."""
         x, y, yaw = pose
         c, s_ = math.cos(yaw), math.sin(yaw)
-        new = 0
+        self.last_marks = []
         for lat, fwd in points:
             cell = self.cell(x + fwd * c + lat * s_, y + fwd * s_ - lat * c)
             self.extra_t[cell] = monotonic()
             if not self.extra[cell]:
                 self.extra[cell] = 255
-                new += 1
-        if new:
+                self.last_marks.append(cell)
+        if self.last_marks:
             self._inflate()
-        return new
+        return len(self.last_marks)
+
+    def drop_last_marks(self):
+        """Undo the cells the last mark_seen added (they shut the goal off); older marks stay
+        (clearing them all let the route swing back through the box every few checks,
+        2026-12-16 home run: left, right, left for 2 minutes)."""
+        cells = getattr(self, 'last_marks', [])
+        for cell in cells:
+            self.extra[cell] = 0
+        self.last_marks = []
+        if cells:
+            self._inflate()
+        return len(cells)
 
     def set_peer(self, robots=(), points=(), keep_clear=None):
         """The other robots (dict x, y, radius_m: their footprint disk) and their lidar points
@@ -1980,14 +1997,18 @@ def main():
             advice = planner.advise(axle)
         else:
             advice = planner.advise(axle)
-        depth_xz = s.pop('depth_xz', None)
+        depth_xz = s.get('depth_xz')
+        if depth_xz and monotonic() - s.get('depth_mark_time', -math.inf) < DEPTH_MARK_EVERY_S:
+            depth_xz = None              # kept for the next turn of the window
+        elif depth_xz:
+            s['depth_xz'], s['depth_mark_time'] = None, monotonic()
         if depth_xz and not args.no_avoid and not args.no_depth_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M:
             # Depth avoidance: what stands within 1 m, beside the way too, goes on the route map.
             new = planner.mark_seen(centreline_pose(pose), depth_off_walls(centreline_pose(pose), depth_xz, s['walls']))
             if new:
                 if planner.plan(axle[:2])[1] > planner.REACHED_M:
-                    planner.clear_marks()
-                    record('avoid_cleared', miss_m=None, why='depth')
+                    planner.drop_last_marks()   # only these closed the way: keep the older ones
+                    record('avoid_dropped', cells=new, why='depth')
                 else:
                     record('depth_marked', cells=new,
                            pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
@@ -1999,8 +2020,8 @@ def main():
             new = planner.mark_seen(centreline_pose(pose), obstacle_xz)
             _, miss = planner.plan(axle[:2])
             if miss > planner.REACHED_M:
-                planner.clear_marks()            # the marks closed the way: drop them, keep the old rules
-                record('avoid_cleared', miss_m=round(miss, 2))
+                planner.drop_last_marks()        # these marks closed the way: drop them, keep the old rules
+                record('avoid_dropped', cells=new, miss_m=round(miss, 2))
             else:
                 record('avoid_marked', cells=new, points=len(obstacle_xz),
                        pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
@@ -2300,6 +2321,11 @@ def main():
         if stereo['state'] != 'clear' and not args.no_floor_end:
             ahead = room.get('clearance_m') if room.get('clearance_m') is not None else MAP_MAX_RANGE_M
             if fe and fe['end_m'] <= args.check_distance + MARK_BEYOND_M and \
+                    fe['end_m'] > args.check_distance + FLOOR_END_BLOCK_EXTRA_M and \
+                    fe['end_m'] < ahead - FLOOR_END_MAP_MARGIN_M:
+                # Beyond the check distance: on the route map (depth marks), not a block.
+                s['depth_xz'] = sorted(set(s.get('depth_xz') or []) | set(fe['marks']))
+            elif fe and fe['end_m'] <= args.check_distance + FLOOR_END_BLOCK_EXTRA_M and \
                     fe['end_m'] < ahead - FLOOR_END_MAP_MARGIN_M:
                 stereo = dict(stereo, state='blocked', clearance_m=fe['end_m'], floor_end=fe['end_m'],
                               obstacle_xz=sorted(set(stereo.get('obstacle_xz') or []) | set(fe['marks'])))

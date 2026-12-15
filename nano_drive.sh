@@ -59,7 +59,7 @@ seed_home_pose() {   # home map: start the localizer's odometry (it has no marke
     IFS=, read -r x y h <<< "$home_start"
     (set +u; source /opt/ros/jazzy/setup.bash; export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
      timeout 15 ros2 topic pub --once -w 1 /nano/seed_pose std_msgs/msg/String \
-         "{data: '{\"x_m\": $x, \"y_m\": $y, \"yaw_deg\": ${h:-0}}'}" >/dev/null) \
+         "{data: '{\"x_m\": $x, \"y_m\": $y, \"yaw_deg\": ${h:-0}, \"replace\": true}'}" >/dev/null) \
         || echo '경고: 시작 위치를 localizer에 보내지 못했습니다' >&2
 }
 run_autonomy() {   # $1 dry|go, $2 goal, rest options

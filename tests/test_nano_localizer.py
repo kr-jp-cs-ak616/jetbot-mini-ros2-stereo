@@ -198,3 +198,13 @@ def test_seed_starts_odometry_only_without_a_fix():
     assert t.seed(.3, .75, 0., 10.) and t.report(11.)['source'] == 'seed'
     t.fix(26, dict(x=1., y=1., yaw=0.), 12.)
     assert not t.seed(0., 0., 0., 13.) and t.report(13.)['x_m'] == 1.
+
+
+def test_seed_replace_moves_an_earlier_seed_but_never_a_marker_fix():
+    t = m.PoseTracker({})
+    t.seed(.3, .75, 0., 10.)
+    t.pose = (.65, .57, -.05)          # odometry drifted during a run
+    assert not t.seed(.3, .75, 0., 11.)
+    assert t.seed(.3, .75, 0., 12., replace=True) and t.report(12.)['x_m'] == .3
+    t.fix(26, dict(x=1., y=1., yaw=0.), 13.)
+    assert not t.seed(.3, .75, 0., 14., replace=True) and t.report(14.)['x_m'] == 1.
