@@ -634,11 +634,12 @@ class GoalPlanner:
     """
     GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .06, .8   # robot circle + 6 cm (route corridor + pose error), around the axle
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 10., .2   # ALIGN 20 -> 10 deg: 20 deg off over a 0.5 m step is 17 cm sideways (2026-12-11 07:33 m22 run: 8 reverses)
+    FACE_DEG = 8.                 # arrival heading tolerance (a 0.1 s turn pulse is ~8 deg)
     TURN_DEG_PER_S = 85.          # 0.35 s turn pulses are ~30 deg at angular 0.5
     MAX_TURN_S = .8               # one goal turn up to ~70 deg (was 0.35 s: six checks for a
                                   # half turn, 2026-12-11 07:26); the swept circle is checked first
 
-    def __init__(self, walls, marker=None, bounds=None, point=None):
+    def __init__(self, walls, marker=None, bounds=None, point=None, heading_deg=None):
         import cv2 as _cv2
         self.cv2 = _cv2
         if bounds is None:        # the walls' box + 0.3 m (map2 room: about (-3.1, 1.5, -0.6, 2.4))
@@ -660,10 +661,12 @@ class GoalPlanner:
             _cv2.circle(self.ends, self.cell(*e)[::-1], r, 255, -1)
         self.extra = np.zeros_like(self.walls)
         self._inflate()
-        self.set_goal(marker, point)
+        self.set_goal(marker, point, heading_deg)
 
-    def set_goal(self, marker=None, point=None):
-        """A viewpoint VIEW_M in front of a marker (facing it), or a plain (x, y) point."""
+    def set_goal(self, marker=None, point=None, heading_deg=None):
+        """A viewpoint VIEW_M in front of a marker (facing it), or a plain (x, y) point, then
+        facing heading_deg when given (the web's arrival direction)."""
+        self.heading = None if heading_deg is None else math.radians(heading_deg)
         if marker is not None:
             yaw = math.radians(marker['normal_yaw_deg'])
             self.marker = (marker['x_m'], marker['y_m'])
@@ -818,8 +821,16 @@ class GoalPlanner:
         path, miss = self.plan(pose[:2])
         end = path[-1]
         if math.hypot(pose[0] - end[0], pose[1] - end[1]) <= self.REACHED_M:
-            if self.marker is None:
+            if self.marker is None and self.heading is None:
                 return ('done', round(miss, 2))
+            if self.marker is None:
+                # Arrival heading: in-place turns on the IMU heading (the pose yaw between
+                # marker fixes) until within FACE_DEG.
+                err = math.degrees(math.atan2(math.sin(self.heading - pose[2]), math.cos(self.heading - pose[2])))
+                if abs(err) <= self.FACE_DEG:
+                    return ('done', round(miss, 2))
+                return ('turn', 'left' if err > 0 else 'right',
+                        min(self.MAX_TURN_S, max(.1, abs(err) / self.TURN_DEG_PER_S)))
             bearing = math.atan2(self.marker[1] - pose[1], self.marker[0] - pose[0])
             err = math.degrees(math.atan2(math.sin(bearing - pose[2]), math.cos(bearing - pose[2])))
             if abs(err) <= self.ALIGN_DEG:
@@ -845,7 +856,8 @@ class GoalPlanner:
 
 
 def parse_goals(text, markers):
-    """'m23,m25,0.5:0.2' -> [('marker', 23), ('marker', 25), ('point', (0.5, 0.2))]."""
+    """'m23,m25,0.5:0.2,1:1:90' -> [('marker', 23), ('marker', 25), ('point', (0.5, 0.2)),
+    ('point', (1., 1., 90.))]: a third number is the heading (deg) to face on arrival."""
     goals = []
     for item in text.split(','):
         item = item.strip()
@@ -854,8 +866,10 @@ def parse_goals(text, markers):
                 raise ValueError('unknown marker %s' % item)
             goals.append(('marker', int(item[1:])))
         else:
-            x, y = item.split(':')
-            goals.append(('point', (float(x), float(y))))
+            parts = [float(v) for v in item.split(':')]
+            if len(parts) not in (2, 3):
+                raise ValueError('point goal is x:y or x:y:heading_deg, not %s' % item)
+            goals.append(('point', tuple(parts)))
     if not goals:
         raise ValueError('no patrol goals')
     return goals
@@ -1411,7 +1425,9 @@ def main():
 
     def goal_target():
         kind, value = goals[patrol['index']]
-        return dict(marker=markers[str(value)]) if kind == 'marker' else dict(point=value)
+        if kind == 'marker':
+            return dict(marker=markers[str(value)])
+        return dict(point=value[:2], heading_deg=value[2] if len(value) == 3 else None)
 
     def next_goal(pose, result):
         """Record the goal's result, move to the next one; True when the patrol is over."""
@@ -1485,7 +1501,7 @@ def main():
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
-            patrol['snapshot'] = '%s%s-lap%d' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value,
+            patrol['snapshot'] = '%s%s-lap%d' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value[:2],
                                                   patrol['laps'])
             if next_goal(pose, 'reached'):
                 return advice                        # patrol over: the policy ends the run

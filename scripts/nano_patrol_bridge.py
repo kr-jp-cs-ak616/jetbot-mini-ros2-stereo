@@ -357,9 +357,10 @@ def main():
         node.get_logger().info('goal %s %s %s %s' % (goal_id, state, code, reason))
 
     def run_goal(goal_id, x, y, yaw):
-        nx, ny, _ = tf.to_nano(x, y, yaw)
+        nx, ny, nyaw = tf.to_nano(x, y, yaw or 0.)
         mode = 'go' if a.execute else 'dry'
-        cmd = [str(PROJECT / 'nano_drive.sh'), mode, '%.3f:%.3f' % (nx, ny)]
+        target = '%.3f:%.3f' % (nx, ny) if yaw is None else '%.3f:%.3f:%.1f' % (nx, ny, math.degrees(nyaw))
+        cmd = [str(PROJECT / 'nano_drive.sh'), mode, target]
         start = server_pose()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(PROJECT))
         with lock:
@@ -388,7 +389,8 @@ def main():
     def on_goal(msg):
         try:
             g = json.loads(msg.data)
-            goal_id, x, y, yaw = str(g['goalId']), float(g['x']), float(g['y']), float(g.get('yaw', 0.))
+            goal_id, x, y = str(g['goalId']), float(g['x']), float(g['y'])
+            yaw = float(g['yaw']) if g.get('yaw') is not None and math.isfinite(float(g['yaw'])) else None
         except (ValueError, KeyError, TypeError):
             node.get_logger().warning('bad goal: %r' % msg.data)
             return

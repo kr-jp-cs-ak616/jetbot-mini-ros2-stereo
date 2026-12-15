@@ -1051,3 +1051,14 @@ def test_route_is_reused_while_the_robot_stays_on_it():
     g.block_ahead((-1.2, -1., 0.))               # the grid changed: a new search
     g.plan((-1.2, -1.))
     assert calls
+
+
+def test_point_goal_with_an_arrival_heading_turns_to_it_on_the_spot():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    assert m.parse_goals('0.5:0.2,1:-1:90', {}) == [('point', (.5, .2)), ('point', (1., -1., 90.))]
+    g = m.GoalPlanner(walls, point=(.5, .2), heading_deg=90.)
+    assert g.advise((.5, .2, 0.))[:2] == ('turn', 'left')
+    assert g.advise((.5, .2, math.radians(-170.)))[:2] == ('turn', 'right')
+    assert g.advise((.5, .2, math.radians(85.)))[0] == 'done'
+    g.set_goal(point=(.5, .2))                       # no heading: done on arrival
+    assert g.advise((.5, .2, 0.))[0] == 'done'
