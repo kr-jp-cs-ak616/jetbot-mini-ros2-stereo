@@ -25,6 +25,7 @@ Reports /nano/autonomy_status (std_msgs/String JSON) and logs to ~/nano_autonomy
 """
 
 import argparse
+import collections
 from datetime import datetime, timezone
 import json
 import math
@@ -1151,6 +1152,121 @@ class Rectifier:
         return self.cv2.remap(gray, a, b, self.cv2.INTER_LINEAR)
 
 
+# ---- the image half of a check, on the laptop (scripts/laptop_check.py) --------------------
+# Stereo + wall model + floor end take ~1.5 s a pair on the Nano (2026-12-15 16:46 go run:
+# stereo ~700 ms, wall ~800 ms), so the robot saw the corridor only every 1.5-2 s. They need
+# no pose or map, so the laptop runs them on the same JPEG pairs and sends the result on
+# LAPTOP_TOPIC; the Nano matches it to the frames it holds and does the pose/map half.
+LAPTOP_TOPIC = '/laptop/check'
+LAPTOP_ALIVE_S = .5         # no laptop result for this long: the Nano checks its own images again
+LAPTOP_MAX_AGE_S = .5       # a laptop result for frames that arrived on the Nano longer ago is not used
+FRAME_KEEP = 30             # recent frames kept per side to match laptop results (~2 s at 15 fps)
+OFFLOAD_PARAMS = ('check_distance', 'camera_height', 'camera_pitch', 'partition_height', 'wall_scale',
+                  'no_floor_end')
+
+
+def image_checks(cv2, checker, geometry, info, color, gray_right, args):
+    """Stereo corridor, wall floor lines and floor end of one rectified pair.
+
+    Returns (image, disparity); image = dict(stereo, wall_pts, floor_end, wall_error, ms).
+    """
+    from time import monotonic as clock
+    t0 = clock()
+    blobs = []
+    disparity = checker.filtered_disparity(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_right, info=blobs)
+    xyz, _, _ = so.points_from_disparity(disparity, geometry)
+    offset = geometry['baseline'] / 2
+    stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+    stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
+    t_stereo = clock()
+    # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
+    # size found (2026-12-09 14:39), so full size is the default.
+    sc = args.wall_scale
+    small = color if sc == 1 else cv2.resize(color, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+    p_small = np.asarray(info['p'], float).reshape(3, 4).copy()
+    p_small[:2] *= sc
+    wall_error = None
+    try:
+        walls = bw.model_partitions(small, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch,
+                                    partition_height_m=args.partition_height, min_panel_luma=75.,
+                                    mask_markers=True, floor_only=False)['walls']
+    except Exception as error:     # the experimental wall model raises on odd views
+        walls, wall_error = [], str(error)
+    t_wall = clock()
+    wall_pts = floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch)
+    fe = None
+    if stereo['state'] != 'clear' and not args.no_floor_end:
+        fe = floor_end(color, info['p'], args.camera_height, args.camera_pitch, offset)
+    return dict(stereo=stereo, wall_pts=wall_pts, floor_end=fe, wall_error=wall_error,
+                ms=dict(stereo=round((t_stereo - t0) * 1000), wall=round((t_wall - t_stereo) * 1000))), disparity
+
+
+def _plain(value):
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return _plain(value.tolist())
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, float):
+        return round(value, 4)
+    return value
+
+
+def offload_message(image, left_stamp, right_stamp, args, extra=None):
+    """JSON for LAPTOP_TOPIC: the image half of a check for the pair with these header stamps."""
+    return json.dumps(dict(_plain(image), left_stamp=left_stamp, right_stamp=right_stamp,
+                           params={k: getattr(args, k) for k in OFFLOAD_PARAMS}, **(extra or {})))
+
+
+def offload_result(text, args):
+    """LAPTOP_TOPIC JSON -> image dict as image_checks() gives it; ValueError if unusable."""
+    d = json.loads(text)
+    mine = {k: getattr(args, k) for k in OFFLOAD_PARAMS}
+    theirs = d.get('params') or {}
+    differ = sorted(k for k in OFFLOAD_PARAMS
+                    if k not in theirs or (theirs[k] != mine[k] and not (
+                        isinstance(mine[k], float) and abs(float(theirs[k]) - mine[k]) < 1e-6)))
+    if differ:
+        raise ValueError('laptop check parameters differ: %s' % ', '.join(differ))
+    pairs = lambda v: [tuple(x) for x in (v or [])]   # noqa: E731  (set() needs tuples)
+    stereo = dict(d['stereo'], obstacle_xz=pairs(d['stereo'].get('obstacle_xz')),
+                  depth_xz=pairs(d['stereo'].get('depth_xz')))
+    fe = d.get('floor_end')
+    if fe:
+        fe = dict(fe, marks=pairs(fe.get('marks')))
+    return dict(stereo=stereo, wall_pts=np.asarray(d.get('wall_pts') or [], float).reshape(-1, 2), floor_end=fe,
+                wall_error=d.get('wall_error'), ms=d.get('ms') or {},
+                left_stamp=float(d['left_stamp']), right_stamp=float(d['right_stamp']))
+
+
+def pick_offload(results, frames, now, last, max_age_s=LAPTOP_MAX_AGE_S):
+    """Newest laptop result whose pair the Nano still holds, arrived within max_age_s and is
+    newer than `last` (stamp of the last pair checked).
+
+    results: decoded offload_result() dicts; frames: side -> [(stamp, arrival, message)].
+    Returns (result, (left stamp, arrival, message), (right ...)) or None.
+    """
+    def find(side, stamp):
+        for entry in reversed(frames.get(side, ())):
+            if abs(entry[0] - stamp) < 1e-6:
+                return entry
+        return None
+
+    for r in reversed(results):
+        if last is not None and r['left_stamp'] <= last + 1e-9:
+            break
+        left, right = find('left', r['left_stamp']), find('right', r['right_stamp'])
+        if left is None or right is None:
+            continue
+        if now - min(left[1], right[1]) > max_age_s:
+            break          # older ones are older still
+        return r, left, right
+    return None
+
+
 # ---- behaviour ---------------------------------------------------------------------------
 STOP_MARGIN_M = .4          # a forward pulse never ends nearer than this to the seen clearance
 
@@ -1684,6 +1800,8 @@ def main():
                         help='drive although the startup stereo row alignment check fails')
     parser.add_argument('--continuous', action='store_true',
                         help='check in a thread while driving; clear views extend forward pulses')
+    parser.add_argument('--no-laptop', action='store_true',
+                        help='always check the images here (ignore %s from scripts/laptop_check.py)' % LAPTOP_TOPIC)
     parser.add_argument('--raw', action='store_true', help='use image_raw instead of the JPEG /compressed topics')
     parser.add_argument('--replay', type=Path, help='exported stereo frames folder (no ROS, no motors)')
     parser.add_argument('--replay-limit', type=int, default=1000)
@@ -1937,7 +2055,11 @@ def main():
         return advice
 
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
-             check_ms=[], decision=None, blocked_saved=0, moving_saved=0)
+             check_ms=[], decision=None, blocked_saved=0, moving_saved=0, pose_time=None,
+             pose_hist=collections.deque(maxlen=60), frame_log=dict(left=collections.deque(maxlen=FRAME_KEEP),
+                                                                   right=collections.deque(maxlen=FRAME_KEEP)),
+             laptop=collections.deque(maxlen=10), laptop_time=-math.inf, check_source=None)
+    laptop_lock = threading.Lock()
 
     record_lock = threading.Lock()
 
@@ -1977,7 +2099,9 @@ def main():
 
     def on_image(side, message):
         stamp = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
-        s['frames'][side] = (stamp, monotonic(), message)
+        s['frames'][side] = entry = (stamp, monotonic(), message)
+        with laptop_lock:
+            s['frame_log'][side].append(entry)
         policy.on_image(monotonic())
 
     def on_status(message):
@@ -2024,8 +2148,23 @@ def main():
         try:
             s['pose'] = json.loads(message.data)
             s['pose_time'] = monotonic()
+            s['pose_hist'].append((s['pose_time'], s['pose']))
         except ValueError:
             pass
+
+    def on_laptop(message):
+        if args.no_laptop:
+            return
+        try:
+            result = offload_result(message.data, args)
+        except (ValueError, KeyError, TypeError) as error:
+            if s.get('laptop_error') != str(error):
+                record('laptop_check_rejected', error=str(error))
+            s['laptop_error'] = str(error)
+            return
+        with laptop_lock:
+            s['laptop'].append(result)
+        s['laptop_time'] = monotonic()
 
     def on_peer(message):
         try:
@@ -2044,64 +2183,93 @@ def main():
         jpg.header, jpg.format, jpg.data = img.header, 'jpeg', depth_color_jpeg(cv2, disparity, s['geometry'])
         depth_color_pub.publish(jpg)
 
+    def laptop_pick():
+        """Fresh laptop result for a pair not checked yet, or None (then 'alive' says whether
+        to wait for the next one or to check here)."""
+        with laptop_lock:
+            results = list(s['laptop'])
+            frames = {side: list(v) for side, v in s['frame_log'].items()}
+        last = s['last'][0] if s['last'] else None
+        return pick_offload(results, frames, monotonic(), last)
+
+    def laptop_alive():
+        return not args.no_laptop and monotonic() - s['laptop_time'] < LAPTOP_ALIVE_S
+
+    def set_check_source(source, **why):
+        if s.get('check_source') != source:
+            s['check_source'] = source
+            record('check_source', source=source, **why)
+
     def run_check():
-        """Corridor check on the newest synchronized pair not checked yet."""
+        """Corridor check on the newest synchronized pair not checked yet. While the laptop
+        sends fresh results (/laptop/check) their image half is used; otherwise it runs here."""
         if {'left', 'right'} - set(s['frames']) or {'left', 'right'} - set(s['infos']):
             return
-        (tl, ml, left), (tr, mr, right) = s['frames']['left'], s['frames']['right']
-        if abs(tl - tr) > .04 or s['last'] == (tl, tr):
-            return
-        s['last'] = (tl, tr)
         if s['rectifier'] is None:
             size = s['infos']['left']['size']
             s['rectifier'] = Rectifier(cv2, s['infos'], size)
             s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
             s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
-        t0 = monotonic()
-        # The pose as it was when these frames were taken, not after the ~0.3-0.6 s check.
-        pose_now, pose_age = s['pose'], t0 - s.get('pose_time', -1e9)
+        offset = s['geometry']['baseline'] / 2
+        info = s['infos']['left']
+        picked = laptop_pick() if laptop_alive() else None
+        if picked is None and laptop_alive():
+            return              # the next laptop result is on its way (~1/15 s)
+        if picked is not None:
+            image, (tl, ml, left), (tr, mr, right) = picked
+            s['last'] = (tl, tr)
+            set_check_source('laptop')
+            t0 = monotonic()
+            color_cache = []
+
+            def color_frame():  # decoded only for waypoint photos
+                if not color_cache:
+                    color_cache.append(s['rectifier']('left', to_color(left)))
+                return color_cache[0]
+            # The pose as it was when these frames arrived, not now.
+            pose_t, pose_now = s['pose_time'], s['pose']
+            for t, p in reversed(s['pose_hist']):
+                if t <= min(ml, mr):
+                    pose_t, pose_now = t, p
+                    break
+            taken = min(ml, mr)
+        else:
+            (tl, ml, left), (tr, mr, right) = s['frames']['left'], s['frames']['right']
+            if abs(tl - tr) > .04 or s['last'] == (tl, tr):
+                return
+            s['last'] = (tl, tr)
+            set_check_source('nano', laptop_off=bool(args.no_laptop),
+                             laptop_silent_s=round(min(monotonic() - s['laptop_time'], 1e6), 1))
+            t0 = monotonic()
+            pose_t, pose_now = s.get('pose_time', -1e9), s['pose']
+            taken = t0
+            color = s['rectifier']('left', to_color(left))
+            image, disparity = image_checks(cv2, s['checker'], s['geometry'], info, color,
+                                            s['rectifier']('right', to_gray(right)), args)
+            color_frame = lambda: color  # noqa: E731
+            try:
+                publish_depth(disparity, image['stereo'], left)
+            except Exception as error:      # the topics are for viewing; never stop a check
+                if s.get('depth_error') != str(error):
+                    record('depth_publish_error', error=repr(error))
+                s['depth_error'] = str(error)
+        pose_age = taken - (pose_t if pose_t is not None else -1e9)
         if pose_now and pose_now.get('since_marker_s') is not None:
             pose_now = dict(pose_now, since_marker_s=pose_now['since_marker_s'] + pose_age)
-        pose_now = map_pose(pose_now, s['pulses'], t0, policy.start if policy.start is not None else math.inf,
+        pose_now = map_pose(pose_now, s['pulses'], taken, policy.start if policy.start is not None else math.inf,
                             hint_pose)
-        pose_now = after_contact(pose_now, t0, s.get('contact_time'))
-        color = s['rectifier']('left', to_color(left))
-        gray = [cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), s['rectifier']('right', to_gray(right))]
-        blobs = []
-        disparity = s['checker'].filtered_disparity(gray[0], gray[1], info=blobs)
-        xyz, _, _ = so.points_from_disparity(disparity, s['geometry'])
-        offset = s['geometry']['baseline'] / 2
-        stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+        pose_now = after_contact(pose_now, taken, s.get('contact_time'))
+        stereo = image['stereo']
         s['depth_xz'] = stereo.get('depth_xz')
-        try:
-            publish_depth(disparity, stereo, left)
-        except Exception as error:      # the topics are for viewing; never stop a check
-            if s.get('depth_error') != str(error):
-                record('depth_publish_error', error=repr(error))
-            s['depth_error'] = str(error)
-        stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
-        t_stereo = monotonic()
-        info = s['infos']['left']
-        # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
-        # size found (2026-12-09 14:39), so full size is the default.
-        sc = args.wall_scale
-        small = color if sc == 1 else cv2.resize(color, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
-        p_small = np.asarray(info['p'], float).reshape(3, 4).copy()
-        p_small[:2] *= sc
-        try:
-            walls = bw.model_partitions(small, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch,
-                                        partition_height_m=args.partition_height, min_panel_luma=75.,
-                                        mask_markers=True, floor_only=False)['walls']
-        except Exception as error:     # the experimental wall model raises on odd views
-            walls = []
-            s['wall_error'] = str(error)
+        if image.get('wall_error'):
+            s['wall_error'] = image['wall_error']
         t_wall = monotonic()
-        wall_pts = floor_points(walls, p_small.ravel(), info['r'], args.camera_height, args.camera_pitch)
+        wall_pts = image['wall_pts']
         wall = wall_corridor(wall_pts, offset, args.check_distance)
         std_limit = pose_std_limit(pose_now, planner.goal if planner is not None else None, s['walls'])
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age, std_limit)
+        fe = image.get('floor_end')
         if stereo['state'] != 'clear' and not args.no_floor_end:
-            fe = floor_end(color, info['p'], args.camera_height, args.camera_pitch, offset)
             ahead = room.get('clearance_m') if room.get('clearance_m') is not None else MAP_MAX_RANGE_M
             if fe and fe['end_m'] <= args.check_distance + MARK_BEYOND_M and \
                     fe['end_m'] < ahead - FLOOR_END_MAP_MARGIN_M:
@@ -2124,7 +2292,7 @@ def main():
             if patrol['snapshot']:
                 # Photo at the waypoint: the hook for later checks (fire, extinguisher).
                 photo_dir.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(str(photo_dir / (patrol['snapshot'] + '.jpg')), color)
+                cv2.imwrite(str(photo_dir / (patrol['snapshot'] + '.jpg')), color_frame())
                 record('waypoint_photo', file=str(photo_dir / (patrol['snapshot'] + '.jpg')), pose=pose_now)
                 patrol['snapshot'] = None
             route = (getattr(planner, 'last_route', None) or (([], 0.), None))[0][0]
@@ -2135,9 +2303,12 @@ def main():
                 advice=list(result['goal'])))))
         if pose_now and 'x_m' in pose_now:
             result['pose_used'] = {k: pose_now.get(k) for k in ('x_m', 'y_m', 'yaw_deg', 'std_m', 'source', 'hint_travel_m')}
-        result['ms'] = dict(stereo=round((t_stereo - t0) * 1000), wall=round((t_wall - t_stereo) * 1000),
-                            rest=round((monotonic() - t_wall) * 1000))
-        s['check_ms'].append((monotonic() - t0) * 1000)
+        result['ms'] = dict(image.get('ms') or {}, rest=round((monotonic() - t_wall) * 1000))
+        result['image_from'] = s['check_source']
+        if picked is not None:
+            result['ms']['age'] = round((monotonic() - taken) * 1000)
+        # Laptop results: the frames' age when used (transfer + laptop check + this half).
+        s['check_ms'].append((monotonic() - taken) * 1000)
         # Status messages queue up while a check runs; allow for that time.
         policy.status_timeout = 1. + 1.5 * s['check_ms'][-1] / 1000
         # A check finishes ~0.6 s after its frames arrived on the Nano; with a fixed 0.5 s age
@@ -2193,6 +2364,7 @@ def main():
     node.create_subscription(String, '/jetbot/status', on_status, 10)
     node.create_subscription(String, '/nano/pose_json', on_pose, 10)
     node.create_subscription(String, '/nano/peer_json', on_peer, 10)
+    node.create_subscription(String, LAPTOP_TOPIC, on_laptop, 5)
     node.create_subscription(Imu, '/nano/imu', on_imu, qos_profile_sensor_data)
 
     record('start', execute=args.execute, duration_s=args.duration, check_distance_m=args.check_distance)

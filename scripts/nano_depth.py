@@ -4,7 +4,8 @@
 
 Uses the same stereo matching and obstacle filters as nano_autonomy. While nano_autonomy runs
 it publishes these topics itself from every check, so this node pauses then (the Nano's CPU
-cannot run two stereo matchers without slowing the drive checks).
+cannot run two stereo matchers without slowing the drive checks). It also pauses while
+scripts/laptop_check.py on the laptop publishes them (/laptop/check seen in the last 3 s).
 """
 import argparse
 import math
@@ -41,12 +42,16 @@ def main():
     import rclpy
     from rclpy.qos import qos_profile_sensor_data
     from sensor_msgs.msg import CameraInfo, CompressedImage, Image, LaserScan
+    from std_msgs.msg import String
     rclpy.init()
     node = rclpy.create_node('nano_depth')
     pubs = (node.create_publisher(Image, '/stereo/depth', 1),
             node.create_publisher(CameraInfo, '/stereo/depth/camera_info', 1),
             node.create_publisher(LaserScan, '/nano/obstacle_scan', 1))
     color_pub = node.create_publisher(CompressedImage, '/stereo/depth_color/compressed', 1)
+    # scripts/laptop_check.py publishes the same topics at ~15 Hz: pause while it does.
+    laptop = dict(time=-math.inf)
+    node.create_subscription(String, na.LAPTOP_TOPIC, lambda m: laptop.update(time=monotonic()), 5)
     s = dict(infos={}, frames={}, last=None, rect=None, geometry=None, checker=None, busy_check=-math.inf,
              busy=False, next=0.)
 
@@ -68,6 +73,8 @@ def main():
         now = monotonic()
         if now - s['busy_check'] > 2.:
             s['busy'], s['busy_check'] = autonomy_running(), now
+        if now - laptop['time'] < 3.:
+            continue
         if s['busy'] or now < s['next'] or {'left', 'right'} - set(s['frames']) or {'left', 'right'} - set(s['infos']):
             continue
         (tl, left), (tr, right) = s['frames']['left'], s['frames']['right']

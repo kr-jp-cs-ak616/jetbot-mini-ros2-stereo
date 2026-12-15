@@ -9,6 +9,8 @@
 #   ./nano_drive.sh stop                    emergency stop: end autonomy, motors off
 #   ./nano_drive.sh logs                    copy the Nano's run logs and photos to captures/nano-logs/
 # Options go to nano_autonomy.py, e.g. --continuous, --duration 120, --pose-hint=0.2,1.85,180
+# dry/go start scripts/laptop_check.py here (obstacle checks on the laptop, ~15/s; the Nano
+# checks its own images when it stops). NANO_NO_LAPTOP=1 to not start it.
 # Ctrl+C during dry/go also stops the robot.
 set -euo pipefail
 target="${JETBOT_SSH_TARGET:-ros2}"
@@ -31,6 +33,16 @@ stop_robot() {
 goal_args() {
     if [[ "$1" =~ ^[0-9]+$ ]]; then echo "--goal-marker $1"; else echo "--patrol=$1"; fi
 }
+start_laptop_check() {   # image half of the checks on this laptop (scripts/laptop_check.py)
+    [[ -n "${NANO_NO_LAPTOP:-}" ]] && return 0
+    if pgrep -f '^python3 .*laptop_check\.py' >/dev/null; then return 0; fi
+    mkdir -p "$project/captures"
+    (set +u; source /opt/ros/jazzy/setup.bash; source "$project/scripts/nano_env.sh"
+     export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET PYTHONUNBUFFERED=1
+     nohup python3 "$project/scripts/laptop_check.py" >> "$project/captures/laptop_check.log" 2>&1 &)
+    echo '노트북 장애물 판독 시작 (로그: captures/laptop_check.log)'
+    sleep 3
+}
 run_autonomy() {   # $1 dry|go, $2 goal, rest options
     local mode="$1" goal="${2:?목표를 주세요: 예) 24 또는 m24,m25}"; shift 2
     local log="/tmp/jetbot-home/nano_autonomy_logs/autonomy-$mode-$(date +%Y%m%d-%H%M%S).jsonl"
@@ -38,6 +50,7 @@ run_autonomy() {   # $1 dry|go, $2 goal, rest options
     # go: continuous driving by default (checks while moving, clear views extend the pulse);
     # NANO_GO_OPTS= (empty) for stop-and-go
     [[ "$mode" == go ]] && extra=(--execute --duration 300 ${NANO_GO_OPTS---continuous})
+    start_laptop_check
     trap 'echo; stop_robot; exit 130' INT TERM
     echo "로그: Nano $log"
     nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") ${extra[*]} $* --log $log" \

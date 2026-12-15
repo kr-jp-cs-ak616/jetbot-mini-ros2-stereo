@@ -22,6 +22,8 @@
 
 한 줄에 하나씩 판단(`forward`/`left`/`right`/`stop`, 이유, 앞 상태, 사용한 위치, 배터리)이 나옵니다.
 
+`dry`/`go`는 노트북에서 장애물 판독(`scripts/laptop_check.py`)을 자동으로 켭니다. 노트북이 카메라 영상을 받아 초당 약 15번 판독하고(한 번에 약 60ms), nano는 그 결과로 바로 판단합니다. nano 혼자 판독할 때는 한 번에 1~1.5초가 걸렸습니다. 노트북 결과가 0.5초 넘게 끊기면 nano가 스스로 판독하는 방식으로 돌아가고, 로그에 `check_source`가 남습니다. 노트북 판독을 끄려면 `NANO_NO_LAPTOP=1 ./nano_drive.sh go 24`처럼 실행하고, nano 쪽에서 무시하려면 `--no-laptop`을 덧붙입니다. 노트북 판독 로그는 `captures/laptop_check.log`에 있습니다.
+
 ## 3. 실제 주행 (최대 3분)
 
 ```bash

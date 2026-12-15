@@ -1213,3 +1213,45 @@ def test_assess_reports_depth_cells_of_a_box_beside_the_way():
     box = np.column_stack((rng.uniform(.25, .35, 600), rng.uniform(.0, .08, 600), rng.uniform(.6, .62, 600)))
     a = m.assess(np.vstack([floor, box]), .103, 0., .5, 0.)
     assert a['depth_xz'] and all(.2 <= lat <= .4 and .55 <= fwd <= .66 for lat, fwd in a['depth_xz'])
+
+
+class _Args:
+    check_distance, camera_height, camera_pitch = .5, .103, 1.
+    partition_height, wall_scale, no_floor_end = .2, 1., False
+
+
+def _image():
+    return dict(stereo=dict(state='blocked', clearance_m=np.float64(.41), obstacle_xz=[(.1, .4)],
+                            depth_xz=[(np.float64(.05), .45)], turn_hint='left', side_points=[3, 9]),
+                wall_pts=np.array([[.0, .9], [.1, .95]]), floor_end=dict(end_m=.42, marks=[(0., .42)]),
+                wall_error=None, ms=dict(stereo=50, wall=10))
+
+
+def test_laptop_check_round_trip_gives_hashable_marks():
+    r = m.offload_result(m.offload_message(_image(), 10.5, 10.51, _Args()), _Args())
+    assert r['stereo']['state'] == 'blocked' and r['stereo']['clearance_m'] == .41
+    assert set(r['stereo']['obstacle_xz']) | set(r['floor_end']['marks']) == {(.1, .4), (0., .42)}
+    assert r['wall_pts'].shape == (2, 2) and m.wall_corridor(r['wall_pts'], 0., .5)['state'] in ('clear', 'unknown')
+    assert (r['left_stamp'], r['right_stamp']) == (10.5, 10.51)
+
+
+def test_laptop_check_with_other_parameters_is_refused():
+    other = _Args()
+    other.check_distance = .6
+    text = m.offload_message(_image(), 1., 1., other)
+    try:
+        m.offload_result(text, _Args())
+    except ValueError as error:
+        assert 'check_distance' in str(error)
+    else:
+        raise AssertionError('accepted')
+
+
+def test_pick_offload_takes_newest_fresh_result_for_held_frames():
+    frames = dict(left=[(1., 10., 'L1'), (2., 10.5, 'L2')], right=[(1.01, 10., 'R1'), (2.01, 10.5, 'R2')])
+    res = [dict(left_stamp=1., right_stamp=1.01), dict(left_stamp=2., right_stamp=2.01)]
+    r, left, right = m.pick_offload(res, frames, now=10.7, last=None)
+    assert r is res[1] and left[2] == 'L2' and right[2] == 'R2'
+    assert m.pick_offload(res, frames, now=10.7, last=2.) is None           # already checked
+    assert m.pick_offload(res, frames, now=11.2, last=None) is None         # frames too old
+    assert m.pick_offload([dict(left_stamp=3., right_stamp=3.01)], frames, 10.7, None) is None  # not held
