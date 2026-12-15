@@ -74,6 +74,9 @@ class MapTransform:
         return c * dx + s * dy, -s * dx + c * dy, wrap(yaw - self.yaw)
 
 
+AVOID_FRESH_S = 5.    # marks/route from the last check: checks come every ~1-3 s while driving
+
+
 def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
@@ -288,6 +291,13 @@ def main():
     def on_image(msg):
         s['jpeg'] = bytes(msg.data)
 
+    def on_avoid(msg):
+        try:
+            s['avoid'], s['avoid_t'] = json.loads(msg.data), time.monotonic()
+        except ValueError:
+            pass
+
+    node.create_subscription(String, '/nano/avoid_json', on_avoid, 10)
     node.create_subscription(String, '/nano/pose_json', on_pose, 10)
     node.create_subscription(String, '/jetbot/status', on_status, 10)
     node.create_subscription(CompressedImage, a.image_topic, on_image, qos_profile_sensor_data)
@@ -322,6 +332,23 @@ def main():
             b.present = True
             emit(battery_pub, '/battery_state', b)
 
+    # -- obstacle marks and the route for the web map: '/inspection/scan_map' (drawn like lidar
+    # points, kept 1.5 s by the server) and '/plan' (nav_msgs/Path, kept 3 s)
+    local['/inspection/scan_map'] = local['/plan'] = True
+
+    def tick_avoid():
+        av, t = s.get('avoid'), s.get('avoid_t')
+        if not av or t is None or time.monotonic() - t > AVOID_FRESH_S:
+            return
+        pts = [list(tf.to_server(x, y)[:2]) for x, y in av.get('marks', [])]
+        if pts:
+            publish_local('/inspection/scan_map', dict(data=json.dumps(dict(pts=[[round(x, 3), round(y, 3)] for x, y in pts]))))
+        route = [tf.to_server(x, y)[:2] for x, y in av.get('route', [])]
+        if len(route) >= 2:
+            publish_local('/plan', dict(header=dict(frame_id='map'), poses=[
+                dict(pose=dict(position=dict(x=round(x, 3), y=round(y, 3), z=0.))) for x, y in route]))
+
+    node.create_timer(.5, tick_avoid)
     node.create_timer(.2, tick_fast)
     node.create_timer(1., tick_slow)
 

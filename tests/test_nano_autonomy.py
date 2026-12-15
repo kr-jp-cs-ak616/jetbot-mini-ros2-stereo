@@ -1113,3 +1113,12 @@ def test_assess_lists_obstacle_points_for_marking():
     r = m.assess(pts, .103, .03, .5, 0.)
     assert r['state'] == 'blocked'
     assert r['obstacle_xz'] and all(abs(a) <= .06 and abs(b - .46) < .03 for a, b in r['obstacle_xz'])
+
+
+def test_planner_lists_its_marks_as_map_points():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = m.GoalPlanner(walls, point=(1., 0.))
+    assert g.marks_xy() == []
+    g.mark_seen((0., 0., 0.), [(0., .5)])
+    (x, y), = g.marks_xy()
+    assert abs(x - .5) <= .02 and abs(y) <= .02

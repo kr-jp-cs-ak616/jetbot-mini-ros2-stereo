@@ -735,6 +735,12 @@ class GoalPlanner:
             self._inflate()
         return new
 
+    def marks_xy(self, step=1):
+        """Centres of the marked cells (map x, y)."""
+        rows, cols = np.nonzero(self.extra)
+        return [(round(self.x0 + (c + .5) * self.GRID_M, 3), round(self.y0 + (r + .5) * self.GRID_M, 3))
+                for r, c in list(zip(rows, cols))[::step]]
+
     def clear_marks(self):
         """Forget every camera mark (new goal, or the marks shut the goal off)."""
         if self.extra.any():
@@ -1487,6 +1493,7 @@ def main():
     cmd_pub = node.create_publisher(Twist, '/cmd_vel', 1)
     status_pub = node.create_publisher(String, '/nano/autonomy_status', 10)
     status_pub_patrol = node.create_publisher(String, '/nano/patrol_status', 10)
+    avoid_pub = node.create_publisher(String, '/nano/avoid_json', 10)   # marks + route for the web map
     enable = node.create_client(SetBool, '/jetbot/enable')
     args.log.parent.mkdir(parents=True, exist_ok=True)
     log = open(str(args.log), 'a')
@@ -1577,7 +1584,15 @@ def main():
         kind, value = goals[patrol['index']]
         target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
         axle = axle_pose(pose)
-        advice = planner.advise(axle)
+        hit = s.pop('contact_mark', None)
+        if hit is not None and not args.no_avoid:
+            # Bumped into something driving forward (a plain box stereo could not range,
+            # 2026-12-15 06:03): it is right in front of where the bump happened.
+            planner.block_ahead(axle_pose(hit), distance_m=ROBOT_RADIUS_M + .06, width_m=.26)
+            record('avoid_contact_marked', pose=[round(v, 3) for v in hit])
+            advice = planner.advise(axle)
+        else:
+            advice = planner.advise(axle)
         if (advice[0] == 'forward' and camera_blocked and obstacle_xz and not args.no_avoid
                 and p.get('std_m', 1.) <= MARK_MAX_STD_M):
             # Avoidance: put what the camera sees on the planner's map at once and route round
@@ -1689,6 +1704,8 @@ def main():
             stopped = policy.on_contact(kind, now)
         if stopped:
             s['contact_time'] = now
+        if kind in ('bump', 'snag') and contact.command == 'forward' and 'x_m' in pose:
+            s['contact_mark'] = (pose['x_m'], pose['y_m'], math.radians(pose['yaw_deg']))
             if args.execute:
                 cmd_pub.publish(Twist())
 
@@ -1760,6 +1777,9 @@ def main():
                 cv2.imwrite(str(photo_dir / (patrol['snapshot'] + '.jpg')), color)
                 record('waypoint_photo', file=str(photo_dir / (patrol['snapshot'] + '.jpg')), pose=pose_now)
                 patrol['snapshot'] = None
+            route = (getattr(planner, 'last_route', None) or (([], 0.), None))[0][0]
+            avoid_pub.publish(String(data=json.dumps(dict(
+                marks=planner.marks_xy(), route=[[round(float(a), 3), round(float(b), 3)] for a, b in route[::3]]))))
             status_pub_patrol.publish(String(data=json.dumps(dict(
                 goal=list(goals[patrol['index']]), index=patrol['index'], lap=patrol['laps'],
                 advice=list(result['goal'])))))
