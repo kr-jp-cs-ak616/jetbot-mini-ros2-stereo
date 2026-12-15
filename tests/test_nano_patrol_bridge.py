@@ -51,3 +51,10 @@ def test_websocket_codec():
     big = 'x' * 70000
     assert b.ws_frame(big)[:2] == bytes([0x81, 127])
     assert b.to_json_value({'data': b'\x00\xff', 'v': [1.5, float('nan')]}) == {'data': 'AP8=', 'v': [1.5, None]}
+
+
+def test_teleop_keys_map_to_the_nano_drive_commands():
+    assert b.teleop_command(.18, 0.) == (.04, 0.)
+    assert b.teleop_command(-.18, 0.) == (-.04, 0.)
+    assert b.teleop_command(0., -.9) == (0., -.5)
+    assert b.teleop_command(0., 0.) == (0., 0.)

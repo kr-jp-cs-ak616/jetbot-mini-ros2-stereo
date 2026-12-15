@@ -132,6 +132,18 @@ def align_result(kind, pose):
     return 'ABORTED', 'MARKER_NOT_FOUND', '최근 %s초 안에 본 마커가 없음' % FIX_FRESH_S, None
 
 
+TELEOP_HOLD_S = .35        # no key message this long: stop (the web repeats every 100 ms)
+TELEOP_RELEASE_S = 5.      # idle this long: motors off, /cmd_vel publisher removed
+TELEOP_LINEAR, TELEOP_ANGULAR = .04, .5   # the nano's drive magnitudes (nano_autonomy twist_values)
+
+
+def teleop_command(linear, angular):
+    """Web arrow keys (0.18 m/s, 0.9 rad/s) -> the nano's fixed forward and turn commands."""
+    lin = math.copysign(TELEOP_LINEAR, linear) if abs(linear) > 1e-3 else 0.
+    ang = math.copysign(TELEOP_ANGULAR, angular) if abs(angular) > 1e-3 else 0.
+    return lin, ang
+
+
 # ---- WebSocket (RFC 6455, server side, text frames) ----------------------------------------
 def ws_accept_key(key):
     return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
@@ -187,6 +199,7 @@ def main():
     ap.add_argument('--port', type=int, default=9090)
     ap.add_argument('--video-port', type=int, default=8081)
     ap.add_argument('--execute', action='store_true', help='drive (motors on); default: dry runs only')
+    ap.add_argument('--no-teleop', action='store_true', help='ignore the web arrow keys (/cmd_vel_teleop)')
     ap.add_argument('--transform', default=str(PROJECT / 'config/server_map_transform.json'),
                     help='nano map -> server map: {"x", "y", "yaw_deg"} (missing file: identity)')
     ap.add_argument('--image-topic', default='/stereo/left/image_raw/compressed')
@@ -411,6 +424,63 @@ def main():
     node.create_subscription(String, '/inspection/goal', on_goal, 10)
     node.create_subscription(String, '/inspection/goal_cancel', on_cancel, 10)
     node.create_subscription(String, '/patrol/align', on_align, 10)
+
+    # -- web arrow keys: /cmd_vel_teleop -> the nano's /cmd_vel with its motors enabled while used.
+    # The web sends every 100 ms while a key is held and a zero on release; a silent link stops
+    # the robot after TELEOP_HOLD_S. The /cmd_vel publisher exists only while driving
+    # (nano_autonomy refuses to start while another /cmd_vel publisher is on the graph).
+    from geometry_msgs.msg import Twist
+    from std_srvs.srv import SetBool
+    tele = dict(pub=None, last=0., enabled=False, warned=0.)
+    enable_cli = node.create_client(SetBool, '/jetbot/enable')
+
+    def set_enable(value):
+        if not enable_cli.service_is_ready():
+            node.get_logger().warning('teleop: no /jetbot/enable (nano off?)')
+            return False
+        enable_cli.call_async(SetBool.Request(data=value))
+        tele['enabled'] = value
+        return True
+
+    def on_teleop(msg):
+        now = time.monotonic()
+        with lock:
+            busy = s['goal'] is not None
+        if busy:
+            if now - tele['warned'] > 2:
+                node.get_logger().warning('teleop ignored: a goal is running')
+                tele['warned'] = now
+            return
+        lin, ang = teleop_command(msg.linear.x, msg.angular.z)
+        if lin == 0 and ang == 0 and tele['pub'] is None:
+            return
+        if tele['pub'] is None:
+            if not set_enable(True):
+                return
+            tele['pub'] = node.create_publisher(Twist, '/cmd_vel', 1)
+            node.get_logger().info('teleop: motors on')
+        out = Twist()
+        out.linear.x, out.angular.z = lin, ang
+        tele['pub'].publish(out)
+        if lin or ang:
+            tele['last'] = now
+
+    def tick_teleop():
+        if tele['pub'] is None:
+            return
+        idle = time.monotonic() - tele['last']
+        if idle > TELEOP_HOLD_S:
+            tele['pub'].publish(Twist())
+        if idle > TELEOP_RELEASE_S:
+            node.destroy_publisher(tele['pub'])
+            tele['pub'] = None
+            set_enable(False)
+            node.get_logger().info('teleop: motors off')
+
+    if not a.no_teleop:
+        node.create_subscription(Twist, '/cmd_vel_teleop', on_teleop, 10)
+        local['/cmd_vel_teleop'] = True
+        node.create_timer(.1, tick_teleop)
 
     # -- websocket clients
     class Client:
