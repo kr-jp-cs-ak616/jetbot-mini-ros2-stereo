@@ -42,6 +42,10 @@ except ImportError:
     from jetbot_stereo import boundary_walls as bw  # noqa: E402
 
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
+MARK_GRID_M = .02           # obstacle points the planner marks: this grid,
+MARK_BEYOND_M = .3          # ... out to the check distance + this,
+MARK_HALF_WIDTH_M = .35     # ... this far to each side of the centreline
+MARK_MAX_STD_M = .1         # ... and only on a pose this good (a mark off by more misleads)
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
 SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
@@ -109,6 +113,15 @@ def assess(points, camera_height_m, lens_offset_m, check_distance_m, pitch_deg):
     else:
         left = right = 0
     result['side_points'] = [left, right]
+    # Standing points near ahead, on a MARK_GRID_M grid (right +, forward): the planner marks
+    # them and routes round the obstacle (avoid_obstacle).
+    marks = []
+    if len(xyz):
+        near = standing & (xyz[:, 2] <= check_distance_m + MARK_BEYOND_M) & (np.abs(lateral) <= MARK_HALF_WIDTH_M)
+        if near.sum() >= so.MIN_OBSTACLE_POINTS:
+            cells = np.unique(np.round(np.stack([lateral[near], xyz[near, 2]], 1) / MARK_GRID_M).astype(int), axis=0)
+            marks = [(round(float(a) * MARK_GRID_M, 3), round(float(b) * MARK_GRID_M, 3)) for a, b in cells]
+    result['obstacle_xz'] = marks
     hint = None
     if max(left, right) >= so.MIN_OBSTACLE_POINTS and abs(left - right) >= max(20, .2 * max(left, right)):
         hint = 'left' if left < right else 'right'
@@ -706,6 +719,29 @@ class GoalPlanner:
             for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M):
                 self.extra[self.cell(x + along * c - side * s_, y + along * s_ + side * c)] = 255
         self._inflate()
+
+    def mark_seen(self, pose, points):
+        """Mark obstacle points seen by the camera: pose is the body centreline at the lens
+        (centreline_pose), points (right +, forward) in metres. Returns the cells newly marked."""
+        x, y, yaw = pose
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        new = 0
+        for lat, fwd in points:
+            cell = self.cell(x + fwd * c + lat * s_, y + fwd * s_ - lat * c)
+            if not self.extra[cell]:
+                self.extra[cell] = 255
+                new += 1
+        if new:
+            self._inflate()
+        return new
+
+    def clear_marks(self):
+        """Forget every camera mark (new goal, or the marks shut the goal off)."""
+        if self.extra.any():
+            self.extra[:] = 0
+            self._inflate()
+            return True
+        return False
 
     def plan(self, start):
         """Cells from start to the goal (or to the reachable cell nearest it), and the miss (m).
@@ -1400,6 +1436,7 @@ def main():
     parser.add_argument('--contact-bump', type=float, default=CONTACT_BUMP_MS2,
                         help='m/s^2 horizontal acceleration jump taken as a hit (IMU contact check)')
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
+    parser.add_argument('--no-avoid', action='store_true', help='do not mark camera obstacles on the route map')
     parser.add_argument('--no-heading-hold', action='store_true', help='forward pulses without IMU heading hold')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
                         help='surveyed walls (map frame) for the map clearance check; "none" to skip')
@@ -1484,6 +1521,7 @@ def main():
             if patrol['laps'] >= args.laps:
                 return True
         planner.set_goal(**goal_target())
+        planner.clear_marks()
         blocked_spots.clear()
         return False
 
@@ -1500,7 +1538,7 @@ def main():
         return not next_goal(pose, 'skipped_' + reason)
     policy.on_stuck = skip_goal
 
-    def goal_advice(pose_report, pose_age, state, camera_blocked=None):
+    def goal_advice(pose_report, pose_age, state, camera_blocked=None, obstacle_xz=None):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
         p = pose_report or {}
         if not pose_trusted(p, pose_age, pose_std_limit(p, planner.goal, s['walls'])):
@@ -1540,6 +1578,21 @@ def main():
         target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
         axle = axle_pose(pose)
         advice = planner.advise(axle)
+        if (advice[0] == 'forward' and camera_blocked and obstacle_xz and not args.no_avoid
+                and p.get('std_m', 1.) <= MARK_MAX_STD_M):
+            # Avoidance: put what the camera sees on the planner's map at once and route round
+            # it (before: turn away, and only after 3 blocks on one spot a fixed 0.3 m patch).
+            new = planner.mark_seen(centreline_pose(pose), obstacle_xz)
+            _, miss = planner.plan(axle[:2])
+            if miss > planner.REACHED_M:
+                planner.clear_marks()            # the marks closed the way: drop them, keep the old rules
+                record('avoid_cleared', miss_m=round(miss, 2))
+            else:
+                record('avoid_marked', cells=new, points=len(obstacle_xz),
+                       pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
+                advice = planner.advise(axle)
+                if advice[0] == 'forward':
+                    advice = ('turn', 'left' if (sum(a for a, _ in obstacle_xz) > 0) else 'right', .2)
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
@@ -1698,7 +1751,8 @@ def main():
         result = combine(stereo, wall, room)
         if planner is not None:
             result['goal'] = goal_advice(pose_now, pose_age, result['state'],
-                                         result['state'] == 'blocked' and result['source'] in ('stereo', 'wall'))
+                                         result['state'] == 'blocked' and result['source'] in ('stereo', 'wall'),
+                                         stereo.get('obstacle_xz') if result['source'] == 'stereo' else None)
             result = path_forward(result, result['goal'], args.forward_pulse * policy.forward_speed)
             if patrol['snapshot']:
                 # Photo at the waypoint: the hook for later checks (fire, extinguisher).

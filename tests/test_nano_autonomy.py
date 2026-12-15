@@ -1091,3 +1091,25 @@ def test_heading_hold_ticks_are_no_side_snag():
     c.hold_turn_t = 1.
     fired = [c.feed(1. + i * .01, up, (0., 0., math.radians(80.))) for i in range(20)]
     assert not any(fired)
+
+
+def test_planner_routes_round_obstacle_points_the_camera_saw():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = m.GoalPlanner(walls, point=(1., 0.))
+    straight, _ = g.plan((-1., 0.))
+    assert max(abs(p[1]) for p in straight) < .05
+    seen = [(lat / 100., .5 + fwd / 100.) for lat in range(-12, 13, 2) for fwd in (0, 2)]
+    assert g.mark_seen((-1., 0., 0.), seen) > 0
+    around, miss = g.plan((-1., 0.))
+    assert miss < .05
+    assert max(abs(p[1]) for p in around if -.65 < p[0] < -.35) > .2
+    assert g.clear_marks() and not g.clear_marks()
+    assert max(abs(p[1]) for p in g.plan((-1., 0.))[0]) < .05
+
+
+def test_assess_lists_obstacle_points_for_marking():
+    # a box face 0.45 m ahead, 10 cm wide, 3-12 cm high (camera 0.103 m up, level)
+    pts = [(x / 100. + .03, .103 - h / 100., .45) for x in range(-5, 6) for h in range(3, 13)]
+    r = m.assess(pts, .103, .03, .5, 0.)
+    assert r['state'] == 'blocked'
+    assert r['obstacle_xz'] and all(abs(a) <= .06 and abs(b - .46) < .03 for a, b in r['obstacle_xz'])
