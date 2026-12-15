@@ -43,6 +43,7 @@ except ImportError:
     from jetbot_stereo import boundary_walls as bw  # noqa: E402
 
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
+UNREACHABLE_LOOKS = 25         # 'goal unreachable' turns (~0.3 s each, ~1.5 full turns) before giving up the goal
 PEER_FRESH_S = 3.           # peer robot data (/nano/peer_json) older than this is dropped
 PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each costs a replan)
 YIELD_LOOK_M = 1.           # our next this much of route ...
@@ -2038,8 +2039,18 @@ def main():
             # At the reachable cell nearest the goal, not at the goal: the marks closed the way.
             # This was counted as reached (2026-12-16 home run: 'done' 2.16 m short, 4 laps
             # 'reached' on the spot). Turn and look again; the turn limits end the run.
-            record('goal_unreachable', miss_m=advice[1], x_m=round(pose[0], 3), y_m=round(pose[1], 3))
+            patrol['unreachable'] = patrol.get('unreachable', 0) + 1
+            if patrol['unreachable'] == 1 or patrol['unreachable'] % 10 == 0:
+                record('goal_unreachable', miss_m=advice[1], x_m=round(pose[0], 3), y_m=round(pose[1], 3),
+                       times=patrol['unreachable'])
+            if patrol['unreachable'] >= UNREACHABLE_LOOKS:
+                # A full turn and more found no way (2026-12-16 box run: 2 min of turning on the spot).
+                with policy_lock:
+                    policy._stuck('goal_unreachable', monotonic())
+                patrol['unreachable'] = 0
             advice = ('turn', 'left', .3)
+        elif advice[0] != 'done':
+            patrol['unreachable'] = 0
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
