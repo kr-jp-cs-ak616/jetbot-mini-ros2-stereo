@@ -1267,3 +1267,19 @@ def test_pick_offload_takes_newest_fresh_result_for_held_frames():
     assert m.pick_offload(res, frames, now=10.7, last=2.) is None           # already checked
     assert m.pick_offload(res, frames, now=11.2, last=None) is None         # frames too old
     assert m.pick_offload([dict(left_stamp=3., right_stamp=3.01)], frames, 10.7, None) is None  # not held
+
+
+def test_block_ahead_of_a_map_blocked_route_sends_it_round_the_other_side():
+    # 2026-12-16 home run: route up beside the box toward the wall, map check said blocked.
+    import json
+    walls = json.load(open(Path(__file__).resolve().parents[1] / 'scripts' / 'home_room_walls.json'))['walls']
+    g = m.GoalPlanner(walls, point=(1.8, .75))
+    for x in np.arange(.85, 1.25, .02):
+        for y in np.arange(.5, 1., .02):
+            g.extra[g.cell(x, y)] = 255
+    g._inflate()
+    up, _ = g.plan((.62, 1.))
+    assert max(p[1] for p in up) > 1.15
+    g.block_ahead((.62, 1., math.radians(55)), distance_m=.33)
+    down, miss = g.plan((.62, 1.))
+    assert miss < .05 and min(p[1] for p in down) < .35

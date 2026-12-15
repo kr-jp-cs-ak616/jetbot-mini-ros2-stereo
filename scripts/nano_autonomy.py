@@ -44,6 +44,7 @@ except ImportError:
 
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
 BLOCKED_SPOT_GAP_S = .8       # camera-blocked 'forward' advice counts once per this (3 -> block_ahead)
+MAP_SPOT_COUNT = 3           # map-only blocks of a planned forward step on one spot before it is marked
 UNREACHABLE_LOOK_S = 10.       # s of turning to look while the goal is unreachable before giving it up
 PEER_FRESH_S = 3.           # peer robot data (/nano/peer_json) older than this is dropped
 PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each costs a replan)
@@ -2103,6 +2104,25 @@ def main():
                 blocked_spots.clear()
         return advice
 
+    map_spots = []
+
+    def map_blocked_route(p):
+        """The map check keeps 2 pose std + PATH_MARGIN_M off the walls, the planner only
+        RADIUS_M: on a poor pose the route can run where the check never lets it (2026-12-16
+        home run, std 0.11: up beside the box toward the cabinet, right/left for 22 s). After
+        MAP_SPOT_COUNT blocks on one spot, mark the way ahead on the planner's map: it then
+        routes elsewhere (the other side of the box) or gives the goal up."""
+        if monotonic() - patrol.get('map_spot_time', -math.inf) < BLOCKED_SPOT_GAP_S:
+            return
+        patrol['map_spot_time'] = monotonic()
+        axle = axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
+        map_spots.append(axle)
+        near = [q for q in map_spots if math.hypot(q[0] - axle[0], q[1] - axle[1]) < .15]
+        if len(near) >= MAP_SPOT_COUNT:
+            planner.block_ahead(axle, distance_m=.3 + LENS_AHEAD_OF_AXLE_M)
+            record('goal_map_blocked_spot', x_m=p['x_m'], y_m=p['y_m'], yaw_deg=p['yaw_deg'])
+            map_spots.clear()
+
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
              check_ms=[], decision=None, blocked_saved=0, moving_saved=0, pose_time=None,
              pose_hist=collections.deque(maxlen=60), frame_log=dict(left=collections.deque(maxlen=FRAME_KEEP),
@@ -2343,6 +2363,9 @@ def main():
                                          result['state'] == 'blocked' and result['source'] in ('stereo', 'wall'),
                                          seen)
             result = path_forward(result, result['goal'], args.forward_pulse * policy.forward_speed)
+            if (result['goal'] and result['goal'][0] == 'forward' and result['state'] == 'blocked'
+                    and result.get('source') == 'map' and pose_now and 'x_m' in pose_now):
+                map_blocked_route(pose_now)
             if patrol['snapshot']:
                 # Photo at the waypoint: the hook for later checks (fire, extinguisher).
                 photo_dir.mkdir(parents=True, exist_ok=True)
