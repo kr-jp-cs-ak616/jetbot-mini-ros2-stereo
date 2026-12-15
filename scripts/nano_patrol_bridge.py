@@ -78,6 +78,9 @@ class MapTransform:
 AVOID_FRESH_S = 5.    # marks/route from the last check: checks come every ~1-3 s while driving
 
 
+INITIAL_POSE_FILE = PROJECT / 'captures' / 'initial_pose.json'   # web start pose for the next home run
+
+
 def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
@@ -349,6 +352,24 @@ def main():
     for topic in ('/inspection/map_pose', '/odom', '/battery_state', '/inspection/bridge_status',
                   '/inspection/goal_status', '/patrol/align_status'):
         local[topic] = True
+
+    # -- the web's '초기 위치 지정' (click + drag heading) on the home map: the nano has no
+    # marker there, so it goes to the localizer as a replacing seed and is kept in
+    # INITIAL_POSE_FILE, which nano_drive.sh uses once as the next run's start (--pose-hint).
+    home_map = 'home_room' in (a.map_yaml or '')
+    seed_pub = node.create_publisher(String, '/nano/seed_pose', 10)
+
+    def seed_from_web(msg):
+        pp = msg.pose.pose
+        yaw = 2 * math.atan2(pp.orientation.z, pp.orientation.w)
+        x, y, yaw = tf.to_nano(pp.position.x, pp.position.y, yaw)
+        pose = dict(x_m=round(x, 3), y_m=round(y, 3), yaw_deg=round(math.degrees(yaw), 1))
+        INITIAL_POSE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        INITIAL_POSE_FILE.write_text(json.dumps(dict(pose, time=time.time())))
+        data = String(data=json.dumps(dict(pose, replace=True)))
+        for i in range(3):                    # single messages were lost (2026-12-16)
+            threading.Timer(.4 * i, seed_pub.publish, args=(data,)).start()
+        node.get_logger().info('초기 위치 (웹): %s' % pose)
 
     def emit(pub, topic, msg):
         pub.publish(msg)
@@ -720,6 +741,8 @@ def main():
                 msg = pub.msg_type()
                 set_message_fields(msg, m.get('msg', {}))
                 pub.publish(msg)
+                if topic == '/initialpose' and home_map:
+                    seed_from_web(msg)
             elif op == 'call_service' and m.get('service') == '/rosapi/topics':
                 names = node.get_topic_names_and_types()
                 topics = sorted(set([n for n, _ in names]) | set(local) | {a.image_topic})

@@ -25,6 +25,14 @@ ros='source /opt/ros/humble/setup.bash; export ROS_DOMAIN_ID=16'
 source "$project/scripts/nano_env.sh"
 nano_map="${NANO_MAP:-$([[ "$NANO_IP" == 192.168.35.* ]] && echo home || echo school)}"
 home_start="${NANO_HOME_START:-0.30,0.75,0}"
+# The web's '초기 위치 지정' (the bridge writes captures/initial_pose.json): the next home run
+# starts there instead, once (the file is then renamed .used). NANO_HOME_START still wins.
+initial_pose_file="$project/captures/initial_pose.json"
+web_start=""
+if [[ "$nano_map" == home && -z "${NANO_HOME_START:-}" && -f "$initial_pose_file" ]]; then
+    web_start=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("%.3f,%.3f,%.1f" % (d["x_m"], d["y_m"], d["yaw_deg"]))' "$initial_pose_file" 2>/dev/null) \
+        && home_start="$web_start"
+fi
 map_args() {
     [[ "$nano_map" == home ]] && echo "--room /config/nano_autonomy/home_room_walls.json --pose-hint=$home_start --hint-budget 6 --hint-std ${NANO_HOME_STD:-0.05}"
     return 0
@@ -71,6 +79,7 @@ run_autonomy() {   # $1 dry|go, $2 goal, rest options
     [[ "$mode" == go ]] && extra=(--execute --duration 300 ${NANO_GO_OPTS---continuous})
     start_laptop_check
     seed_home_pose
+    [[ -n "$web_start" && "$mode" == go ]] && mv -f "$initial_pose_file" "$initial_pose_file.used"
     trap 'echo; stop_robot; exit 130' INT TERM
     echo "로그: Nano $log"
     if [[ "$nano_map" == home ]]; then echo "지도: 집 (3m x 1.5m), 시작 위치 $home_start"; else echo '지도: 학교 old_map'; fi
