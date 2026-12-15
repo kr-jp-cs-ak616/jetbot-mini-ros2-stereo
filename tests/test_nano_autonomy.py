@@ -1021,3 +1021,14 @@ def test_pose_after_a_contact_is_less_trusted_until_a_fix():
     assert m.after_contact(p, 100., 90.)['std_m'] == pytest.approx(.06 + m.CONTACT_STD_M)   # fix at 80, contact at 90
     assert m.after_contact(dict(p, since_marker_s=5.), 100., 90.)['std_m'] == .06          # fix at 95
     assert m.after_contact(p, 100., None) is p
+
+
+def test_far_wall_beyond_map_range_counts_as_clear():
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 5.]], [[2., 5.], [-2., 5.]], [[-2., 5.], [-2., -2.]]]
+    pose = dict(x_m=0., y_m=-1.5, yaw_deg=90., std_m=.03, source='marker', since_marker_s=0.)
+    saved, m.SURVEY_REGIONS = m.SURVEY_REGIONS, [(-2., 2., -2., 5.)]
+    try:
+        out = m.map_corridor(pose, walls, .5)
+    finally:
+        m.SURVEY_REGIONS = saved
+    assert out['state'] == 'clear' and out['clearance_m'] == pytest.approx(m.MAP_MAX_RANGE_M, abs=.2)

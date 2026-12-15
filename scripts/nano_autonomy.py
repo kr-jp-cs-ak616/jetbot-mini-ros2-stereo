@@ -186,7 +186,7 @@ def wall_corridor(points, lens_offset_m, check_distance_m, half_width_m=WALL_COR
 
 MAP_MAX_STD_M = .10        # nano pose std (grows with motion since the last marker fix)
 MAP_MAX_AGE_S = 1.         # pose report age
-MAP_MAX_RANGE_M = 3.       # a ray that meets no surveyed wall within this is 'unknown'
+MAP_MAX_RANGE_M = 3.       # rays look this far; no surveyed wall within it = clear that far
 ROOM_BOUNDS = (-.45, 1.38, -.43, 1.43)   # x0, x1, y0, y1: inside the surveyed partitions
 SURVEY_REGIONS = [ROOM_BOUNDS]           # replaced by room_walls.json survey_regions when present
 
@@ -474,12 +474,15 @@ def map_corridor(pose_report, walls, check_distance_m, now_age_s=0., max_std_m=M
     if all(math.isfinite(v) for v in sides) and abs(sides[0] - sides[1]) > .1:
         hint = 'left' if sides[0] > sides[1] else 'right'
     if not math.isfinite(ahead):
-        return dict(state='unknown', clearance_m=None, reason='no_wall_hit', turn_hint=hint, **turn)
+        # Inside the surveyed room the outline is closed: no wall within MAP_MAX_RANGE_M ahead
+        # means open floor that far (old_map room, 4.9 m: facing the far wall stalled the
+        # 2026-12-15 m27 run as 'unknown' with stereo 'unknown' too).
+        ahead = MAP_MAX_RANGE_M
     state = 'clear' if ahead - margin > check_distance_m else 'blocked'
     # The route corridor widens by the pose error: at the 07:19 m23 run's contact the
     # partition end was 0.13-0.145 m beside the centreline (path corridor 0.125 'free',
     # pose std 0.055) and path_forward drove on.
-    path = map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M + p.get('std_m', .05))
+    path = min(map_clearance(pose, walls, half_width_m=PATH_HALF_WIDTH_M + p.get('std_m', .05)), MAP_MAX_RANGE_M)
     return dict(state=state, clearance_m=round(ahead, 3), turn_hint=hint, margin_m=round(margin, 3),
                 path_clearance_m=round(path, 3) if math.isfinite(path) else None, **turn)
 
