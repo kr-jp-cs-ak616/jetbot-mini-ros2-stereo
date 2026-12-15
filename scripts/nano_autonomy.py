@@ -129,6 +129,70 @@ def assess(points, camera_height_m, lens_offset_m, check_distance_m, pitch_deg):
     return result
 
 
+FLOOR_END_NEAR_M, FLOOR_END_FAR_M, FLOOR_END_STEP_M = .40, 1.0, .02
+FLOOR_END_SIGMA = 3.5        # Lab distance (in std of the nearest floor) still counted as floor
+FLOOR_END_HALF_WIDTH_M = .12 # corridor checked for the floor's end
+FLOOR_END_RUN_M = .2         # non-floor this far on: an object, not tape on the floor
+FLOOR_END_MARK_HALF_M = .3   # how far to each side its foot is looked for (marks)
+FLOOR_END_MAP_MARGIN_M = .2  # nearer than the map's wall by this: something not on the map
+
+
+def floor_end(color, projection, camera_height_m, pitch_deg, lens_offset_m):
+    """Where the floor in front stops looking like floor: dict(end_m, marks) or None.
+
+    A plain box has no texture for stereo ('unknown'), and then the map said the way was
+    free: the 2026-12-15 06:03 run drove into one. Its face is not floor coloured, so walking
+    the corridor from the nearest seen floor (0.40 m, the colour reference) outwards, the
+    floor 'ends' at its foot. On 396 recorded views it ended only at walls, partitions, an
+    extinguisher or another robot; floor tape ends it for a few cm, hence FLOOR_END_RUN_M.
+    marks: (right +, forward) points along the foot that are not floor, for the planner.
+    """
+    import cv2
+    p = np.asarray(projection, float).reshape(3, 4)
+    lab = cv2.cvtColor(cv2.GaussianBlur(color, (7, 7), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    h, w = lab.shape[:2]
+    c, s_ = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+
+    def pixel(x, z):
+        cam = (x, camera_height_m * c - z * s_, camera_height_m * s_ + z * c)
+        return int(p[0, 0] * cam[0] / cam[2] + p[0, 2]), int(p[1, 1] * cam[1] / cam[2] + p[1, 2])
+
+    def band(z, half):
+        u0, v = pixel(lens_offset_m - half, z)
+        u1, _ = pixel(lens_offset_m + half, z)
+        if not 1 <= v < h - 1:
+            return None, u0
+        return lab[v - 1:v + 2, max(0, u0):min(w, u1)], u0
+
+    depths = np.arange(FLOOR_END_NEAR_M, FLOOR_END_FAR_M + 1e-9, FLOOR_END_STEP_M)
+    ref = [band(z, FLOOR_END_HALF_WIDTH_M)[0] for z in depths[:4]]
+    if any(r is None or not r.size for r in ref):
+        return None
+    ref = np.concatenate([r.reshape(-1, 3) for r in ref])
+    mean, std = ref.mean(0), np.maximum(ref.std(0), 3.)
+
+    def floorlike(seg):
+        return (np.abs(seg - mean) / std).max(axis=2) <= FLOOR_END_SIGMA
+
+    flags = []
+    for z in depths:
+        seg, _ = band(z, FLOOR_END_HALF_WIDTH_M)
+        flags.append(seg is not None and seg.size and floorlike(seg).mean() >= .5)
+    for i, ok in enumerate(flags):
+        if not ok and not any(f for f, d in zip(flags[i:], depths[i:]) if d <= depths[i] + FLOOR_END_RUN_M + 1e-9):
+            z = float(depths[i])
+            seg, u0 = band(z, FLOOR_END_MARK_HALF_M)
+            marks = []
+            if seg is not None and seg.size:
+                off = floorlike(seg).mean(axis=0) < .5
+                for col in np.nonzero(off)[0]:
+                    x = (max(0, u0) + col - p[0, 2]) / p[0, 0] * (camera_height_m * s_ + z * c)
+                    marks.append((round(round(float(x - lens_offset_m) / MARK_GRID_M) * MARK_GRID_M, 3),
+                                  round(z + .01, 3)))
+            return dict(end_m=round(z, 2), marks=sorted(set(marks)))
+    return None
+
+
 def drop_floating(points, camera_height_m, pitch_deg, bin_m=.03, min_grounded=5):
     """Remove high points in depth bins that have no points just above the floor."""
     if not len(points):
@@ -1442,6 +1506,7 @@ def main():
     parser.add_argument('--contact-bump', type=float, default=CONTACT_BUMP_MS2,
                         help='m/s^2 horizontal acceleration jump taken as a hit (IMU contact check)')
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
+    parser.add_argument('--no-floor-end', action='store_true', help='no floor-colour obstacle check')
     parser.add_argument('--no-avoid', action='store_true', help='do not mark camera obstacles on the route map')
     parser.add_argument('--no-heading-hold', action='store_true', help='forward pulses without IMU heading hold')
     parser.add_argument('--room', type=Path, default=Path(__file__).resolve().parent / 'room_walls.json',
@@ -1765,6 +1830,15 @@ def main():
                              offset, args.check_distance)
         std_limit = pose_std_limit(pose_now, planner.goal if planner is not None else None, s['walls'])
         room = map_corridor(pose_now, s['walls'], args.check_distance, pose_age, std_limit)
+        if stereo['state'] != 'clear' and not args.no_floor_end:
+            fe = floor_end(color, info['p'], args.camera_height, args.camera_pitch, offset)
+            ahead = room.get('clearance_m') if room.get('clearance_m') is not None else MAP_MAX_RANGE_M
+            if fe and fe['end_m'] <= args.check_distance + MARK_BEYOND_M and \
+                    fe['end_m'] < ahead - FLOOR_END_MAP_MARGIN_M:
+                stereo = dict(stereo, state='blocked', clearance_m=fe['end_m'], floor_end=fe['end_m'],
+                              obstacle_xz=sorted(set(stereo.get('obstacle_xz') or []) | set(fe['marks'])))
+                if wall['state'] == 'clear':
+                    wall = dict(wall, state='unknown')   # a seen floor line beyond does not clear it
         result = combine(stereo, wall, room)
         if planner is not None:
             result['goal'] = goal_advice(pose_now, pose_age, result['state'],

@@ -1122,3 +1122,29 @@ def test_planner_lists_its_marks_as_map_points():
     g.mark_seen((0., 0., 0.), [(0., .5)])
     (x, y), = g.marks_xy()
     assert abs(x - .5) <= .02 and abs(y) <= .02
+
+
+def _floor_scene(box_from_m=None, tape_at_m=None):
+    """Speckled grey floor seen by a level camera 0.103 m up; a brown box face from a depth
+    or a blue tape strip across the floor."""
+    import cv2
+    rng = np.random.default_rng(1)
+    img = np.clip(rng.normal(150, 6, (240, 320, 3)), 0, 255).astype(np.uint8)
+    p = [200., 0., 160., 0., 0., 200., 120., 0., 0., 0., 1., 0.]
+    row = lambda z: int(200 * .103 / z + 120)
+    if box_from_m:
+        img[:row(box_from_m), 100:260] = (60, 110, 160)
+    if tape_at_m:
+        img[row(tape_at_m + .03):row(tape_at_m), :] = (200, 80, 30)
+    return img, p
+
+
+def test_floor_end_finds_a_plain_box_and_ignores_floor_tape():
+    img, p = _floor_scene()
+    assert m.floor_end(img, p, .103, 0., .0) is None
+    img, p = _floor_scene(box_from_m=.66)
+    r = m.floor_end(img, p, .103, 0., .0)
+    assert abs(r['end_m'] - .66) <= .03 and r['marks']
+    assert all(-.32 <= a <= .32 and abs(b - .67) < .04 for a, b in r['marks'])
+    img, p = _floor_scene(tape_at_m=.6)
+    assert m.floor_end(img, p, .103, 0., .0) is None
