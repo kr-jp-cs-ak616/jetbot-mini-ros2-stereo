@@ -114,4 +114,4 @@ exec ros2 launch jetbot_stereo stereo.launch.py \
     mapping:=true start_capture:=false start_rectification:=false \
     calibration_dir:="$project_dir/calibration" \
     topic_queue_size:="$queue_size" sync_queue_size:="$queue_size" \
-    database_path:="$database" viz:="$viz" rtabmap_cfg:="$rtabmap_cfg" wall_scan:="$wall_scan"
+    database_path:="$database" viz:="$viz" ${rtabmap_cfg:+rtabmap_cfg:="$rtabmap_cfg"} wall_scan:="$wall_scan"
