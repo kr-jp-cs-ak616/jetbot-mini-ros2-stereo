@@ -996,7 +996,7 @@ class ContactMonitor:
         self.peak['bump_ms2'] = max(self.peak['bump_ms2'], jump)
         self.peak['rate_dps'] = max(self.peak['rate_dps'], abs(rate))
         if self.command in ('forward', 'reverse'):
-            if jump > self.bump_ms2:
+            if jump > self.bump_ms2 and now - self.hold_turn_t > HOLD_SNAG_IGNORE_S:
                 return self._fire('bump')
             if abs(rate) > CONTACT_FORWARD_YAW_DPS and now - self.hold_turn_t > HOLD_SNAG_IGNORE_S:
                 self.over_since = now if self.over_since is None else self.over_since
@@ -1017,9 +1017,12 @@ class ContactMonitor:
         return kind
 
 
-HOLD_START_DEG = 3.     # forward pulse off its starting heading by this much: correct
-HOLD_STOP_DEG = 1.      # ... until within this (in-place turn ticks overshoot ~1-2 deg)
-HOLD_SNAG_IGNORE_S = .3 # yaw from a correction tick is not a side snag
+HOLD_START_DEG = 4.     # forward pulse off its starting heading by this much: one turn tick
+HOLD_SETTLE_S = .3      # then drive on this long before judging again: the motors lag the
+                        # command, and back-to-back ticks swung the heading +-7 deg (2026-12-15
+                        # 05:57 m30 run, 6-28 ticks a pulse)
+HOLD_SNAG_IGNORE_S = .3 # yaw and jolt from a correction tick are no snag or bump (05:57:26 a
+                        # tick read as a 4.04 m/s2 bump)
 
 
 class HeadingHold:
@@ -1027,7 +1030,7 @@ class HeadingHold:
     send. The driver clamps every wheel to min_pwm 100, so a forward twist with a small
     angular part drives both wheels at 100: steering while driving is impossible. Instead,
     when the heading drifts HOLD_START_DEG off the pulse's start, the forward command is
-    swapped for in-place turn ticks (~4 deg per 50 ms) until within HOLD_STOP_DEG.
+    swapped for one in-place turn tick (~4 deg in 50 ms), then HOLD_SETTLE_S of driving.
     (2026-12-15 afternoon, new battery: forward pulses yawed ~40 deg/m to the right.)"""
 
     def __init__(self):
@@ -1035,28 +1038,21 @@ class HeadingHold:
         self.total_ticks = 0
 
     def start(self):
-        self.yaw, self.correcting, self.ticks, self.peak = 0., None, 0, 0.
+        self.yaw, self.ticks, self.peak, self.last_tick = 0., 0, 0., -math.inf
 
     def feed(self, dt, rate_dps):
         if rate_dps is not None:
             self.yaw += rate_dps * dt
             self.peak = max(self.peak, abs(self.yaw))
 
-    def command(self, base):
+    def command(self, base, now):
         """The command to send instead of base ('forward' may become 'left' / 'right')."""
-        if base != 'forward':
-            self.correcting = None
+        if base != 'forward' or now - self.last_tick < HOLD_SETTLE_S or abs(self.yaw) <= HOLD_START_DEG:
             return base
-        err = -self.yaw                       # turn left (ccw +) when yawed right
-        if self.correcting == 'left' and err <= HOLD_STOP_DEG or \
-                self.correcting == 'right' and err >= -HOLD_STOP_DEG:
-            self.correcting = None
-        if self.correcting is None and abs(err) > HOLD_START_DEG:
-            self.correcting = 'left' if err > 0 else 'right'
-        if self.correcting:
-            self.ticks += 1
-            self.total_ticks += 1
-        return self.correcting or 'forward'
+        self.last_tick = now
+        self.ticks += 1
+        self.total_ticks += 1
+        return 'left' if self.yaw < 0 else 'right'     # yawed right (cw, -): turn left
 
 
 def after_contact(pose_report, now, contact_time):
@@ -1867,7 +1863,7 @@ def main():
                 s['pulses'][-1] = (start, kind, max(0., policy.until - start))
             if args.execute:
                 twist = Twist()
-                sent = command if args.no_heading_hold else hold.command(command)
+                sent = command if args.no_heading_hold else hold.command(command, monotonic())
                 if sent != command:
                     contact.hold_turn_t = monotonic()
                 twist.linear.x, twist.angular.z = twist_values(sent)

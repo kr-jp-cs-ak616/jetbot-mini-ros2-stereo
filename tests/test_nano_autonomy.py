@@ -1066,21 +1066,20 @@ def test_point_goal_with_an_arrival_heading_turns_to_it_on_the_spot():
 
 def test_heading_hold_turns_back_when_a_forward_pulse_drifts():
     h = m.HeadingHold()
-    assert h.command('forward') == 'forward'
-    for _ in range(10):                    # drifting right at 40 deg/s for 0.1 s: -4 deg
-        h.feed(.01, -40.)
-    assert h.command('forward') == 'left'
-    h.feed(.05, 50.)                       # the tick turned it back to -1.5 deg
-    assert h.command('forward') == 'left'
-    h.feed(.02, 50.)                       # -0.5: within HOLD_STOP_DEG
-    assert h.command('forward') == 'forward'
-    assert h.ticks == 2
-    for _ in range(4):
-        h.feed(.01, 100.)                  # +3.5 deg: correct to the right
-    assert h.command('forward') == 'right'
-    assert h.command('left') == 'left'     # other commands pass through, correction dropped
+    assert h.command('forward', 0.) == 'forward'
+    for _ in range(10):                    # drifting right at 50 deg/s for 0.1 s: -5 deg
+        h.feed(.01, -50.)
+    assert h.command('forward', 1.) == 'left'
+    assert h.command('forward', 1.05) == 'forward'      # settling after the tick
+    assert h.command('forward', 1.35) == 'left'         # still -5: another tick
+    h.feed(.1, 80.)                                     # +3: inside the dead band
+    assert h.command('forward', 1.7) == 'forward'
+    h.feed(.05, 80.)                                    # +7: correct to the right
+    assert h.command('forward', 2.1) == 'right'
+    assert h.command('left', 3.) == 'left'              # other commands pass through
+    assert h.ticks == 3
     h.start()
-    assert h.command('forward') == 'forward' and h.yaw == 0.
+    assert h.command('forward', 4.) == 'forward' and h.yaw == 0.
 
 
 def test_heading_hold_ticks_are_no_side_snag():
