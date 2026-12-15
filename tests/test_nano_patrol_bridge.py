@@ -72,3 +72,10 @@ def test_client_frame_is_masked_and_readable():
     assert frame[1] & 0x80
     op, payload, fin = b.ws_read_frame(io.BytesIO(frame).read)
     assert op == 1 and payload == b'{"op":"x"}' and fin
+
+
+def test_remaining_route_from_the_peer_on_and_empty_at_its_end():
+    route = [(x / 100., 0.) for x in range(0, 201)]
+    rest = b.remaining_route(route, (1., .05))
+    assert rest[0] == [1.0, 0.0] and rest[-1] == [2.0, 0.0] and len(rest) == 11
+    assert b.remaining_route(route, (1.9, 0.)) == []

@@ -1160,3 +1160,23 @@ def test_planner_routes_round_the_other_robot_and_keeps_its_own_spot_free():
     assert all(math.hypot(x, y) > .22 + g.RADIUS_M - .03 for x, y in route)
     assert g.set_peer([], [])
     assert max(abs(p[1]) for p in g.plan((-1., 0.))[0]) < .05
+
+
+def test_route_conflict_with_the_peer_route_and_body():
+    route = [(x / 10., 0.) for x in range(0, 30)]          # straight east, 3 m
+    assert m.route_conflict(route, [], []) is None
+    crossing = [(0.6, y / 10.) for y in range(-10, 11)]   # the peer crosses 0.6 m ahead
+    assert m.route_conflict(route, [], crossing) == pytest.approx(.1, abs=.05)
+    far = [(2.5, y / 10.) for y in range(-10, 11)]        # crossing beyond the 1 m look-ahead
+    assert m.route_conflict(route, [], far) is None
+    assert m.route_conflict(route, [dict(x=.9, y=.3, radius_m=.22)], []) is not None
+    assert m.route_conflict(route, [dict(x=.9, y=1., radius_m=.22)], []) is None
+
+
+def test_policy_stands_while_yielding():
+    p = m.Policy(settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='clear', clearance_m=None, goal=('wait', .3)), .1)
+    p.on_status(OK, .2); p.on_image(.2)
+    assert p.step(.2) == ('stop', 'yield') and p.counts['yield'] == 1
+    assert p.step(.3) == ('stop', 'waiting_for_view')

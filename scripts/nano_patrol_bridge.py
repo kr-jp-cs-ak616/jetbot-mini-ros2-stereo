@@ -234,7 +234,29 @@ def ws_client_frame(text):
     return head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
 
 
-def peer_message(peer_pose, peer_pts, nano_xy, name='waffle-pi'):
+PEER_ROUTE_STEP_M = .1   # its planned route thinned to this spacing
+PEER_ROUTE_MAX_S = 180.  # a route older than this is dropped
+PEER_ROUTE_DONE_M = .3   # ... and when the peer is this near its end
+
+
+def remaining_route(route, pose):
+    """The part of a route (map x, y list) from the point nearest pose on, thinned to
+    PEER_ROUTE_STEP_M; [] once pose is within PEER_ROUTE_DONE_M of its end."""
+    if len(route) < 2 or pose is None:
+        return []
+    if math.hypot(route[-1][0] - pose[0], route[-1][1] - pose[1]) <= PEER_ROUTE_DONE_M:
+        return []
+    i = min(range(len(route)), key=lambda k: math.hypot(route[k][0] - pose[0], route[k][1] - pose[1]))
+    out = [route[i]]
+    for q in route[i + 1:]:
+        if math.hypot(q[0] - out[-1][0], q[1] - out[-1][1]) >= PEER_ROUTE_STEP_M:
+            out.append(q)
+    if out[-1] != route[-1]:
+        out.append(route[-1])
+    return [[round(x, 3), round(y, 3)] for x, y in out]
+
+
+def peer_message(peer_pose, peer_pts, nano_xy, name='waffle-pi', route=()):
     """What the nano gets about the peer: its footprint and its lidar points near the nano
     (thinned; none on the nano itself, which a lidar at nano height would see)."""
     robots = [dict(name=name, x=round(peer_pose[0], 3), y=round(peer_pose[1], 3),
@@ -246,7 +268,8 @@ def peer_message(peer_pose, peer_pts, nano_xy, name='waffle-pi'):
             if d > PEER_REACH_M or d < NANO_RADIUS_M + .1:
                 continue
         cells.add((round(x / PEER_GRID_M), round(y / PEER_GRID_M)))
-    return dict(robots=robots, pts=[[round(cx * PEER_GRID_M, 3), round(cy * PEER_GRID_M, 3)] for cx, cy in sorted(cells)])
+    return dict(robots=robots, pts=[[round(cx * PEER_GRID_M, 3), round(cy * PEER_GRID_M, 3)] for cx, cy in sorted(cells)],
+                route=remaining_route(list(route), peer_pose))
 
 
 # ---- the bridge -----------------------------------------------------------------------------
@@ -408,14 +431,16 @@ def main():
 
     # -- peer robot: read its map pose and lidar (map frame), send ours
     peer_pub = node.create_publisher(String, '/nano/peer_json', 10)
-    peer = dict(pose=None, pose_t=None, pts=[], sock=None)
+    peer = dict(pose=None, pose_t=None, pts=[], sock=None, route=[], route_t=None)
 
     def peer_loop(host, port):
         while True:
             try:
                 sock = ws_client_connect(host, port)
                 for topic, typ in (('/inspection/map_pose', 'geometry_msgs/msg/PoseStamped'),
-                                   ('/inspection/scan_map', 'std_msgs/msg/String')):
+                                   ('/inspection/scan_map', 'std_msgs/msg/String'),
+                                   ('/plan', 'nav_msgs/msg/Path'),
+                                   ('/inspection/goal_status', 'std_msgs/msg/String')):
                     sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ))))
                 sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic='/inspection/peer_obstacles',
                                                              type='std_msgs/msg/String'))))
@@ -440,6 +465,15 @@ def main():
                     elif m['topic'] == '/inspection/scan_map':
                         pts = json.loads(m['msg']['data']).get('pts', [])
                         peer['pts'] = [tf.to_nano(px, py)[:2] for px, py in pts]
+                    elif m['topic'] == '/plan':
+                        # Nav2 plans once per goal (and on replans): keep it until done
+                        peer['route'] = [tf.to_nano(q['pose']['position']['x'], q['pose']['position']['y'])[:2]
+                                         for q in m['msg'].get('poses', [])]
+                        peer['route_t'] = time.monotonic()
+                    elif m['topic'] == '/inspection/goal_status':
+                        st = json.loads(m['msg']['data']).get('state', '')
+                        if st in ('SUCCEEDED', 'FAILED', 'CANCELED', 'CANCELLED', 'ABORTED', 'REJECTED'):
+                            peer['route'] = []
             except Exception as error:
                 peer['sock'] = None
                 node.get_logger().warning('peer %s:%d: %s (retry in 5 s)' % (host, port, error))
@@ -449,8 +483,11 @@ def main():
         now = time.monotonic()
         p = s['pose'] or {}
         nano = (p['x_m'], p['y_m']) if p.get('x_m') is not None else None
+        if peer['route_t'] is not None and now - peer['route_t'] > PEER_ROUTE_MAX_S:
+            peer['route'] = []
         if peer['pose'] is not None and now - peer['pose_t'] <= PEER_FRESH_S:
-            peer_pub.publish(String(data=json.dumps(peer_message(peer['pose'], peer['pts'], nano))))
+            peer_pub.publish(String(data=json.dumps(peer_message(peer['pose'], peer['pts'], nano,
+                                                                 route=peer['route']))))
         sock = peer['sock']
         if sock is not None and nano is not None:
             ax, ay, ayaw = na.axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
@@ -459,7 +496,8 @@ def main():
             marks = [list(tf.to_server(x, y)[:2]) for x, y in (av or {}).get('marks', [])]
             body = dict(robots=[dict(name='jetbot-nano', x=round(sx, 3), y=round(sy, 3),
                                      yaw_deg=round(math.degrees(syaw), 1), radius_m=NANO_RADIUS_M)],
-                        pts=[[round(x, 3), round(y, 3)] for x, y in marks])
+                        pts=[[round(x, 3), round(y, 3)] for x, y in marks],
+                        route=[list(tf.to_server(x, y)[:2]) for x, y in (av or {}).get('route', [])])
             try:
                 sock.sendall(ws_client_frame(json.dumps(dict(op='publish', topic='/inspection/peer_obstacles',
                                                              msg=dict(data=json.dumps(body))))))

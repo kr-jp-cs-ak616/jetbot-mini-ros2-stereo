@@ -44,6 +44,30 @@ except ImportError:
 SIDE_REACH_M = 1.0          # obstacle points nearer than this count for the turn side
 PEER_FRESH_S = 3.           # peer robot data (/nano/peer_json) older than this is dropped
 PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each costs a replan)
+YIELD_LOOK_M = 1.           # our next this much of route ...
+YIELD_GAP_M = .5            # ... within this of the peer's remaining route (or body + margin): wait
+YIELD_BODY_MARGIN_M = .15   # added to both radii for 'too near the peer itself'
+YIELD_MAX_S = 20.           # waited this long: route round the peer's route band, if there is a way
+
+
+def route_conflict(route, peer_robots, peer_route, look_m=YIELD_LOOK_M, gap_m=YIELD_GAP_M,
+                   own_radius_m=.125):    # ROBOT_RADIUS_M (defined further down)
+    """Distance (m, along our route) to where it meets the peer's path or body, else None.
+    route: our planned (x, y) points from where we stand."""
+    along, prev = 0., None
+    for q in route:
+        if prev is not None:
+            along += math.hypot(q[0] - prev[0], q[1] - prev[1])
+            if along > look_m:
+                break
+        prev = q
+        for r in peer_robots:
+            if math.hypot(q[0] - r['x'], q[1] - r['y']) <= r.get('radius_m', .22) + own_radius_m + YIELD_BODY_MARGIN_M:
+                return round(along, 2)
+        for p in peer_route:
+            if math.hypot(q[0] - p[0], q[1] - p[1]) <= gap_m:
+                return round(along, 2)
+    return None
 MARK_GRID_M = .02           # obstacle points the planner marks: this grid,
 MARK_BEYOND_M = .3          # ... out to the check distance + this,
 MARK_HALF_WIDTH_M = .35     # ... this far to each side of the centreline
@@ -1365,6 +1389,12 @@ class Policy:
                 return self._end('goal_reached')
             if goal[0] == 'end':
                 return self._end(goal[1])
+            if goal[0] == 'wait':
+                # yielding to the other robot: stand, look again
+                self.counts['yield'] = self.counts.get('yield', 0) + 1
+                self.turns = 0
+                self.check, self.stopped_at = None, now
+                return 'stop', 'yield'
             if goal[0] == 'turn':
                 self.goal_turns += 1
                 if self.goal_turns > self.max_goal_turns:
@@ -1532,6 +1562,7 @@ def main():
                         help='m/s^2 horizontal acceleration jump taken as a hit (IMU contact check)')
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
     parser.add_argument('--no-floor-end', action='store_true', help='no floor-colour obstacle check')
+    parser.add_argument('--no-yield', action='store_true', help='do not wait for the other robot')
     parser.add_argument('--no-peer', action='store_true', help='ignore the other robot (/nano/peer_json)')
     parser.add_argument('--no-avoid', action='store_true', help='do not mark camera obstacles on the route map')
     parser.add_argument('--no-heading-hold', action='store_true', help='forward pulses without IMU heading hold')
@@ -1713,6 +1744,38 @@ def main():
                 advice = planner.advise(axle)
                 if advice[0] == 'forward':
                     advice = ('turn', 'left' if (sum(a for a, _ in obstacle_xz) > 0) else 'right', .2)
+        if advice[0] == 'forward' and peer and not args.no_yield:
+            # Yield to the other robot: wait where our next metre meets its route or body;
+            # after YIELD_MAX_S, route round its route band if that leaves a way.
+            route = ((getattr(planner, 'last_route', None) or (([], 0.), None))[0][0])
+            meet = route_conflict(route, peer.get('robots', []), peer.get('route', []))
+            if meet is None:
+                if s.get('yield_since') is not None:
+                    record('yield_end', waited_s=round(monotonic() - s['yield_since'], 1))
+                s['yield_since'] = None
+            else:
+                if s.get('yield_since') is None:
+                    s['yield_since'] = s['yield_last'] = monotonic()
+                    record('yield_start', meet_m=meet, peer=[[r.get('x'), r.get('y')] for r in peer.get('robots', [])])
+                waited = monotonic() - s['yield_since']
+                if patrol['since'] is not None:      # waiting does not count against the goal's time
+                    patrol['since'] += monotonic() - s.get('yield_last', monotonic())
+                s['yield_last'] = monotonic()
+                detour = None
+                if waited > YIELD_MAX_S:
+                    band = [tuple(q) for q in peer.get('route', [])]
+                    planner.set_peer(peer.get('robots', []), [tuple(q) for q in peer.get('pts', [])] + band,
+                                     keep_clear=axle[:2])
+                    s['peer_applied'] = (monotonic(), peer.get('robots', []))
+                    _, miss = planner.plan(axle[:2])
+                    if miss <= planner.REACHED_M:
+                        detour = planner.advise(axle)
+                        record('yield_detour', waited_s=round(waited, 1))
+                        s['yield_since'] = None
+                if detour is not None:
+                    advice = detour
+                else:
+                    advice = ('wait', meet)
         if advice[0] == 'done' and not target_seen:
             advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
         if advice[0] == 'done':
