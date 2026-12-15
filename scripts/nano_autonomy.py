@@ -83,6 +83,7 @@ DEPTH_MARK_MIN_POINTS = 6   # ... with this many points in a cell, go on the rou
                             # robot clear of a box beside the way before a corner reaches it
 DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (partitions beside the
                             # robot: re-marked off by the pose error they would narrow passages)
+PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
 SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
                             # something with a front corner (06:57:31, 11.5 deg, no bump; normal
                             # pulses peak at 5.4 deg)
@@ -1829,7 +1830,15 @@ def main():
             math.hypot(a['x'] - b['x'], a['y'] - b['y']) > .1 for a, b in zip(last[1], robots))
         if moved or monotonic() - last[0] > PEER_REFRESH_S:
             s['peer_applied'] = (monotonic(), robots)
-            if planner.set_peer(robots, [tuple(q) for q in (peer or {}).get('pts', ())], keep_clear=axle[:2]) and moved:
+            # A robot standing on our goal (it is about to leave: the TurtleBot at M28 while we
+            # are sent there) would make the goal unreachable, and A* over the whole grid took
+            # ~9.5 s a check (2026-12-15 07:39-07:41, checks every 21 s). Leave it and its points
+            # off the route map; route_conflict still stops us short of its body.
+            gx, gy = planner.goal
+            on_goal = lambda x, y, r=0.: math.hypot(x - gx, y - gy) < r + PEER_GOAL_CLEAR_M
+            route_robots = [r for r in robots if not on_goal(r['x'], r['y'], r.get('radius_m', .22))]
+            pts = [tuple(q) for q in (peer or {}).get('pts', ()) if not on_goal(q[0], q[1])]
+            if planner.set_peer(route_robots, pts, keep_clear=axle[:2]) and moved:
                 record('peer_update', robots=[[r.get('x'), r.get('y')] for r in robots],
                        points=len((peer or {}).get('pts', [])))
         if planner.expire_marks():
