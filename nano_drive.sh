@@ -35,7 +35,9 @@ run_autonomy() {   # $1 dry|go, $2 goal, rest options
     local mode="$1" goal="${2:?목표를 주세요: 예) 24 또는 m24,m25}"; shift 2
     local log="/tmp/jetbot-home/nano_autonomy_logs/autonomy-$mode-$(date +%Y%m%d-%H%M%S).jsonl"
     local extra=(--duration 20)
-    [[ "$mode" == go ]] && extra=(--execute --duration 300)
+    # go: continuous driving by default (checks while moving, clear views extend the pulse);
+    # NANO_GO_OPTS= (empty) for stop-and-go
+    [[ "$mode" == go ]] && extra=(--execute --duration 300 ${NANO_GO_OPTS---continuous})
     trap 'echo; stop_robot; exit 130' INT TERM
     echo "로그: Nano $log"
     nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") ${extra[*]} $* --log $log" \
