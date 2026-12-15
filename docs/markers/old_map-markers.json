@@ -1,0 +1,36 @@
+{
+ "frame_id": "map",
+ "description": "old_map room (team_project3 ros/maps/old_map, 2026-12-14): markers 26-30 tape-surveyed 2026-12-14 from the floor plan corners (scripts/walls_from_plan.py)",
+ "markers": {
+  "26": {
+   "x_m": -0.676,
+   "y_m": -0.966,
+   "normal_yaw_deg": 0.0,
+   "side_m": 0.15
+  },
+  "27": {
+   "x_m": 2.429,
+   "y_m": 1.832,
+   "normal_yaw_deg": -90.0,
+   "side_m": 0.15
+  },
+  "28": {
+   "x_m": 4.224,
+   "y_m": 0.544,
+   "normal_yaw_deg": 180.0,
+   "side_m": 0.15
+  },
+  "29": {
+   "x_m": 2.742,
+   "y_m": -1.568,
+   "normal_yaw_deg": 90.0,
+   "side_m": 0.15
+  },
+  "30": {
+   "x_m": 0.655,
+   "y_m": -2.268,
+   "normal_yaw_deg": 90.0,
+   "side_m": 0.15
+  }
+ }
+}

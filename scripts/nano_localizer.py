@@ -164,6 +164,9 @@ def vertical_rate(gyro, up):
     return sum(g * u for g, u in zip(gyro, up))
 
 
+HEAD_ON_FLIP_DEG = 8.       # both PnP solutions within this yaw: no real ambiguity
+
+
 def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
     """Pick one of the two planar-marker PnP solutions, or None when it stays ambiguous.
 
@@ -182,6 +185,9 @@ def choose_solution(candidates, anchor, previous_yaw=None, ambiguity_ratio=2.):
         return None
     if len(valid) == 1 or valid[1][0] > ambiguity_ratio * max(valid[0][0], .05):
         return valid[0]
+    flip = valid[1][3][2] - valid[0][3][2]
+    if abs(math.atan2(math.sin(flip), math.cos(flip))) <= math.radians(HEAD_ON_FLIP_DEG):
+        return valid[0]           # seen head-on: the two solutions nearly agree, either is fine
     if previous_yaw is None:
         return None
 
