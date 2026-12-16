@@ -26,6 +26,45 @@ import numpy as np  # noqa: E402
 import nano_autonomy as na  # noqa: E402
 import stereo_obstacle as so  # noqa: E402
 
+VIEW_EVERY_S = .2   # the --show window / view topic at most 5 times a second
+
+
+def check_view(cv2, color, disparity, image, geometry, args, stats=''):
+    """What the laptop judged on one pair: left image with the standing points (red, as the web
+    map's red points), the floor end (orange), the state; the depth colour image beside it."""
+    view = color.copy()
+    xyz, rows, cols = so.points_from_disparity(disparity, geometry)
+    st = image['stereo']
+    if len(xyz):
+        lev = so.level_points(xyz, args.camera_pitch)
+        h, _ = so.floor_heights(lev, args.camera_height)
+        lat = lev[:, 0] - geometry['baseline'] / 2
+        standing = ((h >= so.OBSTACLE_MIN_HEIGHT_M) & (h <= so.OBSTACLE_MAX_HEIGHT_M)
+                    & (lev[:, 2] >= na.MIN_DEPTH_M) & (lev[:, 2] <= na.DEPTH_MARK_REACH_M)
+                    & (np.abs(lat) <= na.DEPTH_MARK_HALF_M))
+        k = view.shape[1] / disparity.shape[1]
+        mask = np.zeros(view.shape[:2], np.uint8)
+        rr = np.clip((rows[standing] * k).astype(int), 0, mask.shape[0] - 1)
+        cc = np.clip((cols[standing] * k).astype(int), 0, mask.shape[1] - 1)
+        mask[rr, cc] = 255
+        view[cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0] = (0, 0, 255)
+    fe = image.get('floor_end')
+    if fe:
+        cv2.putText(view, 'floor ends %.2f m' % fe['end_m'], (8, view.shape[0] - 12),
+                    cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 140, 255), 2)
+    depth = cv2.imdecode(np.frombuffer(na.depth_color_jpeg(cv2, disparity, geometry), np.uint8), cv2.IMREAD_COLOR)
+    depth = cv2.resize(depth, (view.shape[1], view.shape[0]), interpolation=cv2.INTER_NEAREST)
+    out = np.hstack([view, depth])
+    text = 'stereo %s  clear %s  red cells %d  %s' % (
+        st.get('state'), '-' if st.get('clearance_m') is None else '%.2f m' % st['clearance_m'],
+        len(st.get('depth_xz') or []), stats)
+    cv2.rectangle(out, (0, 0), (out.shape[1], 30), (0, 0, 0), -1)
+    cv2.putText(out, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 1)
+    cv2.putText(out, 'depth: red near .. blue 2.5 m', (view.shape[1] + 8, out.shape[0] - 12),
+                cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 255, 255), 1)
+    return out
+
+
 SYNC_S = .04      # left/right header stamps at most this far apart (as on the nano)
 
 
@@ -50,6 +89,8 @@ def main():
     parser.add_argument('--wall-scale', type=float, default=1.)
     parser.add_argument('--no-floor-end', action='store_true')
     parser.add_argument('--no-depth-topics', action='store_true', help='only /laptop/check')
+    parser.add_argument('--show', action='store_true',
+                        help='window with what each check saw (also /laptop/check_view/compressed)')
     args = parser.parse_args()
 
     import collections
@@ -66,7 +107,8 @@ def main():
                   node.create_publisher(CameraInfo, '/stereo/depth/camera_info', 1),
                   node.create_publisher(LaserScan, '/nano/obstacle_scan', 1))
     color_pub = node.create_publisher(CompressedImage, '/stereo/depth_color/compressed', 1)
-    s = dict(infos={}, frames=dict(left=collections.deque(maxlen=6), right=collections.deque(maxlen=6)),
+    view_pub = node.create_publisher(CompressedImage, '/laptop/check_view/compressed', 1)
+    s = dict(view_pub=view_pub, view_time=0., rate='', infos={}, frames=dict(left=collections.deque(maxlen=6), right=collections.deque(maxlen=6)),
              last=None, rect=None, geometry=None, checker=None, done=[], report=monotonic())
 
     def on_info(side, m):
@@ -103,6 +145,7 @@ def loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, Camer
             if done:
                 log.info('%.1f checks/s, check %d ms, frame age at send %d ms (median)' % (
                     len(done) / 5., np.median([d[0] for d in done]), np.median([d[1] for d in done])))
+                s['rate'] = '%.1f checks/s  %d ms' % (len(done) / 5., np.median([d[0] for d in done]))
             else:
                 log.info('no stereo pairs (nano cameras on? ROS_DOMAIN_ID=16, ROS_STATIC_PEERS?)')
         if {'left', 'right'} - set(s['infos']):
@@ -133,6 +176,18 @@ def loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, Camer
                 jpg.header.stamp, jpg.header.frame_id, jpg.format = left.header.stamp, 'stereo_left', 'jpeg'
                 jpg.data = na.depth_color_jpeg(cv2, disparity, s['geometry'])
                 color_pub.publish(jpg)
+            if args.show and monotonic() - s['view_time'] >= VIEW_EVERY_S:
+                s['view_time'] = monotonic()
+                view = check_view(cv2, color, disparity, image, s['geometry'], args, s['rate'])
+                msg = CompressedImage()
+                msg.header.stamp, msg.header.frame_id, msg.format = left.header.stamp, 'stereo_left', 'jpeg'
+                msg.data = cv2.imencode('.jpg', view, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+                s['view_pub'].publish(msg)
+                try:
+                    cv2.imshow('laptop check (nano stereo)', view)
+                    cv2.waitKey(1)
+                except cv2.error:            # no display: the topic only
+                    pass
         except Exception as error:   # an odd frame: skip it
             log.warn('check: %r' % error)
 

@@ -57,7 +57,8 @@ start_laptop_check() {   # image half of the checks on this laptop (scripts/lapt
     mkdir -p "$project/captures"
     (set +u; source /opt/ros/jazzy/setup.bash; source "$project/scripts/nano_env.sh"
      export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET PYTHONUNBUFFERED=1
-     nohup python3 "$project/scripts/laptop_check.py" >> "$project/captures/laptop_check.log" 2>&1 &)
+     view=(); [[ -n "${DISPLAY:-}" && -z "${NANO_NO_VIEW:-}" ]] && view=(--show)   # window of each check
+     nohup python3 "$project/scripts/laptop_check.py" "${view[@]}" >> "$project/captures/laptop_check.log" 2>&1 &)
     echo '노트북 장애물 판독 시작 (로그: captures/laptop_check.log)'
     sleep 3
 }
