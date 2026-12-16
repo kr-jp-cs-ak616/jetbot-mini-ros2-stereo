@@ -9,10 +9,11 @@ Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (or
 publishes nothing and changes nothing on the TurtleBot. Each detected surveyed marker gives the
 camera pose (explore_localize.camera_pose), moved back to base_footprint by the static camera
 offset; printed next to AMCL and the difference. The TurtleBot's camera_info is empty
-(uncalibrated), so fx falls back to --fx: 1357 px, the IMX219 (3.04 mm lens, 1.12 um pixels) in its
+(uncalibrated), so fx falls back to --fx: 1306 px (measured), near the IMX219 (3.04 mm lens, 1.12 um pixels: 1357 px) in its
 2x2-binned 1640x1232 mode, of which the 640x480 image is the centre crop (about 26.5 deg wide, not
 the full 62.2 deg). Checked 2026-12-16: marker 29 about 330 px tall at 0.61 m measured from the wall
-gives 1342 px. The 62.2 deg guess made every range about 2.5x too short.
+gives 1342 px; marker 29 at 0.695 m tape-measured perpendicular (0.722 m with 1357) gives 1306,
+the default. The 62.2 deg guess made every range about 2.5x too short.
 """
 
 import argparse
@@ -32,7 +33,7 @@ from explore_localize import camera_pose, load_markers, rodrigues  # noqa: E402
 from nano_patrol_bridge import ws_client_connect, ws_client_frame, ws_read_frame  # noqa: E402
 from record_aruco_range_sample import marker_detector, tag_observation  # noqa: E402
 
-DEFAULT_FX_PX = 1357.
+DEFAULT_FX_PX = 1306.
 DEFAULT_CAMERA_FORWARD_M = .076   # base_link->camera_link->camera_rgb_frame x (tf_static)
 
 
