@@ -641,6 +641,21 @@ def nearest_wall_m(point, walls):
     return best
 
 
+TURN_VIEW_SETTLE_S = .15   # a pair taken this soon after a turn pulse ends is still smeared
+
+
+def taken_while_turning(pulses, t, settle_s=TURN_VIEW_SETTLE_S):
+    """True when a pair taken at t (this clock) falls in a left/right pulse (+ settle_s)."""
+    for start, kind, seconds in reversed(pulses):
+        if start > t:
+            continue
+        if kind in ('left', 'right') and t <= start + seconds + settle_s:
+            return True
+        if start + seconds + settle_s < t - 5.:
+            break
+    return False
+
+
 def map_pose(pose_report, pulses, now, started_at=-math.inf, hint=None):
     """The pose report with a position std that grows with forward driving only.
 
@@ -2367,6 +2382,13 @@ def main():
                             hint_pose)
         pose_now = after_contact(pose_now, taken, s.get('contact_time'))
         stereo = image['stereo']
+        if taken_while_turning(s['pulses'], min(ml, mr)):
+            # Smeared by the turn: not judged (no points, walls or floor end). 2026-12-16 runs:
+            # views taken mid-turn put partitions 1.5-2 m off on the route map 0.6-1 m ahead.
+            s['turn_views'] = s.get('turn_views', 0) + 1
+            stereo = dict(stereo, state='unknown', clearance_m=None, obstacle_xz=[], depth_xz=[],
+                          turn_hint=None, smeared=True)
+            image = dict(image, wall_pts=np.zeros((0, 2)), floor_end=None)
         s['depth_xz'] = stereo.get('depth_xz')
         if image.get('wall_error'):
             s['wall_error'] = image['wall_error']
@@ -2620,7 +2642,7 @@ def main():
         except Exception as error:     # context already shut down by a signal
             reason += ' (stop: %s)' % error
         ms = s['check_ms']
-        record('stop', reason=reason, counts=policy.counts,
+        record('stop', reason=reason, counts=policy.counts, turn_views_skipped=s.get('turn_views', 0),
                check_ms_median=round(float(np.median(ms))) if ms else None)
         log.close()
         node.destroy_node()

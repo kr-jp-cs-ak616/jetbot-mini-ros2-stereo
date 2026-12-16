@@ -1308,3 +1308,13 @@ def test_search_turns_wait_for_a_steady_look_and_have_their_own_budget():
     p.on_status(OK, t); p.on_image(t)
     assert p.step(t)[1] == 'search'
     assert p.turns == 0 and p.search_turns == 1
+
+
+def test_views_taken_while_turning_are_not_judged():
+    pulses = [(10., 'forward', 1.), (11.2, 'left', .3), (12., 'forward', .5)]
+    assert not m.taken_while_turning(pulses, 10.5)
+    assert m.taken_while_turning(pulses, 11.3)
+    assert m.taken_while_turning(pulses, 11.6)        # settle after the turn
+    assert not m.taken_while_turning(pulses, 11.8)
+    assert not m.taken_while_turning(pulses, 12.2)
+    assert not m.taken_while_turning([], 1.)
