@@ -100,6 +100,7 @@ SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
 CAMERA_WAIT_S = 30.        # past the 3 s image timeout, wait this long for the capture to come back
 MAX_MOVING_FRAMES = 20     # --continuous: non-clear pairs taken while driving forward
+MAX_MARK_FRAMES = 40       # pairs kept per run when depth marks went on the route map (web red points)
 MAX_BLOCKED_FRAMES = 40    # stereo pairs kept per run when the check says 'blocked'
 MIN_DEPTH_M = .38          # nearer depth is mostly false floor matches (see assess)
 
@@ -2034,14 +2035,19 @@ def main():
             s['depth_xz'], s['depth_mark_time'] = None, monotonic()
         if depth_xz and not args.no_avoid and not args.no_depth_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M:
             # Depth avoidance: what stands within 1 m, beside the way too, goes on the route map.
-            new = planner.mark_seen(centreline_pose(pose), depth_off_walls(centreline_pose(pose), depth_xz, s['walls']))
+            depth_xz = depth_off_walls(centreline_pose(pose), depth_xz, s['walls'])
+            new = planner.mark_seen(centreline_pose(pose), depth_xz)
             if new:
                 if planner.plan(axle[:2])[1] > planner.REACHED_M:
                     planner.drop_last_marks()   # only these closed the way: keep the older ones
                     record('avoid_dropped', cells=new, why='depth')
                 else:
+                    cx, cy, cyaw = centreline_pose(pose)
                     record('depth_marked', cells=new,
-                           pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
+                           pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)],
+                           map_xy=[[round(cx + f * math.cos(cyaw) + r * math.sin(cyaw), 3),
+                                    round(cy + f * math.sin(cyaw) - r * math.cos(cyaw), 3)] for r, f in depth_xz])
+                    s['mark_frame'] = True       # keep the pair: what the web map's red points came from
                 advice = planner.advise(axle)
         if (advice[0] == 'forward' and camera_blocked and obstacle_xz and not args.no_avoid
                 and p.get('std_m', 1.) <= MARK_MAX_STD_M):
@@ -2156,7 +2162,7 @@ def main():
             map_spots.clear()
 
     s = dict(walls=walls, infos={}, frames={}, rectifier=None, checker=None, geometry=None, pose=None, last=None, pulses=[],
-             check_ms=[], decision=None, blocked_saved=0, moving_saved=0, pose_time=None,
+             check_ms=[], decision=None, blocked_saved=0, moving_saved=0, mark_saved=0, pose_time=None,
              pose_hist=collections.deque(maxlen=60), frame_log=dict(left=collections.deque(maxlen=FRAME_KEEP),
                                                                    right=collections.deque(maxlen=FRAME_KEEP)),
              laptop=collections.deque(maxlen=10), laptop_time=-math.inf, check_source=None)
@@ -2431,7 +2437,8 @@ def main():
             policy.on_check(result, min(ml, mr))
         s['result'] = result
         moving = args.continuous and policy.command == 'forward'
-        if monotonic() - s.get('saved_time', -math.inf) >= .5 and (
+        marked = s.pop('mark_frame', False) and s['mark_saved'] < MAX_MARK_FRAMES
+        if marked or monotonic() - s.get('saved_time', -math.inf) >= .5 and (
                 (result['state'] == 'blocked' and s['blocked_saved'] < MAX_BLOCKED_FRAMES)
                 or (moving and result['state'] != 'clear' and s['moving_saved'] < MAX_MOVING_FRAMES)):
             s['saved_time'] = monotonic()   # at most 2 pairs a second (laptop checks come ~15/s)
@@ -2439,11 +2446,9 @@ def main():
             # the 2026-12-10 patrol stopped on 'blocked' views nobody could look at. With
             # --continuous also non-clear views taken while driving forward (17:01 m22 run:
             # every one was stereo 'unknown', cause not yet known).
-            if moving:
-                s['moving_saved'] += 1
-            else:
-                s['blocked_saved'] += 1
-            name = '%s-%s' % ('moving' if moving else 'blocked', datetime.now().strftime('%H%M%S-%f')[:10])
+            kind = 'mark' if marked else 'moving' if moving else 'blocked'
+            s[kind + '_saved'] += 1
+            name = '%s-%s' % (kind, datetime.now().strftime('%H%M%S-%f')[:10])
             photo_dir.mkdir(parents=True, exist_ok=True)
             for side, raw in (('left', left), ('right', right)):
                 path = photo_dir / ('%s-%s.jpg' % (name, side))
@@ -2451,7 +2456,7 @@ def main():
                     path.write_bytes(bytes(raw.data))
                 else:
                     cv2.imwrite(str(path), to_color(raw))
-            record('moving_frames' if moving else 'blocked_frames', file=str(photo_dir / name),
+            record(kind + '_frames', file=str(photo_dir / name),
                    source=result.get('source'), state=result['state'], stereo=result.get('stereo_state'),
                    clearance_m=result.get('clearance_m'), pose=pose_now)
 
