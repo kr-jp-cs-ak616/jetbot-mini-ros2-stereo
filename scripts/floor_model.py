@@ -141,6 +141,72 @@ def features(color):
     return f.astype(np.float32), centres
 
 
+EDGE_BANDS = ((4, 16), (-16, -4), (-40, -16), (-80, -40))   # rows around a floor-line point
+EDGE_MODEL = ROOT / 'models/floor_edges_human.xml'
+EDGE_FAKE_SHARE = .6    # trees voting "reflection / tape" that drop a floor-line point
+
+
+def edge_features(color, pts):
+    """Per floor-line point (u, v): the colour, spread and fine texture of bands below and
+    above it, relative to the near floor of its column."""
+    lab = cv2.cvtColor(color, cv2.COLOR_BGR2LAB).astype(np.float32)
+    g = lab[:, :, 0]
+    hp = np.abs(g - cv2.GaussianBlur(g, (0, 0), 1.5))
+    H, W = g.shape
+    ref = lab[H - 40:].reshape(-1, 3).mean(0)
+    out = []
+    for u, v in pts:
+        u0, u1 = max(0, u - 6), min(W, u + 7)
+        f = [v / H]
+        refc = lab[H - 40:, u0:u1].reshape(-1, 3).mean(0)
+        for a, b in EDGE_BANDS:
+            r0, r1 = int(np.clip(v + min(a, b), 0, H - 1)), int(np.clip(v + max(a, b), 1, H))
+            blk = lab[r0:r1, u0:u1].reshape(-1, 3)
+            m = blk.mean(0) if len(blk) else refc
+            t = hp[r0:r1, u0:u1].mean() if len(blk) else 0
+            f += list(m - refc) + [m[0] / max(refc[0], 1), blk[:, 0].std() if len(blk) else 0, t]
+        f += list(refc - ref)
+        out.append(f)
+    return np.array(out, np.float32)
+
+
+def edge_fake_share(model, color, pts):
+    """Share of the trees calling each floor-line point a reflection or floor tape."""
+    votes = model.getVotes(edge_features(color, pts), 0)
+    labels = list(votes[0])
+    counts = votes[1:].astype(float)
+    return counts[:, labels.index(0)] / counts.sum(1) if 0 in labels else np.zeros(len(pts))
+
+
+def train_edges(args):
+    """Train the reflection / tape model on the hand labels of floor_label_server.py."""
+    data = json.load(open(ROOT / 'captures/floor-model/labels.json'))
+    rect = Rect(load_infos())
+    X, Y, G = [], [], []
+    for n, f in enumerate(data):
+        X.append(edge_features(rect('left', cv2.imread(f['path'])), [tuple(p) for p in f['pts']]))
+        Y += [0 if q else 1 for q in f['fake']]
+        G += [n % 5 == 0] * len(f['pts'])
+    X, Y, G = np.concatenate(X), np.array(Y, np.int32), np.array(G)
+
+    def fit(m):
+        rt = cv2.ml.RTrees_create()
+        rt.setMaxDepth(8)
+        rt.setMinSampleCount(5)
+        rt.setTermCriteria((cv2.TERM_CRITERIA_MAX_ITER, 80, 0))
+        rt.train(X[m], cv2.ml.ROW_SAMPLE, Y[m])
+        return rt
+    rt = fit(~G)
+    votes = rt.getVotes(X[G], 0)
+    share = votes[1:, list(votes[0]).index(0)] / votes[1:].sum(1)
+    drop, y = share >= EDGE_FAKE_SHARE, Y[G]
+    print('held-out frames: fake caught %.2f, real dropped %.3f (%d fake, %d real)' % (
+        (drop & (y == 0)).sum() / max(1, (y == 0).sum()), (drop & (y == 1)).sum() / max(1, (y == 1).sum()),
+        (y == 0).sum(), (y == 1).sum()))
+    fit(np.ones(len(Y), bool)).save(str(args.out))
+    print('saved', args.out)
+
+
 def frame_records(dates=('2026-12-15', '2026-12-16')):
     for f in sorted(glob.glob(str(LOGS / 'autonomy-*.jsonl'))):
         for line in open(f):
@@ -317,12 +383,14 @@ def main():
     t = sub.add_parser('train')
     t.add_argument('--out', default=str(MODEL))
     t.add_argument('--test-run', default='patrol-go-20261216-164828', help='held out for the test score')
+    e = sub.add_parser('edges', help='train the reflection / tape model on the hand labels')
+    e.add_argument('--out', default=str(EDGE_MODEL))
     s = sub.add_parser('sheet')
     s.add_argument('run')
     s.add_argument('out')
     s.add_argument('--model', default=str(MODEL))
     args = ap.parse_args()
-    train(args) if args.cmd == 'train' else sheet(args)
+    dict(train=train, edges=train_edges, sheet=sheet)[args.cmd](args)
 
 
 if __name__ == '__main__':

@@ -1342,6 +1342,30 @@ OFFLOAD_PARAMS = ('check_distance', 'camera_height', 'camera_pitch', 'partition_
                   'no_floor_end')
 
 
+def drop_floor_marks(color, line):
+    """Floor-line points the hand-labelled model (scripts/floor_model.py edges) calls a floor
+    reflection or floor tape are left out. Unchanged without the model file or OpenCV ml."""
+    if not line:
+        return line
+    if drop_floor_marks.model is None:
+        drop_floor_marks.model = False
+        try:
+            import cv2
+            import floor_model
+            if floor_model.EDGE_MODEL.exists():
+                drop_floor_marks.model = (cv2.ml.RTrees_load(str(floor_model.EDGE_MODEL)), floor_model)
+        except (ImportError, AttributeError):
+            pass
+    if not drop_floor_marks.model:
+        return line
+    model, fm = drop_floor_marks.model
+    share = fm.edge_fake_share(model, color, [(q[0], q[1]) for q in line])
+    return [q for q, s in zip(line, share) if s < fm.EDGE_FAKE_SHARE]
+
+
+drop_floor_marks.model = None
+
+
 def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     """Stereo corridor, wall floor lines and floor end of one rectified pair.
 
@@ -1354,6 +1378,7 @@ def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     xyz, rows, cols = so.points_from_disparity(disparity, geometry)
     offset = geometry['baseline'] / 2
     line = floor_line(color, info['p'], args.camera_height, args.camera_pitch, offset)
+    line = drop_floor_marks(color, line)
     if line and len(xyz):
         # Standing points under the floor line are the floor's reflections and mismatches.
         height, _ = so.floor_heights(so.level_points(xyz, args.camera_pitch), args.camera_height)
