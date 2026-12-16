@@ -9,8 +9,10 @@ Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (or
 publishes nothing and changes nothing on the TurtleBot. Each detected surveyed marker gives the
 camera pose (explore_localize.camera_pose), moved back to base_footprint by the static camera
 offset; printed next to AMCL and the difference. The TurtleBot's camera_info is empty
-(uncalibrated), so the intrinsics fall back to the Pi Camera v2 nominal 62.2 deg horizontal FOV:
-ranges and positions are approximate until it is calibrated.
+(uncalibrated), so fx falls back to --fx: 1357 px, the IMX219 (3.04 mm lens, 1.12 um pixels) in its
+2x2-binned 1640x1232 mode, of which the 640x480 image is the centre crop (about 26.5 deg wide, not
+the full 62.2 deg). Checked 2026-12-16: marker 29 about 330 px tall at 0.61 m measured from the wall
+gives 1342 px. The 62.2 deg guess made every range about 2.5x too short.
 """
 
 import argparse
@@ -26,11 +28,11 @@ import numpy as np
 
 here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here))
-from explore_localize import camera_pose, load_markers  # noqa: E402
+from explore_localize import camera_pose, load_markers, rodrigues  # noqa: E402
 from nano_patrol_bridge import ws_client_connect, ws_client_frame, ws_read_frame  # noqa: E402
 from record_aruco_range_sample import marker_detector, tag_observation  # noqa: E402
 
-NOMINAL_HFOV_DEG = 62.2
+DEFAULT_FX_PX = 1357.
 DEFAULT_CAMERA_FORWARD_M = .076   # base_link->camera_link->camera_rgb_frame x (tf_static)
 
 
@@ -42,13 +44,25 @@ def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
 
+def marker_from_pose(obs, pose, forward):
+    """Where the marker is on the map (x, y, normal yaw deg) if the base pose is right: to
+    re-survey a marker from a trusted AMCL pose."""
+    c, s = math.cos(pose[2]), math.sin(pose[2])
+    map_from_optical = np.array([[s, 0, c], [-c, 0, s], [0, -1, 0.]])   # optical x right, y down, z ahead
+    center = np.array([pose[0] + forward * c, pose[1] + forward * s, 0.]) + map_from_optical @ np.asarray(
+        obs['center_optical_m'], float)
+    normal = (map_from_optical @ rodrigues(obs['rotation_vector_rad']))[:, 2]
+    return float(center[0]), float(center[1]), math.degrees(math.atan2(normal[1], normal[0]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--host', default='192.168.0.187')
     ap.add_argument('--port', type=int, default=9090)
     ap.add_argument('--markers', default=str(here.parent / 'docs/markers/old_map-markers.json'))
     ap.add_argument('--rate-ms', type=int, default=200, help='image throttle')
-    ap.add_argument('--max-range', type=float, default=3.0)
+    ap.add_argument('--fx', type=float, default=DEFAULT_FX_PX, help='focal length px when camera_info is empty')
+    ap.add_argument('--max-range', type=float, default=1.5)
     ap.add_argument('--show', action='store_true', help='window with the detections')
     ap.add_argument('--log', default=str(here.parent / 'captures/turtlebot_marker_pose.jsonl'))
     args = ap.parse_args()
@@ -96,7 +110,7 @@ def main():
                 continue
             h, w = color.shape[:2]
             if not calibrated:
-                fx = (w / 2) / math.tan(math.radians(NOMINAL_HFOV_DEG / 2))
+                fx = args.fx
                 K, D = np.array([[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1.]]), np.zeros(5)
             gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
             result = detect(gray)
@@ -126,6 +140,9 @@ def main():
                                diff_m=round(dxy, 3), diff_yaw_deg=round(dyaw, 1))
                     line += ' | amcl x=%.2f y=%.2f yaw=%.0f | diff %.2fm %+.0fdeg' % (
                         amcl[0], amcl[1], math.degrees(amcl[2]), dxy, dyaw)
+                    mx, my, myaw = marker_from_pose(obs, amcl, forward)
+                    rec.update(marker_from_amcl=[round(mx, 3), round(my, 3), round(myaw, 1)])
+                    line += ' | m%d by amcl x=%.2f y=%.2f n=%.0f' % (marker_id, mx, my, myaw)
                 print(line, flush=True)
                 log.write(json.dumps(rec) + '\n')
                 log.flush()
