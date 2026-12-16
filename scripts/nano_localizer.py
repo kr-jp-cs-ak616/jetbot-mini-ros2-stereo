@@ -318,6 +318,9 @@ def main():
     # (2026-12-16 02:33) while the dead-reckoned pose drifted 55 cm: a far fix (std +3 cm/m
     # past 1 m) beats none.
     parser.add_argument('--max-marker-range', type=float, default=4.2)
+    parser.add_argument('--near-marker-range', type=float, default=2.3,
+                        help='markers farther than this fix the pose only when its std is past --far-fix-below-std')
+    parser.add_argument('--far-fix-below-std', type=float, default=.15)
     parser.add_argument('--forward-speed', type=float, default=.12, help='m/s at full PWM (calibrate)')
     parser.add_argument('--backward-speed', type=float, default=.12)
     parser.add_argument('--turn-left-rate', type=float, default=90., help='deg/s at full PWM (calibrate)')
@@ -409,6 +412,12 @@ def main():
         rng = float(np.linalg.norm(tvec))
         if rng > args.max_marker_range:
             state['why'] = 'too_far_%.2fm' % rng
+            return None
+        if rng > args.near_marker_range and tracker.pose is not None and tracker.std() < args.far_fix_below_std:
+            # Far markers only when the pose is already poor: 2026-12-16 02:35 fixes from
+            # markers 27 (2.6 m) and 28 (3.3 m) disagreed by 37 cm / 35 deg, and each one moved
+            # the robot on the map. A pose that is still good keeps waiting for a near marker.
+            state['why'] = 'far_%.2fm_pose_ok' % rng
             return None
         return dict(corners_px=pixels.tolist(), center_optical_m=tvec.ravel().tolist(),
                     rotation_vector_rad=np.asarray(rvec).ravel().tolist(), range_m=rng)
