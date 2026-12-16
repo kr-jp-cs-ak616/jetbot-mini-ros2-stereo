@@ -117,7 +117,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--host', default='192.168.0.187')
     ap.add_argument('--port', type=int, default=9090)
-    ap.add_argument('--markers', default=str(here.parent / 'docs/markers/old_map-markers.json'))
+    ap.add_argument('--markers', default=str(here.parent / 'docs/markers/old_map-markers-turtlebot.json'))
     ap.add_argument('--rate-ms', type=int, default=200, help='image throttle')
     ap.add_argument('--fx', type=float, default=DEFAULT_FX_PX, help='focal length px when camera_info is empty')
     ap.add_argument('--max-range', type=float, default=1.5)
