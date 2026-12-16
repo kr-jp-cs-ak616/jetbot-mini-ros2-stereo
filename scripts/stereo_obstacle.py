@@ -17,6 +17,7 @@ import numpy as np
 
 SCALE = .5                 # match on half-resolution images (faster, enough for 0.35-2 m)
 NUM_DISPARITIES = 144      # at half resolution: nearest measurable depth ~0.33 m
+MIN_ROW_GRADIENT_ENERGY = 100.   # mean d/dx^2 over 7x7 (half-size image): less = horizontal edge only
 CORRIDOR_HALF_WIDTH_M = .09    # JetBot Mini is ~13 cm wide; keep ~2.5 cm margin a side
 OBSTACLE_MIN_HEIGHT_M = .03    # anything taller than 3 cm above the floor blocks the path
 OBSTACLE_MAX_HEIGHT_M = .30    # ignore things above the robot (table edges, lamps)
@@ -303,6 +304,12 @@ class StereoObstacle:
         # Matches near the search limit (nearer than ~0.35 m) are mostly what
         # out-of-range surfaces and bad matches produce; they carry no usable distance.
         disparity[(variance < 25) | (disparity <= 0) | (disparity >= NUM_DISPARITIES - 10)] = np.nan
+        # Horizontal edges only (a baseboard, a cabinet's foot): along a row they look the same
+        # at every shift, so the match is a guess. School 2026-12-16 02:58: partitions and a
+        # cabinet 1.5-2 m off were put 0.6-1.0 m ahead and marked on the route map; a box's
+        # vertical edges keep their points.
+        gx = cv2.Sobel(image, cv2.CV_32F, 1, 0, ksize=3)
+        disparity[cv2.boxFilter(gx ** 2, -1, (7, 7)) < MIN_ROW_GRADIENT_ENERGY] = np.nan
         return disparity
 
     def _left_right_consistent(self, disparity, small):
