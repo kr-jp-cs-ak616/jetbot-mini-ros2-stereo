@@ -29,7 +29,18 @@ import stereo_obstacle as so  # noqa: E402
 VIEW_EVERY_S = .2   # the --show window / view topic at most 5 times a second
 
 
-def check_view(cv2, color, disparity, image, geometry, args, stats=''):
+def raw_disparity(cv2, checker, left_gray, right_gray):
+    """The matcher's disparity before any filter (texture, left-right, blobs, horizontal edges)."""
+    small = [cv2.resize(im, None, fx=so.SCALE, fy=so.SCALE, interpolation=cv2.INTER_AREA)
+             for im in (left_gray, right_gray)]
+    pad = so.NUM_DISPARITIES
+    padded = [cv2.copyMakeBorder(im, 0, 0, pad, 0, cv2.BORDER_REPLICATE) for im in small]
+    d = checker.matcher.compute(*padded)[:, pad:].astype(np.float32) / 16
+    d[d <= 0] = np.nan
+    return d
+
+
+def check_view(cv2, color, disparity, image, geometry, args, stats='', raw=None):
     """What the laptop judged on one pair: left image with the standing points (red, as the web
     map's red points), the floor end (orange), the state; the depth colour image beside it."""
     view = color.copy()
@@ -52,16 +63,23 @@ def check_view(cv2, color, disparity, image, geometry, args, stats=''):
     if fe:
         cv2.putText(view, 'floor ends %.2f m' % fe['end_m'], (8, view.shape[0] - 12),
                     cv2.FONT_HERSHEY_SIMPLEX, .6, (0, 140, 255), 2)
-    depth = cv2.imdecode(np.frombuffer(na.depth_color_jpeg(cv2, disparity, geometry), np.uint8), cv2.IMREAD_COLOR)
-    depth = cv2.resize(depth, (view.shape[1], view.shape[0]), interpolation=cv2.INTER_NEAREST)
-    out = np.hstack([view, depth])
+    size = (480, 360)
+
+    def depth_panel(d, label):
+        p = cv2.imdecode(np.frombuffer(na.depth_color_jpeg(cv2, d, geometry), np.uint8), cv2.IMREAD_COLOR)
+        p = cv2.resize(p, size, interpolation=cv2.INTER_NEAREST)
+        cv2.putText(p, label, (8, size[1] - 12), cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 255, 255), 1)
+        return p
+    panels = [cv2.resize(view, size)]
+    if raw is not None:
+        panels.append(depth_panel(raw, 'before filters (red near .. blue 2.5 m)'))
+    panels.append(depth_panel(disparity, 'after filters (used)'))
+    out = np.hstack(panels)
     text = 'stereo %s  clear %s  red cells %d  %s' % (
         st.get('state'), '-' if st.get('clearance_m') is None else '%.2f m' % st['clearance_m'],
         len(st.get('depth_xz') or []), stats)
     cv2.rectangle(out, (0, 0), (out.shape[1], 30), (0, 0, 0), -1)
     cv2.putText(out, text, (8, 21), cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 1)
-    cv2.putText(out, 'depth: red near .. blue 2.5 m', (view.shape[1] + 8, out.shape[0] - 12),
-                cv2.FONT_HERSHEY_SIMPLEX, .5, (255, 255, 255), 1)
     return out
 
 
@@ -178,7 +196,8 @@ def loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, Camer
                 color_pub.publish(jpg)
             if args.show and monotonic() - s['view_time'] >= VIEW_EVERY_S:
                 s['view_time'] = monotonic()
-                view = check_view(cv2, color, disparity, image, s['geometry'], args, s['rate'])
+                raw = raw_disparity(cv2, s['checker'], cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_r)
+                view = check_view(cv2, color, disparity, image, s['geometry'], args, s['rate'], raw)
                 msg = CompressedImage()
                 msg.header.stamp, msg.header.frame_id, msg.format = left.header.stamp, 'stereo_left', 'jpeg'
                 msg.data = cv2.imencode('.jpg', view, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
