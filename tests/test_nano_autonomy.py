@@ -1162,6 +1162,16 @@ def test_floor_end_finds_a_plain_box_and_ignores_floor_tape():
     assert m.floor_end(img, p, .103, 0., .0) is None
 
 
+def test_floor_end_ignores_a_slow_glare_fade():
+    # school 2026-12-16 02:37: a reflected wall brightens the floor gradually from ~0.5 m
+    img, p = _floor_scene()
+    img = img.astype(float)
+    h = img.shape[0]
+    ramp = np.clip((np.arange(h)[::-1] - (h - 200)) * .5, 0, 90)[:, None, None]   # rows above: brighter
+    img = np.clip(img + ramp, 0, 255).astype(np.uint8)
+    assert m.floor_end(img, p, .103, 0., .0) is None
+
+
 def test_planner_routes_round_the_other_robot_and_keeps_its_own_spot_free():
     walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
     g = m.GoalPlanner(walls, point=(1., 0.))

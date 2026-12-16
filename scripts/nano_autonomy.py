@@ -189,6 +189,9 @@ FLOOR_END_SIGMA = 3.5        # Lab distance (in std of the nearest floor) still 
 FLOOR_END_HALF_WIDTH_M = .12 # corridor checked for the floor's end
 FLOOR_END_RUN_M = .2         # non-floor this far on: an object, not tape on the floor
 FLOOR_END_MARK_HALF_M = .3   # how far to each side its foot is looked for (marks)
+FLOOR_END_MIN_STEP = 3.     # sharpest L step between image rows around the end: a box foot is
+                             # an edge (8.8), floor glare/reflection a slow fade (<= 1.3; school
+                             # 2026-12-16 02:37, 9 false ends at 0.58-0.60 m)
 FLOOR_END_MAP_MARGIN_M = .2  # nearer than the map's wall by this: something not on the map
 FLOOR_END_BLOCK_EXTRA_M = .1 # the floor's end blocks only this past the check distance; out to
                              # check + MARK_BEYOND_M it only goes on the route map (home 2026-12-16:
@@ -241,6 +244,12 @@ def floor_end(color, projection, camera_height_m, pitch_deg, lens_offset_m):
     for i, ok in enumerate(flags):
         if not ok and not any(f for f, d in zip(flags[i:], depths[i:]) if d <= depths[i] + FLOOR_END_RUN_M + 1e-9):
             z = float(depths[i])
+            # A real foot is an edge; a reflection of a lit wall or window fades in slowly.
+            u0, v_near = pixel(lens_offset_m - FLOOR_END_HALF_WIDTH_M, max(FLOOR_END_NEAR_M, z - .08))
+            u1, v_far = pixel(lens_offset_m + FLOOR_END_HALF_WIDTH_M, z + .12)
+            rows = lab[max(0, v_far):min(h, v_near + 1), max(0, u0):min(w, u1), 0].mean(axis=1)
+            if len(rows) < 2 or np.abs(np.diff(rows)).max() < FLOOR_END_MIN_STEP:
+                return None
             seg, u0 = band(z, FLOOR_END_MARK_HALF_M)
             marks = []
             if seg is not None and seg.size:
