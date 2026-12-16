@@ -1346,3 +1346,23 @@ def test_floor_line_finds_a_box_foot_not_a_glare_fade_and_drops_points_under_it(
     line = [(u, 200, 0., .7) for u in range(100, 141, 4)]
     rows, cols = np.array([90., 110., 110.]), np.array([60., 60., 100.])
     assert list(m.below_floor_line(rows, cols, line)) == [False, True, False]
+
+
+def test_floor_line_skips_floor_reflections_and_dark_patches():
+    # 2026-12-16 16:48 run: dark furniture mirrored in the glossy floor under its own foot, and
+    # dark floor patches with floor beyond, went on the map as obstacles within 1 m.
+    img, p = _floor_scene()
+    row = lambda z: int(200 * .103 / z + 120)
+    wall = img.copy()
+    wall[:row(1.4), :] = (235, 235, 235)                                 # white wall from 1.4 m
+    refl = wall.copy()
+    refl[row(1.4):row(.7), 100:260] = (img[row(1.4):row(.7), 100:260] * .6).astype(np.uint8)
+    line = m.floor_line(refl, p, .103, 0., 0.)
+    assert not [q for q in line if q[3] < 1.]                           # not the reflection's edge
+    ahead = [z for _, _, x, z in line if abs(x) < .1]
+    assert ahead and abs(np.median(ahead) - 1.4) < .1                   # the wall foot above it
+    patch = wall.copy()
+    patch[row(.8):row(.6), 100:260] = (img[row(.8):row(.6), 100:260] * .6).astype(np.uint8)
+    assert not [q for q in m.floor_line(patch, p, .103, 0., 0.) if q[3] < 1.]
+    img, p = _floor_scene(box_from_m=.66)                               # a real box still counts
+    assert [q for q in m.floor_line(img, p, .103, 0., 0.) if q[3] < 1.]

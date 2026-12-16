@@ -274,6 +274,8 @@ FLOOR_LINE_MIN_STEP = 22.     # Lab difference across it (a and b count double):
 FLOOR_LINE_PERSIST_M = .15    # still unlike the floor this far beyond (not a strip of tape)
 FLOOR_LINE_MARGIN_PX = 6      # standing stereo points this far below the line are floor (reflections)
 FLOOR_LINE_MIN_POINTS = 2     # line samples in a depth cell before it is marked
+FLOOR_LINE_REFLECTION_DARKER = 6.    # a band this much darker (Lab L) than the floor below it,
+FLOOR_LINE_REFLECTION_CHROMA = 8.    # ... of the floor's colour (a, b doubled), under another edge: a reflection
 
 
 def floor_line(color, projection, camera_height_m, pitch_deg, lens_offset_m):
@@ -307,12 +309,34 @@ def floor_line(color, projection, camera_height_m, pitch_deg, lens_offset_m):
     below = (cum[rs + FLOOR_LINE_BELOW] - cum[rs]) / FLOOR_LINE_BELOW
     step = np.abs(above - below).max(axis=2)               # (rows, columns)
     found = np.full(len(cols), -1)
+    ref = band[max(0, r1 - 2 * FLOOR_LINE_BELOW):r1 + 1].mean(0)    # the near floor, per column
     for i in range(len(cols)):
         over = np.nonzero(step[:, i] >= FLOOR_LINE_MIN_STEP)[0]
-        if len(over):
+        while len(over):
             last = over[-1]                                 # lowest edge row (nearest)
             lo = max(0, last - FLOOR_LINE_ABOVE)
             found[i] = rs[lo + int(np.argmax(step[lo:last + 1, i]))]   # the edge itself
+            # A reflection in the glossy floor (2026-12-16: dark furniture mirrored under its
+            # own foot) is floor darkened with the floor's colour, ending at the real foot above
+            # it: skip the band and take the next edge up.
+            # Likewise the far end of such a patch: floor again above the edge.
+            higher = over[over < lo - 1]
+            b = found[i]
+            above = band[max(0, b - FLOOR_LINE_ABOVE):b - 1, i].mean(0)
+            if (len(higher) and abs(above[0] - ref[i, 0]) <= FLOOR_LINE_REFLECTION_DARKER
+                    and np.abs(above[1:] - ref[i, 1:]).max() <= FLOOR_LINE_REFLECTION_CHROMA):
+                over = higher
+                continue
+            if not len(higher):
+                break
+            top = rs[higher[-1]]
+            if b - top < 3:
+                break
+            mid, floor = band[top + 1:b - 1, i].mean(0), band[b + 1:b + 1 + FLOOR_LINE_BELOW, i].mean(0)
+            if not (floor[0] - mid[0] >= FLOOR_LINE_REFLECTION_DARKER
+                    and np.abs(mid[1:] - floor[1:]).max() <= FLOOR_LINE_REFLECTION_CHROMA):
+                break
+            over = higher
     out = []
     for i, (col, b) in enumerate(zip(cols, found)):
         if b < 0:
