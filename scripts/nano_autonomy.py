@@ -460,6 +460,24 @@ def driven_since_fix(pulses, now, since_marker_s):
     return forward, turn
 
 
+NO_PROGRESS_MIN_M = .3      # driven forward between two marker fixes before progress is judged
+NO_PROGRESS_FRACTION = .35  # fixes moved less than this share of it: the robot is held (a box at its
+                            # side; 2026-12-16 03:11:53-03:12:45 six 0.4 m steps, fixes moved 3-7 cm)
+
+
+def no_progress(prev_fix, fix, pulses, speed_mps):
+    """(expected_m, moved_m) when forward driving between two fixes (t, x, y) did not move
+    the robot, else None."""
+    t0, t1 = prev_fix[0], fix[0]
+    forward = sum(max(0., min(start + sec, t1) - max(start, t0))
+                  for start, command, sec in pulses if command == 'forward')
+    expected = forward * speed_mps
+    moved = math.hypot(fix[1] - prev_fix[1], fix[2] - prev_fix[2])
+    if expected >= NO_PROGRESS_MIN_M and moved < NO_PROGRESS_FRACTION * expected:
+        return round(expected, 3), round(moved, 3)
+    return None
+
+
 HINT_STD_M = .2             # a hand-placed pose hint (--pose-hint) starts with this std
 HINT_STD_PER_M = .1         # ... growing with the distance driven on it (IMU runs: re-fix corrections
                             # median ~4 cm, straight stretches up to 18 cm)
@@ -1554,6 +1572,17 @@ class Policy:
         self.ended, self.command, self.until = reason, 'stop', -math.inf
         return 'stop', reason
 
+    def on_no_progress(self, now):
+        """Marker fixes say the forward steps did not move the robot: back off as after a bump."""
+        if self.contact is not None:
+            return False
+        self.contact = ('no_progress', 'forward')
+        self.last_forward_s = 0.
+        self.contacts += 1
+        self.counts['no_progress'] = self.counts.get('no_progress', 0) + 1
+        self.command, self.until, self.stopped_at, self.check = 'stop', -math.inf, now, None
+        return True
+
     def on_contact(self, kind, now):
         """The IMU felt a contact during the current pulse: stop now, back off at the next step."""
         if self.command == 'stop':
@@ -2272,7 +2301,24 @@ def main():
             s['pose_time'] = monotonic()
             s['pose_hist'].append((s['pose_time'], s['pose']))
         except ValueError:
-            pass
+            return
+        p = s['pose']
+        if p.get('source') != 'marker' or p.get('since_marker_s') is None or 'x_m' not in p:
+            return
+        fix = (s['pose_time'] - p['since_marker_s'], p['x_m'], p['y_m'])
+        last = s.get('last_fix')
+        if last is not None and fix[0] - last[0] < .5:
+            return
+        s['last_fix'] = fix
+        stuck = last and no_progress(last, fix, s['pulses'], policy.forward_speed)
+        if stuck and not args.no_contact:
+            record('no_progress', expected_m=stuck[0], moved_m=stuck[1], pose=[p['x_m'], p['y_m'], p.get('yaw_deg')])
+            with policy_lock:
+                backed = policy.on_no_progress(monotonic())
+            if backed:
+                if args.execute:
+                    cmd_pub.publish(Twist())
+                s['contact_mark'] = (p['x_m'], p['y_m'], math.radians(p.get('yaw_deg', 0.)), 0.)
 
     def on_laptop(message):
         if args.no_laptop:

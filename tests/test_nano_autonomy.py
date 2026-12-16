@@ -1318,3 +1318,15 @@ def test_views_taken_while_turning_are_not_judged():
     assert not m.taken_while_turning(pulses, 11.8)
     assert not m.taken_while_turning(pulses, 12.2)
     assert not m.taken_while_turning([], 1.)
+
+
+def test_forward_steps_that_do_not_move_the_robot_count_as_a_contact():
+    # 2026-12-16 03:11:53-03:12:45: 0.4 m steps against a box, marker fixes 3-7 cm apart
+    pulses = [(10., 'forward', 2.7), (13., 'left', .2)]
+    assert m.no_progress((9., 1.97, .07), (14., 1.99, .05), pulses, .15) == (.405, .028)
+    assert m.no_progress((9., 1.97, .07), (14., 2.33, .12), pulses, .15) is None     # moved
+    assert m.no_progress((9., 1.97, .07), (14., 1.97, .07), [(10., 'left', 2.)], .15) is None
+    p = m.Policy(settle_s=0.)
+    ready(p)
+    assert p.on_no_progress(1.) and p.contact == ('no_progress', 'forward')
+    assert not p.on_no_progress(1.1)
