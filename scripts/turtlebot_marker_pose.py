@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""TurtleBot position and heading from the surveyed ArUco markers, read-only over its rosbridge.
+
+Run on the laptop (source /opt/ros/jazzy/setup.bash first, for the shared marker code):
+    python3 scripts/turtlebot_marker_pose.py [--host 192.168.0.187] [--show]
+
+Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (or
+/inspection/map_pose, the server's map pose) and /tf_static;
+publishes nothing and changes nothing on the TurtleBot. Each detected surveyed marker gives the
+camera pose (explore_localize.camera_pose), moved back to base_footprint by the static camera
+offset; printed next to AMCL and the difference. The TurtleBot's camera_info is empty
+(uncalibrated), so the intrinsics fall back to the Pi Camera v2 nominal 62.2 deg horizontal FOV:
+ranges and positions are approximate until it is calibrated.
+"""
+
+import argparse
+import base64
+import json
+import math
+from pathlib import Path
+import sys
+import time
+
+import cv2
+import numpy as np
+
+here = Path(__file__).resolve().parent
+sys.path.insert(0, str(here))
+from explore_localize import camera_pose, load_markers  # noqa: E402
+from nano_patrol_bridge import ws_client_connect, ws_client_frame, ws_read_frame  # noqa: E402
+from record_aruco_range_sample import marker_detector, tag_observation  # noqa: E402
+
+NOMINAL_HFOV_DEG = 62.2
+DEFAULT_CAMERA_FORWARD_M = .076   # base_link->camera_link->camera_rgb_frame x (tf_static)
+
+
+def yaw_of(q):
+    return math.atan2(2 * (q['w'] * q['z'] + q['x'] * q['y']), 1 - 2 * (q['y'] ** 2 + q['z'] ** 2))
+
+
+def wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
+    ap.add_argument('--host', default='192.168.0.187')
+    ap.add_argument('--port', type=int, default=9090)
+    ap.add_argument('--markers', default=str(here.parent / 'docs/markers/old_map-markers.json'))
+    ap.add_argument('--rate-ms', type=int, default=200, help='image throttle')
+    ap.add_argument('--max-range', type=float, default=3.0)
+    ap.add_argument('--show', action='store_true', help='window with the detections')
+    ap.add_argument('--log', default=str(here.parent / 'captures/turtlebot_marker_pose.jsonl'))
+    args = ap.parse_args()
+
+    markers = load_markers(args.markers)
+    detect = marker_detector()
+    sock = ws_client_connect(args.host, args.port)
+    for topic, typ, rate in [('/camera/image_raw/compressed', 'sensor_msgs/msg/CompressedImage', args.rate_ms),
+                             ('/camera/camera_info', 'sensor_msgs/msg/CameraInfo', 2000),
+                             ('/amcl_pose', 'geometry_msgs/msg/PoseWithCovarianceStamped', 0),
+                             ('/inspection/map_pose', 'geometry_msgs/msg/PoseStamped', 500),
+                             ('/tf_static', 'tf2_msgs/msg/TFMessage', 0)]:
+        sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ, throttle_rate=rate))))
+    read = sock.makefile('rb').read
+    Path(args.log).parent.mkdir(parents=True, exist_ok=True)
+    log = open(args.log, 'a')
+    K = D = None
+    calibrated = False
+    forward = DEFAULT_CAMERA_FORWARD_M
+    amcl = None
+    print('connected to %s:%d; markers %s' % (args.host, args.port, sorted(markers)), flush=True)
+    buf = b''
+    while True:
+        _op, payload, fin = ws_read_frame(read)
+        buf += payload
+        if not fin:
+            continue
+        msg = json.loads(buf)
+        buf = b''
+        topic, m = msg.get('topic'), msg.get('msg') or {}
+        if topic in ('/amcl_pose', '/inspection/map_pose'):
+            p = m['pose']['pose'] if topic == '/amcl_pose' else m['pose']
+            amcl = (p['position']['x'], p['position']['y'], yaw_of(p['orientation']))
+        elif topic == '/camera/camera_info':
+            k = m.get('k') or []
+            if len(k) == 9 and min(k[0], k[4]) > 0:
+                K, D, calibrated = np.array(k, float).reshape(3, 3), np.array(m.get('d') or [0] * 5, float), True
+        elif topic == '/tf_static':
+            tf = {t['child_frame_id']: t['transform']['translation'] for t in m.get('transforms', [])}
+            if 'camera_link' in tf:
+                forward = tf['camera_link']['x'] + tf.get('camera_rgb_frame', {'x': 0})['x']
+        elif topic == '/camera/image_raw/compressed':
+            color = cv2.imdecode(np.frombuffer(base64.b64decode(m['data']), np.uint8), cv2.IMREAD_COLOR)
+            if color is None:
+                continue
+            h, w = color.shape[:2]
+            if not calibrated:
+                fx = (w / 2) / math.tan(math.radians(NOMINAL_HFOV_DEG / 2))
+                K, D = np.array([[fx, 0, w / 2], [0, fx, h / 2], [0, 0, 1.]]), np.zeros(5)
+            gray = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+            result = detect(gray)
+            ids = [] if result[1] is None else [int(i) for i in result[1].ravel()]
+            lines = []
+            for marker_id in ids:
+                if marker_id not in markers:
+                    continue
+                obs = tag_observation(gray, K, marker_id, markers[marker_id]['side_m'],
+                                      lambda _image: result, distortion=D)
+                if obs is None or obs['range_m'] > args.max_range:
+                    continue
+                try:
+                    cx, cy, cyaw = camera_pose(obs, markers[marker_id])
+                except ValueError:
+                    continue
+                x, y = cx - forward * math.cos(cyaw), cy - forward * math.sin(cyaw)
+                rec = dict(t=round(time.time(), 2), marker=marker_id, range_m=round(obs['range_m'], 3),
+                           x=round(x, 3), y=round(y, 3), yaw_deg=round(math.degrees(cyaw), 1),
+                           calibrated=calibrated)
+                line = 'm%d  %.2fm  marker x=%.2f y=%.2f yaw=%.0f' % (marker_id, obs['range_m'], x, y,
+                                                                     math.degrees(cyaw))
+                if amcl:
+                    dxy = math.hypot(x - amcl[0], y - amcl[1])
+                    dyaw = math.degrees(wrap(cyaw - amcl[2]))
+                    rec.update(amcl=[round(amcl[0], 3), round(amcl[1], 3), round(math.degrees(amcl[2]), 1)],
+                               diff_m=round(dxy, 3), diff_yaw_deg=round(dyaw, 1))
+                    line += ' | amcl x=%.2f y=%.2f yaw=%.0f | diff %.2fm %+.0fdeg' % (
+                        amcl[0], amcl[1], math.degrees(amcl[2]), dxy, dyaw)
+                print(line, flush=True)
+                log.write(json.dumps(rec) + '\n')
+                log.flush()
+                lines.append(line)
+            if args.show:
+                if result[0] is not None and len(ids):
+                    cv2.aruco.drawDetectedMarkers(color, result[0], result[1])
+                for i, text in enumerate(lines or ['no surveyed marker']):
+                    cv2.putText(color, text[:70], (8, 22 + 22 * i), cv2.FONT_HERSHEY_SIMPLEX, .5, (0, 255, 255), 1)
+                cv2.imshow('turtlebot marker pose', color)
+                if cv2.waitKey(1) & 0xFF == ord('q'):
+                    break
+
+
+if __name__ == '__main__':
+    main()
