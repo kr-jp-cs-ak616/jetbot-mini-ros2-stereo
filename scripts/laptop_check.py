@@ -59,6 +59,8 @@ def check_view(cv2, color, disparity, image, geometry, args, stats='', raw=None)
         cc = np.clip((cols[standing] * k).astype(int), 0, mask.shape[1] - 1)
         mask[rr, cc] = 255
         view[cv2.dilate(mask, np.ones((5, 5), np.uint8)) > 0] = (0, 0, 255)
+    for u, v, _, z in st.get('floor_line') or []:      # floor line: red within 1 m (marked), else green
+        cv2.circle(view, (int(u), int(v)), 3, (0, 0, 255) if z <= na.DEPTH_MARK_REACH_M else (0, 200, 0), -1)
     fe = image.get('floor_end')
     if fe:
         cv2.putText(view, 'floor ends %.2f m' % fe['end_m'], (8, view.shape[0] - 12),

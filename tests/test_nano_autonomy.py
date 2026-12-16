@@ -1330,3 +1330,19 @@ def test_forward_steps_that_do_not_move_the_robot_count_as_a_contact():
     ready(p)
     assert p.on_no_progress(1.) and p.contact == ('no_progress', 'forward')
     assert not p.on_no_progress(1.1)
+
+
+def test_floor_line_finds_a_box_foot_not_a_glare_fade_and_drops_points_under_it():
+    img, p = _floor_scene(box_from_m=.66)
+    line = m.floor_line(img, p, .103, 0., 0.)
+    ahead = [z for _, _, x, z in line if abs(x) < .1]
+    assert ahead and abs(np.median(ahead) - .66) < .05
+    assert m.floor_line_cells(line)
+    img, p = _floor_scene()
+    img = img.astype(float)
+    h = img.shape[0]
+    ramp = np.clip((np.arange(h)[::-1] - (h - 200)) * .5, 0, 90)[:, None, None]
+    assert not [q for q in m.floor_line(np.clip(img + ramp, 0, 255).astype(np.uint8), p, .103, 0., 0.) if q[3] < 1.]
+    line = [(u, 200, 0., .7) for u in range(100, 141, 4)]
+    rows, cols = np.array([90., 110., 110.]), np.array([60., 60., 100.])
+    assert list(m.below_floor_line(rows, cols, line)) == [False, True, False]

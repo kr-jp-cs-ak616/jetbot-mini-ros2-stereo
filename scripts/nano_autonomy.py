@@ -266,6 +266,92 @@ def floor_end(color, projection, camera_height_m, pitch_deg, lens_offset_m):
     return None
 
 
+FLOOR_LINE_STEP_PX = 4        # image columns sampled for the floor line (full size)
+FLOOR_LINE_NEAR_M = .40       # the line is looked for from here (nearest floor seen) upwards
+FLOOR_LINE_ABOVE, FLOOR_LINE_BELOW = 6, 4   # rows (half size) compared across a candidate edge
+FLOOR_LINE_MIN_STEP = 22.     # Lab difference across it (a and b count double): wall and
+                              # partition feet, a box foot; glare fades slowly and stays under
+FLOOR_LINE_PERSIST_M = .15    # still unlike the floor this far beyond (not a strip of tape)
+FLOOR_LINE_MARGIN_PX = 6      # standing stereo points this far below the line are floor (reflections)
+FLOOR_LINE_MIN_POINTS = 2     # line samples in a depth cell before it is marked
+
+
+def floor_line(color, projection, camera_height_m, pitch_deg, lens_offset_m):
+    """Where the floor ends, column by column: [(u, v, right_m, forward_m)] (full-size pixels).
+
+    Walking up each column from the nearest seen floor, the first sharp change of colour that
+    lasts is the foot of what stands there: a white partition, a wall's baseboard, a box. The
+    floor below it is floor, whatever stereo made of it (2026-12-16 school: reflections and
+    baseboards matched 0.6-1 m ahead of where they were).
+    """
+    import cv2
+    p = np.asarray(projection, float).reshape(3, 4)
+    small = cv2.resize(color, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(cv2.GaussianBlur(small, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab[:, :, 1:] *= 2.
+    h, w = lab.shape[:2]
+    c, s_ = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    fy, cy, fx, cx = p[1, 1] / 2, p[1, 2] / 2, p[0, 0] / 2, p[0, 2] / 2
+
+    def row_of(z):
+        return fy * (camera_height_m * c - z * s_) / (camera_height_m * s_ + z * c) + cy
+
+    r1 = int(round(row_of(FLOOR_LINE_NEAR_M)))
+    if not FLOOR_LINE_ABOVE < r1 < h:
+        return []
+    cols = np.arange(2, w - 2, FLOOR_LINE_STEP_PX // 2)
+    band = cv2.blur(lab, (5, 1))[:, cols]
+    cum = np.concatenate([np.zeros((1, len(cols), 3), np.float32), np.cumsum(band, 0)], 0)
+    rs = np.arange(FLOOR_LINE_ABOVE, min(r1, h - FLOOR_LINE_BELOW - 1) + 1)
+    above = (cum[rs] - cum[rs - FLOOR_LINE_ABOVE]) / FLOOR_LINE_ABOVE
+    below = (cum[rs + FLOOR_LINE_BELOW] - cum[rs]) / FLOOR_LINE_BELOW
+    step = np.abs(above - below).max(axis=2)               # (rows, columns)
+    found = np.full(len(cols), -1)
+    for i in range(len(cols)):
+        over = np.nonzero(step[:, i] >= FLOOR_LINE_MIN_STEP)[0]
+        if len(over):
+            last = over[-1]                                 # lowest edge row (nearest)
+            lo = max(0, last - FLOOR_LINE_ABOVE)
+            found[i] = rs[lo + int(np.argmax(step[lo:last + 1, i]))]   # the edge itself
+    out = []
+    for i, (col, b) in enumerate(zip(cols, found)):
+        if b < 0:
+            continue
+        den = (b - cy) / fy * c + s_
+        if den <= 1e-6:
+            continue
+        t = camera_height_m / den
+        z = t * (-(b - cy) / fy * s_ + c)
+        top = max(0, min(int(math.floor(row_of(z + FLOOR_LINE_PERSIST_M))), b - 1))
+        if np.abs(band[top:b, i].mean(0) - band[b:b + FLOOR_LINE_BELOW, i].mean(0)).max() < FLOOR_LINE_MIN_STEP / 2:
+            continue
+        out.append((int(col * 2), int(b * 2), round(float(t * (col - cx) / fx - lens_offset_m), 3), round(float(z), 3)))
+    return out
+
+
+def below_floor_line(rows, cols, line, scale=so.SCALE, margin_px=FLOOR_LINE_MARGIN_PX):
+    """Mask of stereo pixels (rows, cols at disparity scale) lying under the floor line."""
+    if not line or not len(rows):
+        return np.zeros(len(rows), bool)
+    u = np.array([q[0] for q in line], float) * scale
+    v = np.array([q[1] for q in line], float) * scale
+    order = np.argsort(u)
+    u, v = u[order], v[order]
+    near = np.abs(cols[:, None] - u[None, :]).min(axis=1) <= FLOOR_LINE_STEP_PX * scale * 1.5
+    limit = np.interp(cols, u, v)
+    return near & (rows > limit + margin_px * scale)
+
+
+def floor_line_cells(line, reach_m=DEPTH_MARK_REACH_M, half_m=DEPTH_MARK_HALF_M, grid_m=DEPTH_MARK_GRID_M):
+    """Depth-mark cells (right +, forward) along the floor line within reach."""
+    pts = [(x, z) for _, _, x, z in line if MIN_DEPTH_M <= z <= reach_m and abs(x) <= half_m]
+    if not pts:
+        return []
+    cells, counts = np.unique(np.round(np.array(pts) / grid_m).astype(int), axis=0, return_counts=True)
+    return [(round(float(a) * grid_m, 3), round(float(b) * grid_m, 3))
+            for (a, b), n in zip(cells, counts) if n >= FLOOR_LINE_MIN_POINTS]
+
+
 def drop_floating(points, camera_height_m, pitch_deg, bin_m=.03, min_grounded=5):
     """Remove high points in depth bins that have no points just above the floor."""
     if not len(points):
@@ -1241,9 +1327,19 @@ def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     t0 = clock()
     blobs = []
     disparity = checker.filtered_disparity(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_right, info=blobs)
-    xyz, _, _ = so.points_from_disparity(disparity, geometry)
+    xyz, rows, cols = so.points_from_disparity(disparity, geometry)
     offset = geometry['baseline'] / 2
+    line = floor_line(color, info['p'], args.camera_height, args.camera_pitch, offset)
+    if line and len(xyz):
+        # Standing points under the floor line are the floor's reflections and mismatches.
+        height, _ = so.floor_heights(so.level_points(xyz, args.camera_pitch), args.camera_height)
+        drop = below_floor_line(rows, cols, line) & (height >= so.OBSTACLE_MIN_HEIGHT_M)
+        xyz = xyz[~drop]
     stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+    stereo['floor_line'] = line
+    extra = floor_line_cells(line)
+    if extra:
+        stereo['depth_xz'] = sorted(set(stereo.get('depth_xz') or []) | set(extra))
     stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
     t_stereo = clock()
     # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
