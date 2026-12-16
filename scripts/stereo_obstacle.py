@@ -115,6 +115,26 @@ def floor_plane(points, camera_height_m, iterations=80):
     return float(a), float(b), float(c)
 
 
+SMOOTH_WINDOW = 9          # px (half-size image) for smooth_disparity
+SMOOTH_MIN_VALID = .8      # share of the window with a (left-right consistent) match
+SMOOTH_MAX_STD_PX = 1.     # disparity std over the window
+
+
+def smooth_disparity(disparity):
+    """Pixels whose surrounding matches are dense and even (a plain face filled between edges)."""
+    import cv2
+    d = np.asarray(disparity, np.float32)
+    valid = np.isfinite(d) & (d > 0)
+    v = np.where(valid, d, 0.).astype(np.float32)
+    k = (SMOOTH_WINDOW, SMOOTH_WINDOW)
+    n = cv2.boxFilter(valid.astype(np.float32), -1, k, normalize=False)
+    s1 = cv2.boxFilter(v, -1, k, normalize=False)
+    s2 = cv2.boxFilter(v * v, -1, k, normalize=False)
+    mean = s1 / np.maximum(n, 1.)
+    std = np.sqrt(np.maximum(s2 / np.maximum(n, 1.) - mean ** 2, 0.))
+    return valid & (n >= SMOOTH_MIN_VALID * SMOOTH_WINDOW ** 2) & (std < SMOOTH_MAX_STD_PX)
+
+
 def ground_connected(disparity, geometry, camera_height_m, pitch_deg=DEFAULT_PITCH_DEG, scale=SCALE,
                      tolerance_m=GROUND_TOLERANCE_M, info=None):
     """Disparity with obstacle blobs that do not stand on the floor removed (set to NaN).
@@ -303,13 +323,18 @@ class StereoObstacle:
         variance = cv2.boxFilter(image ** 2, -1, (7, 7)) - cv2.boxFilter(image, -1, (7, 7)) ** 2
         # Matches near the search limit (nearer than ~0.35 m) are mostly what
         # out-of-range surfaces and bad matches produce; they carry no usable distance.
-        disparity[(variance < 25) | (disparity <= 0) | (disparity >= NUM_DISPARITIES - 10)] = np.nan
+        flat = variance < 25
+        # ...unless the matcher filled a plain face evenly between its edges: a box's face
+        # (variance ~0.5) came out left-right consistent and within 1 px over 9x9 at the box's
+        # distance, and only its edges were kept (2026-12-16: 4 cells per view, 24 with these).
+        smooth = smooth_disparity(disparity)
+        disparity[(flat & ~smooth) | (disparity <= 0) | (disparity >= NUM_DISPARITIES - 10)] = np.nan
         # Horizontal edges only (a baseboard, a cabinet's foot): along a row they look the same
         # at every shift, so the match is a guess. School 2026-12-16 02:58: partitions and a
         # cabinet 1.5-2 m off were put 0.6-1.0 m ahead and marked on the route map; a box's
         # vertical edges keep their points.
         gx = cv2.Sobel(image, cv2.CV_32F, 1, 0, ksize=3)
-        disparity[cv2.boxFilter(gx ** 2, -1, (7, 7)) < MIN_ROW_GRADIENT_ENERGY] = np.nan
+        disparity[(cv2.boxFilter(gx ** 2, -1, (7, 7)) < MIN_ROW_GRADIENT_ENERGY) & ~(flat & smooth)] = np.nan
         return disparity
 
     def _left_right_consistent(self, disparity, small):
