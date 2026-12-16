@@ -1293,3 +1293,18 @@ def test_block_ahead_of_a_map_blocked_route_sends_it_round_the_other_side():
     g.block_ahead((.62, 1., math.radians(55)), distance_m=.33)
     down, miss = g.plan((.62, 1.))
     assert miss < .05 and min(p[1] for p in down) < .35
+
+
+def test_search_turns_wait_for_a_steady_look_and_have_their_own_budget():
+    # 2026-12-16 02:48: a 0.2 s settle gave the localizer no steady second; 02:33: search
+    # turns counted as no_clear_way turns gave the goal up after 13.
+    p = m.Policy(settle_s=0., turn_settle_s=0.)
+    ready(p)
+    p.on_check(dict(state='unknown', clearance_m=None, goal=('search',)), .1)
+    p.on_status(OK, .2); p.on_image(.2)
+    assert p.step(.2) == ('stop', 'look')
+    t = m.SEARCH_LOOK_S + .3
+    p.on_check(dict(state='unknown', clearance_m=None, goal=('search',)), t - .1)
+    p.on_status(OK, t); p.on_image(t)
+    assert p.step(t)[1] == 'search'
+    assert p.turns == 0 and p.search_turns == 1

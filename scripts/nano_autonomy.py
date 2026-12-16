@@ -88,6 +88,9 @@ DEPTH_MARK_MIN_POINTS = 6   # ... with this many points in a cell, go on the rou
 DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (partitions beside the
                             # robot: re-marked off by the pose error they would narrow passages)
 PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
+SEARCH_LOOK_S = 1.2         # still this long before the next search/look turn: the localizer
+                            # needs 1 s of steady view for a fix. 2026-12-16 02:48 run: with 0.2 s
+                            # settles marker 30 was in view on 6 turns and rejected 'moving' each time
 SEARCH_MAX_TURNS = 30       # search turns (pose lost) before the goal is given up: ~2.5 turns
 SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
                             # something with a front corner (06:57:31, 11.5 deg, no bump; normal
@@ -1646,6 +1649,8 @@ class Policy:
                 self.turns = 0
                 self.check, self.stopped_at = None, now
                 return 'stop', 'yield'
+            if (goal[0] == 'search' or goal[-1] == 'look') and now - self.stopped_at < SEARCH_LOOK_S:
+                return 'stop', 'look'
             if goal[0] == 'search':
                 # Pose lost: turn on the spot looking for a marker. Its own budget: counted as
                 # no_clear_way turns it gave up after 13 (~1 turn); 2026-12-16 02:33:44 the goal
@@ -1957,7 +1962,7 @@ def main():
                 look = marker_to_look_at((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])), markers, s['walls'])
                 if look and abs(look[1]) > LOOK_FACING_DEG:
                     return ('turn', 'left' if look[1] > 0 else 'right',
-                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)))
+                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)), 'look')
             return ('search',)
         pose = (p['x_m'], p['y_m'], math.radians(p['yaw_deg']))
         now = monotonic()
@@ -1980,7 +1985,7 @@ def main():
             if look and (spot is None or math.hypot(pose[0] - spot[0], pose[1] - spot[1]) > LOOK_AGAIN_M):
                 if abs(look[1]) > LOOK_FACING_DEG:
                     return ('turn', 'left' if look[1] > 0 else 'right',
-                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)))
+                            min(.35, max(.1, abs(look[1]) / GoalPlanner.TURN_DEG_PER_S)), 'look')
                 hint_look['spot'] = pose[:2]
                 record('hint_look', marker=look[0], pose=[round(v, 3) for v in pose[:2]])
         kind, value = goals[patrol['index']]
