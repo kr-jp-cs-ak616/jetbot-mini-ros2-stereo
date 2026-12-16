@@ -314,7 +314,10 @@ def main():
     parser.add_argument('--raw', action='store_true',
                         help='subscribe to /stereo/left/image_raw instead of its JPEG /compressed topic')
     parser.add_argument('--window', type=float, default=1., help='seconds of steady view for a fix')
-    parser.add_argument('--max-marker-range', type=float, default=2.3)   # 1.8 rejected marker 25 at 2.0 m (2026-12-11)
+    # 1.8 rejected marker 25 at 2.0 m (2026-12-11); 2.3 rejected markers 27/28 at 2.9-4.1 m
+    # (2026-12-16 02:33) while the dead-reckoned pose drifted 55 cm: a far fix (std +3 cm/m
+    # past 1 m) beats none.
+    parser.add_argument('--max-marker-range', type=float, default=4.2)
     parser.add_argument('--forward-speed', type=float, default=.12, help='m/s at full PWM (calibrate)')
     parser.add_argument('--backward-speed', type=float, default=.12)
     parser.add_argument('--turn-left-rate', type=float, default=90., help='deg/s at full PWM (calibrate)')

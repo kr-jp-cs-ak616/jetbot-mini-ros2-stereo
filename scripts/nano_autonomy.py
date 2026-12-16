@@ -88,6 +88,7 @@ DEPTH_MARK_MIN_POINTS = 6   # ... with this many points in a cell, go on the rou
 DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (partitions beside the
                             # robot: re-marked off by the pose error they would narrow passages)
 PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
+SEARCH_MAX_TURNS = 30       # search turns (pose lost) before the goal is given up: ~2.5 turns
 SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
                             # something with a front corner (06:57:31, 11.5 deg, no bump; normal
                             # pulses peak at 5.4 deg)
@@ -1491,6 +1492,7 @@ class Policy:
         self.ended = None
         self.counts = dict(forward=0, left=0, right=0, blocked=0, unknown=0)
         self.goal_turns, self.max_goal_turns = 0, 200
+        self.search_turns = 0
         self.last_forward_s, self.reverses = 0., 0
         self.turn_escapes = 0
         self.contact, self.contacts = None, 0
@@ -1635,6 +1637,19 @@ class Policy:
                 self.turns = 0
                 self.check, self.stopped_at = None, now
                 return 'stop', 'yield'
+            if goal[0] == 'search':
+                # Pose lost: turn on the spot looking for a marker. Its own budget: counted as
+                # no_clear_way turns it gave up after 13 (~1 turn); 2026-12-16 02:33:44 the goal
+                # was dropped 1 s before marker 30 came into view. The corridor ahead does not
+                # matter while turning in place.
+                self.turns = 0
+                self.search_turns += 1
+                if self.search_turns > SEARCH_MAX_TURNS:
+                    self.search_turns = 0
+                    return self._stuck('no_marker', now)
+                self.counts['search'] = self.counts.get('search', 0) + 1
+                return self._turn(self.turn_dir, self.turn_pulse, now, 'search')
+            self.search_turns = 0
             if goal[0] == 'turn':
                 self.goal_turns += 1
                 if self.goal_turns > self.max_goal_turns:
