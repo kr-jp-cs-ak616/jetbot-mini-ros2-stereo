@@ -6,7 +6,8 @@ Run on the laptop (source /opt/ros/jazzy/setup.bash first, for the shared marker
 
 Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (or
 /inspection/map_pose, the server's map pose) and /tf_static;
-publishes nothing and changes nothing on the TurtleBot. Each detected surveyed marker gives the
+publishes nothing and changes nothing on the TurtleBot unless --correct (MarkerAssist: lidar first,
+the marker only nudges AMCL part way when the robot is still and the two disagree). Each detected surveyed marker gives the
 camera pose (explore_localize.camera_pose), moved back to base_footprint by the static camera
 offset; printed next to AMCL and the difference. The TurtleBot's camera_info is empty
 (uncalibrated), so fx falls back to --fx: 1306 px (measured), near the IMX219 (3.04 mm lens, 1.12 um pixels: 1357 px) in its
@@ -56,6 +57,62 @@ def marker_from_pose(obs, pose, forward):
     return float(center[0]), float(center[1]), math.degrees(math.atan2(normal[1], normal[0]))
 
 
+class MarkerAssist:
+    """Lidar first, marker second: AMCL is nudged toward the marker only when the robot is still,
+    one marker has been read steadily for WINDOW_S, and the two disagree by more than the
+    marker's own noise. The nudge is part way (--weight) and leaves AMCL a covariance it will
+    keep refining from the scan; a disagreement too large to be AMCL drift (MAX_*) is logged and
+    left to the lidar."""
+    WINDOW_S, MIN_SAMPLES = 2., 8
+    MARKER_SPREAD_M, MARKER_SPREAD_DEG = .03, 2.
+    STILL_M, STILL_DEG = .02, 1.
+    MIN_DIFF_M, MIN_DIFF_DEG = .06, 3.
+    MAX_DIFF_M, MAX_DIFF_DEG = .6, 25.
+    INTERVAL_S = 15.
+    STD_M, STD_DEG = .08, 4.
+
+    def __init__(self, weight, send):
+        self.weight, self.send = weight, send
+        self.samples = []            # (t, marker, (x, y, yaw), amcl)
+        self.last = -1e9
+        self.last_reason = None
+
+    def add(self, t, marker_id, pose, amcl):
+        self.samples = [s for s in self.samples if t - s[0] <= self.WINDOW_S and s[1] == marker_id]
+        self.samples.append((t, marker_id, pose, amcl))
+        if t - self.last < self.INTERVAL_S or len(self.samples) < self.MIN_SAMPLES:
+            return None
+        P = np.array([s[2] for s in self.samples])
+        A = np.array([s[3] for s in self.samples])
+
+        def spread(a):
+            xy = np.linalg.norm(a[:, :2] - np.median(a[:, :2], axis=0), axis=1).max()
+            yaw = np.degrees(np.abs(np.arctan2(np.sin(a[:, 2] - a[0, 2]), np.cos(a[:, 2] - a[0, 2])))).max()
+            return xy, yaw
+        if any(v > lim for v, lim in zip(spread(P), (self.MARKER_SPREAD_M, self.MARKER_SPREAD_DEG))):
+            return self.skip('marker_unsteady')
+        if any(v > lim for v, lim in zip(spread(A), (self.STILL_M, self.STILL_DEG))):
+            return self.skip('moving')
+        mx, my = np.median(P[:, :2], axis=0)
+        myaw = math.atan2(np.sin(P[:, 2]).mean(), np.cos(P[:, 2]).mean())
+        ax, ay, ayaw = A[-1]
+        dxy, dyaw = math.hypot(mx - ax, my - ay), math.degrees(wrap(myaw - ayaw))
+        if dxy < self.MIN_DIFF_M and abs(dyaw) < self.MIN_DIFF_DEG:
+            return self.skip('agrees')
+        if dxy > self.MAX_DIFF_M or abs(dyaw) > self.MAX_DIFF_DEG:
+            return self.skip('too_far_left_to_lidar')
+        w = self.weight
+        new = (ax + w * (mx - ax), ay + w * (my - ay), ayaw + w * math.radians(dyaw))
+        self.last, self.last_reason = t, None
+        sent = self.send(new, self.STD_M, math.radians(self.STD_DEG)) if self.send else False
+        return dict(marker=marker_id, diff_m=round(dxy, 3), diff_yaw_deg=round(dyaw, 1), sent=sent,
+                    pose=[round(new[0], 3), round(new[1], 3), round(math.degrees(new[2]), 1)])
+
+    def skip(self, reason):
+        self.last_reason = reason
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--host', default='192.168.0.187')
@@ -65,6 +122,9 @@ def main():
     ap.add_argument('--fx', type=float, default=DEFAULT_FX_PX, help='focal length px when camera_info is empty')
     ap.add_argument('--max-range', type=float, default=1.5)
     ap.add_argument('--show', action='store_true', help='window with the detections')
+    ap.add_argument('--correct', action='store_true',
+                    help='publish the marker nudge to the TurtleBot /initialpose (default: only log it)')
+    ap.add_argument('--weight', type=float, default=.5, help='part of the marker-AMCL gap a nudge closes')
     ap.add_argument('--log', default=str(here.parent / 'captures/turtlebot_marker_pose.jsonl'))
     args = ap.parse_args()
 
@@ -78,6 +138,22 @@ def main():
                              ('/tf_static', 'tf2_msgs/msg/TFMessage', 0)]:
         sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ, throttle_rate=rate))))
     read = sock.makefile('rb').read
+    send = None
+    if args.correct:
+        sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic='/initialpose',
+                                                     type='geometry_msgs/msg/PoseWithCovarianceStamped'))))
+
+        def send(pose, std_m, std_yaw):
+            cov = [0.] * 36
+            cov[0] = cov[7] = std_m ** 2
+            cov[35] = std_yaw ** 2
+            sock.sendall(ws_client_frame(json.dumps(dict(op='publish', topic='/initialpose', msg=dict(
+                header=dict(frame_id='map', stamp=dict(sec=0, nanosec=0)),
+                pose=dict(pose=dict(position=dict(x=pose[0], y=pose[1], z=0.),
+                                    orientation=dict(x=0., y=0., z=math.sin(pose[2] / 2), w=math.cos(pose[2] / 2))),
+                          covariance=cov))))))
+            return True
+    assist = MarkerAssist(args.weight, send)
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     log = open(args.log, 'a')
     K = D = None
@@ -144,6 +220,11 @@ def main():
                     mx, my, myaw = marker_from_pose(obs, amcl, forward)
                     rec.update(marker_from_amcl=[round(mx, 3), round(my, 3), round(myaw, 1)])
                     line += ' | m%d by amcl x=%.2f y=%.2f n=%.0f' % (marker_id, mx, my, myaw)
+                    nudge = assist.add(time.monotonic(), marker_id, (x, y, cyaw), amcl)
+                    if nudge:
+                        rec.update(nudge=nudge)
+                        print('%s nudge toward m%d: %s' % ('SENT' if nudge['sent'] else 'would send',
+                                                            marker_id, nudge), flush=True)
                 print(line, flush=True)
                 log.write(json.dumps(rec) + '\n')
                 log.flush()
