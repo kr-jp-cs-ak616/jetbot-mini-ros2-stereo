@@ -4,8 +4,8 @@
 Run on the laptop (source /opt/ros/jazzy/setup.bash first, for the shared marker code):
     python3 scripts/turtlebot_marker_pose.py [--host 192.168.0.187] [--show]
 
-Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (or
-/inspection/map_pose, the server's map pose) and /tf_static;
+Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (not
+/inspection/map_pose: that one sat ~1.3 m off AMCL on 2026-12-16) and /tf_static;
 publishes nothing and changes nothing on the TurtleBot unless --correct (MarkerAssist: lidar first,
 the marker only nudges AMCL part way when the robot is still and the two disagree). Each detected surveyed marker gives the
 camera pose (explore_localize.camera_pose), moved back to base_footprint by the static camera
@@ -134,7 +134,6 @@ def main():
     for topic, typ, rate in [('/camera/image_raw/compressed', 'sensor_msgs/msg/CompressedImage', args.rate_ms),
                              ('/camera/camera_info', 'sensor_msgs/msg/CameraInfo', 2000),
                              ('/amcl_pose', 'geometry_msgs/msg/PoseWithCovarianceStamped', 0),
-                             ('/inspection/map_pose', 'geometry_msgs/msg/PoseStamped', 500),
                              ('/tf_static', 'tf2_msgs/msg/TFMessage', 0)]:
         sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ, throttle_rate=rate))))
     read = sock.makefile('rb').read
@@ -170,8 +169,8 @@ def main():
         msg = json.loads(buf)
         buf = b''
         topic, m = msg.get('topic'), msg.get('msg') or {}
-        if topic in ('/amcl_pose', '/inspection/map_pose'):
-            p = m['pose']['pose'] if topic == '/amcl_pose' else m['pose']
+        if topic == '/amcl_pose':
+            p = m['pose']['pose']
             amcl = (p['position']['x'], p['position']['y'], yaw_of(p['orientation']))
         elif topic == '/camera/camera_info':
             k = m.get('k') or []
