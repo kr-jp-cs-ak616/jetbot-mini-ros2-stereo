@@ -636,6 +636,26 @@ class HintPose:
 LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2.2, 55., 15., .3   # localizer reads to 2.3 m since 2026-12-11 (was 1.8: marker 25 at 1.85-2.0 m never read)
 
 
+def faced_marker(point, markers, max_off_deg=15., near_m=.4, far_m=1.3):
+    """Id of the marker a point goal (x, y, heading deg) looks at: ahead of it within near_m..far_m
+    and within max_off_deg of the heading, facing back. Web goals in front of a marker (OLD-M27)
+    arrive as points: arrival then waits for that marker in view, as a marker goal does
+    (2026-12-17 web patrol: 'reached' M27 on the IMU heading without facing the marker)."""
+    if len(point) < 3 or point[2] is None:
+        return None
+    x, y, h = point[0], point[1], math.radians(point[2])
+    best = None
+    for mid, mk in markers.items():
+        dx, dy = mk['x_m'] - x, mk['y_m'] - y
+        dist = math.hypot(dx, dy)
+        off = math.degrees(math.atan2(math.sin(math.atan2(dy, dx) - h), math.cos(math.atan2(dy, dx) - h)))
+        back = math.degrees(math.atan2(math.sin(math.radians(mk['normal_yaw_deg']) - h - math.pi),
+                                       math.cos(math.radians(mk['normal_yaw_deg']) - h - math.pi)))
+        if near_m <= dist <= far_m and abs(off) <= max_off_deg and abs(back) <= 45. and (best is None or dist < best[0]):
+            best = (dist, mid)
+    return best and best[1]
+
+
 def marker_to_look_at(pose, markers, walls):
     """(marker id, heading error deg) of the nearest marker the camera could read from pose
     (within LOOK_MAX_M, within LOOK_MAX_OFF_NORMAL_DEG of its normal, no surveyed wall in
@@ -2179,7 +2199,8 @@ def main():
                 hint_look['spot'] = pose[:2]
                 record('hint_look', marker=look[0], pose=[round(v, 3) for v in pose[:2]])
         kind, value = goals[patrol['index']]
-        target_seen = kind != 'marker' or (p.get('marker_id') == value and p.get('since_marker_s', 99.) < 2.)
+        target = value if kind == 'marker' else faced_marker(value, markers)
+        target_seen = target is None or (str(p.get('marker_id')) == str(target) and p.get('since_marker_s', 99.) < 2.)
         axle = axle_pose(pose)
         # Another robot on the same map (the TurtleBot, via the laptop bridge): its footprint
         # and its lidar points are obstacles for the route while fresh.
@@ -2306,7 +2327,12 @@ def main():
             # 21 times in 85 s, never given up).
             patrol['unreachable_since'] = None
         if advice[0] == 'done' and not target_seen:
-            advice = ('turn', 'left', .1)            # at the viewpoint: wait for the marker fix
+            # At the viewpoint without the marker in view: sweep left and right, wider each time
+            # (the heading itself may be what is off), until the marker fix.
+            n = patrol['look_n'] = patrol.get('look_n', -1) + 1
+            advice = ('turn', 'left' if n % 2 == 0 else 'right', min(.35, .1 * (n + 1)))
+        elif advice[0] == 'done':
+            patrol['look_n'] = -1
         if advice[0] == 'done':
             patrol['snapshot'] = '%s%s-lap%d' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value[:2],
                                                   patrol['laps'])
