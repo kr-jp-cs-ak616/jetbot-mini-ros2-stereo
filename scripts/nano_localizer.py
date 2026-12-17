@@ -45,6 +45,10 @@ MAX_FIX_YAW_SPREAD_RAD = math.radians(8)
 MAX_STEP_S = .3
 IMU_TIMEOUT_S = .5
 BIAS_TIME_CONSTANT_S = 5.
+STALE_MIN_TURN_DEG = 15.   # a fix after an IMU turn this big that puts the robot back where it
+STALE_TOL_DEG = 8.         # stood before the turn (within this, or a quarter of the turn) is
+                           # an old camera frame: 2026-12-17 03:19-03:20, 11 fixes in a minute
+                           # undid each turn and the depth marks landed on the open floor
 MAX_BIAS_RAD_S = math.radians(1.5)     # faster than this while stopped is a real turn (pushed, coasting)
 
 
@@ -86,6 +90,15 @@ def camera_pose(rotation_vector, center_optical, anchor):
         raise ValueError('not upright')
     center = np.array([anchor['x_m'], anchor['y_m'], 0.]) - map_from_optical @ np.asarray(center_optical, float)
     return float(center[0]), float(center[1]), math.atan2(forward[1], forward[0])
+
+
+def stale_view(predicted_yaw, fix_yaw, imu_turn_deg):
+    """True when a fix shows the heading from before the last IMU turn (radians in, degrees
+    for the turn): the camera frames lag the motion, so the fix would undo the turn."""
+    if imu_turn_deg is None or predicted_yaw is None or abs(imu_turn_deg) < STALE_MIN_TURN_DEG:
+        return False
+    error = math.degrees(math.atan2(math.sin(fix_yaw - predicted_yaw), math.cos(fix_yaw - predicted_yaw)))
+    return abs(error + imu_turn_deg) < max(STALE_TOL_DEG, .25 * abs(imu_turn_deg))
 
 
 def stable_fix(observations, anchor):
@@ -472,6 +485,12 @@ def main():
             before = tracker.pose
             motion_seconds = {k: round(v, 2) for k, v in tracker.motion_seconds.items()}
             imu_turn_deg = round(math.degrees(tracker.imu_turn), 1) if tracker.imu_fresh(now) else None
+            if before is not None and stale_view(before[2], fix['yaw'], imu_turn_deg):
+                state['windows'].pop(marker_id, None)
+                state['stale_time'] = now
+                reject(marker_id, 'stale_view', now, yaw_deg=round(math.degrees(fix['yaw']), 1),
+                       predicted_yaw_deg=round(math.degrees(before[2]), 1), imu_turn_deg=imu_turn_deg)
+                return
             tracker.fix(marker_id, fix, now)
             state['windows'].pop(marker_id, None)
             correction = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
@@ -507,6 +526,8 @@ def main():
     def publish():
         now = monotonic()
         report = tracker.report(now)
+        if 'stale_time' in state:
+            report['camera_stale_s'] = round(now - state['stale_time'], 1)
         json_pub.publish(String(data=json.dumps(report, ensure_ascii=False)))
         record('pose', **report)
         if tracker.pose is None:

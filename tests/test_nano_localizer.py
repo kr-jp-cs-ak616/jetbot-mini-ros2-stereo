@@ -208,3 +208,15 @@ def test_seed_replace_moves_an_earlier_seed_but_never_a_marker_fix():
     assert t.seed(.3, .75, 0., 12., replace=True) and t.report(12.)['x_m'] == .3
     t.fix(26, dict(x=1., y=1., yaw=0.), 13.)
     assert not t.seed(.3, .75, 0., 14., replace=True) and t.report(14.)['x_m'] == 1.
+
+
+def test_fix_that_undoes_an_imu_turn_is_a_stale_frame():
+    r = math.radians
+    # 2026-12-17 03:19:44: turned -84 deg on the IMU, the marker still said -0.8 deg
+    assert m.stale_view(r(-85.0), r(-0.8), -84.1)
+    assert m.stale_view(r(75.7), r(-6.9), 82.6)
+    # a real correction after a turn, or a small turn, is kept
+    assert not m.stale_view(r(-87.9), r(-83.8), -87.1)
+    assert not m.stale_view(r(-48.9), r(107.6), 30.)
+    assert not m.stale_view(r(-10.), r(0.), -10.)
+    assert not m.stale_view(r(-10.), r(0.), None)

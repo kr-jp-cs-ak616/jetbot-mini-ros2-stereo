@@ -75,6 +75,7 @@ def route_conflict(route, peer_robots, peer_route, look_m=YIELD_LOOK_M, gap_m=YI
 MARK_GRID_M = .02           # obstacle points the planner marks: this grid,
 MARK_BEYOND_M = .3          # ... out to the check distance + this,
 MARK_HALF_WIDTH_M = .35     # ... this far to each side of the centreline
+STALE_CAMERA_S = 3.        # no marks this soon after the localizer saw a lagging camera frame
 MARK_MAX_STD_M = .15        # ... and only on a pose this good (a mark off by more misleads; was
                             # 0.1: 2026-12-15 06:57:21 the box was seen at std 0.12, not marked, hit)
 MARK_KEEP_S = 600.          # marks outlive the goal this long (06:57: the box marked at 06:20 was
@@ -2253,6 +2254,8 @@ def main():
             depth_xz = None              # kept for the next turn of the window
         elif depth_xz:
             s['depth_xz'], s['depth_mark_time'] = None, monotonic()
+        if p.get('camera_stale_s', 99.) < STALE_CAMERA_S:
+            depth_xz = None              # the view lags the pose: marks would land elsewhere
         if depth_xz and not args.no_avoid and not args.no_depth_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M:
             # Depth avoidance: what stands within 1 m, beside the way too, goes on the route map.
             depth_xz = depth_off_walls(centreline_pose(pose), depth_xz, s['walls'])
@@ -2270,7 +2273,7 @@ def main():
                     s['mark_frame'] = True       # keep the pair: what the web map's red points came from
                 advice = planner.advise(axle)
         if (advice[0] == 'forward' and camera_blocked and obstacle_xz and not args.no_avoid
-                and p.get('std_m', 1.) <= MARK_MAX_STD_M):
+                and p.get('std_m', 1.) <= MARK_MAX_STD_M and p.get('camera_stale_s', 99.) >= STALE_CAMERA_S):
             # Avoidance: put what the camera sees on the planner's map at once and route round
             # it (before: turn away, and only after 3 blocks on one spot a fixed 0.3 m patch).
             new = planner.mark_seen(centreline_pose(pose), obstacle_xz)
