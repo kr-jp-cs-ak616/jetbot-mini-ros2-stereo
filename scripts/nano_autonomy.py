@@ -78,6 +78,9 @@ MARK_HALF_WIDTH_M = .35     # ... this far to each side of the centreline
 STALE_CAMERA_S = 3.        # no marks this soon after the localizer saw a lagging camera frame
 MARK_MAX_STD_M = .15        # ... and only on a pose this good (a mark off by more misleads; was
                             # 0.1: 2026-12-15 06:57:21 the box was seen at std 0.12, not marked, hit)
+SEEN_FREE_MARGIN_M = .12   # a mark this much nearer than the floor line seen through it is open floor,
+SEEN_FREE_TIMES = 2         # ... this many views running: the mark goes (re-checked, nothing there)
+SEEN_FREE_BEARING_DEG = 1.5
 MARK_KEEP_S = 600.          # marks outlive the goal this long (06:57: the box marked at 06:20 was
                             # forgotten at the next goal and hit again)
 DEPTH_MARK_REACH_M = 1.     # depth avoidance: standing points this near (forward),
@@ -1046,6 +1049,8 @@ class GoalPlanner:
             _cv2.circle(self.ends, self.cell(*e)[::-1], r, 255, -1)
         self.extra = np.zeros_like(self.walls)
         self.extra_t = np.zeros(self.walls.shape, np.float64)   # monotonic time each mark was set
+        self.free_n = np.zeros(self.walls.shape, np.int16)      # views in a row that saw floor there
+        self.sticky = np.zeros(self.walls.shape, bool)          # bump marks: the camera missed those
         self.peer = np.zeros_like(self.walls)     # another robot and its lidar (set_peer)
         self.peer_key = None
         self._inflate()
@@ -1096,6 +1101,7 @@ class GoalPlanner:
             for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M) - right_m:
                 cell = self.cell(x + along * c - side * s_, y + along * s_ + side * c)
                 self.extra[cell], self.extra_t[cell] = 255, now
+                self.sticky[cell] = True
         self._inflate()
 
     def mark_seen(self, pose, points):
@@ -1107,12 +1113,49 @@ class GoalPlanner:
         for lat, fwd in points:
             cell = self.cell(x + fwd * c + lat * s_, y + fwd * s_ - lat * c)
             self.extra_t[cell] = monotonic()
+            self.free_n[cell] = 0
             if not self.extra[cell]:
                 self.extra[cell] = 255
                 self.last_marks.append(cell)
         if self.last_marks:
             self._inflate()
         return len(self.last_marks)
+
+    def clear_seen(self, pose, line, reach_m=DEPTH_MARK_REACH_M):
+        """Re-check of the marks in view: pose as for mark_seen, line the floor line
+        [(u, v, right_m, forward_m)] of the same view. A mark well short of the floor end seen
+        through it is open floor; after SEEN_FREE_TIMES such views it goes (bump marks stay).
+        Returns the cells cleared."""
+        rows, cols = np.nonzero((self.extra > 0) & ~self.sticky)
+        pts = [(q[2], q[3]) for q in line or () if len(q) >= 4]
+        if not len(rows) or not pts:
+            return 0
+        x, y, yaw = pose
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        bearing = np.array([math.atan2(lat, fwd) for lat, fwd in pts])
+        rng = np.array([math.hypot(lat, fwd) for lat, fwd in pts])
+        cx = self.x0 + (cols + .5) * self.GRID_M - x
+        cy = self.y0 + (rows + .5) * self.GRID_M - y
+        fwd, lat = cx * c + cy * s_, cx * s_ - cy * c
+        r = np.hypot(lat, fwd)
+        view = (fwd >= FLOOR_LINE_NEAR_M) & (r <= reach_m)
+        cleared = 0
+        for i in np.nonzero(view)[0]:
+            off = np.abs(bearing - math.atan2(lat[i], fwd[i]))
+            j = int(np.argmin(off))
+            cell = (rows[i], cols[i])
+            if off[j] > math.radians(SEEN_FREE_BEARING_DEG):
+                continue
+            if r[i] < rng[j] - SEEN_FREE_MARGIN_M:
+                self.free_n[cell] += 1
+                if self.free_n[cell] >= SEEN_FREE_TIMES:
+                    self.extra[cell], self.free_n[cell] = 0, 0
+                    cleared += 1
+            else:
+                self.free_n[cell] = 0
+        if cleared:
+            self._inflate()
+        return cleared
 
     def drop_last_marks(self):
         """Undo the cells the last mark_seen added (they shut the goal off); older marks stay
@@ -1159,6 +1202,7 @@ class GoalPlanner:
         old = (self.extra > 0) & (now - self.extra_t > keep_s)
         if old.any():
             self.extra[old] = 0
+            self.sticky[old] = False
             self._inflate()
             return True
         return False
@@ -1167,6 +1211,7 @@ class GoalPlanner:
         """Forget every camera mark (new goal, or the marks shut the goal off)."""
         if self.extra.any():
             self.extra[:] = 0
+            self.sticky[:] = False
             self._inflate()
             return True
         return False
@@ -2256,8 +2301,16 @@ def main():
             depth_xz = None              # kept for the next turn of the window
         elif depth_xz:
             s['depth_xz'], s['depth_mark_time'] = None, monotonic()
+        free_line = s.pop('free_line', None)
         if p.get('camera_stale_s', 99.) < STALE_CAMERA_S:
-            depth_xz = None              # the view lags the pose: marks would land elsewhere
+            depth_xz = free_line = None  # the view lags the pose: marks would land elsewhere
+        if (free_line and not args.no_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M
+                and planner.extra.any()):
+            gone = planner.clear_seen(centreline_pose(pose), free_line)
+            if gone:
+                record('marks_seen_free', cells=gone, pose=[round(pose[0], 3), round(pose[1], 3),
+                                                            round(math.degrees(pose[2]), 1)])
+                advice = planner.advise(axle)
         if depth_xz and not args.no_avoid and not args.no_depth_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M:
             # Depth avoidance: what stands within 1 m, beside the way too, goes on the route map.
             depth_xz = depth_off_walls(centreline_pose(pose), depth_xz, s['walls'])
@@ -2629,6 +2682,7 @@ def main():
                           turn_hint=None, smeared=True)
             image = dict(image, wall_pts=np.zeros((0, 2)), floor_end=None)
         s['depth_xz'] = stereo.get('depth_xz')
+        s['free_line'] = None if stereo.get('smeared') else stereo.get('floor_line')
         if image.get('wall_error'):
             s['wall_error'] = image['wall_error']
         t_wall = monotonic()

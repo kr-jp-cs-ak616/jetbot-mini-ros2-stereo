@@ -1366,3 +1366,22 @@ def test_floor_line_skips_floor_reflections_and_dark_patches():
     assert not [q for q in m.floor_line(patch, p, .103, 0., 0.) if q[3] < 1.]
     img, p = _floor_scene(box_from_m=.66)                               # a real box still counts
     assert [q for q in m.floor_line(img, p, .103, 0., 0.) if q[3] < 1.]
+
+
+def test_marks_seen_as_open_floor_twice_are_cleared():
+    walls, markers = _room()
+    try:
+        g = m.GoalPlanner(walls, markers['23'])
+        pose = (.64, .66, 0.)
+        g.mark_seen(pose, [(0., .7)])                       # a mark 0.7 m ahead
+        g.block_ahead((.64, .66, math.pi), distance_m=.3)    # a bump mark behind: stays
+        bumps = int(g.sticky.sum())
+        line = [(0, 0, lat / 100., 1.2) for lat in range(-10, 11, 2)]   # floor seen to 1.2 m
+        assert g.clear_seen(pose, line) == 0                 # once: kept
+        assert g.clear_seen(pose, line) == 1                 # twice: gone
+        assert int((g.extra > 0).sum()) == bumps
+        g.mark_seen(pose, [(0., .7)])
+        near = [(0, 0, lat / 100., .75) for lat in range(-10, 11, 2)]   # floor ends at the mark
+        assert g.clear_seen(pose, near) == 0 and g.clear_seen(pose, near) == 0
+    finally:
+        m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
