@@ -67,7 +67,7 @@ def build_frames(date, done, since=None, folder=None):
     stereo = fm.Stereo(infos)
     na = stereo.na
     scored = []
-    for path, pose, _ in ([] if since else fm.frame_records(dates=(date,))):
+    for path, pose, _ in ([] if since or folder else fm.frame_records(dates=(date,))):
         if str(path) in done:
             continue
         color = rect('left', cv2.imread(str(path)))
