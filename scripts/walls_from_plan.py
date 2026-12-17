@@ -30,8 +30,10 @@ MARKERS = {     # id: plan x, y (marker centre on the wall), normal yaw (deg, pl
     26: (0., 1.8 - .498, 0., .148),               # west wall, 498 from the cabinet corner to the centre
     27: (4.9 - 1.795, 4.1, -90., .052 + .075),     # north wall, 1795 from the east corner to the centre
     28: (4.9, 4.1 - 1.213 - .075, 180., .040 + .075),  # east wall, 1213 from the north corner to its edge
-    29: (2.5 + .843 + .075, .7, 90., .036 + .075),  # notch wall, 843 from the inner corner to its edge
-    30: (1.256 + .075, 0., 90., .034 + .075),      # south wall, 1256 from the west corner to its edge
+    # 29, 30 re-measured 2026-12-17 (owner): from the corner on the right (facing the marker) to
+    # the marker's right edge
+    29: (2.5 + .870 + .075, .7, 90., .036 + .075),  # notch wall, 870 from the inner corner to its edge
+    30: (1.190 + .075, 0., 90., .034 + .075),      # south wall, 1190 from the west wall to its edge
 }
 
 
