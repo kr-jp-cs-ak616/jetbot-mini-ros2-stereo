@@ -59,7 +59,7 @@ load();
 </script></body></html>'''
 
 
-def build_frames(date, done):
+def build_frames(date, done, since=None):
     infos = fm.load_infos()
     rect = fm.Rect(infos)
     p = np.asarray(infos['left']['p']).reshape(3, 4)
@@ -67,7 +67,7 @@ def build_frames(date, done):
     stereo = fm.Stereo(infos)
     na = stereo.na
     scored = []
-    for path, pose, _ in fm.frame_records(dates=(date,)):
+    for path, pose, _ in ([] if since else fm.frame_records(dates=(date,))):
         if str(path) in done:
             continue
         color = rect('left', cv2.imread(str(path)))
@@ -82,10 +82,13 @@ def build_frames(date, done):
     stamp = date.replace('-', '')
     live = [q for q in sorted(LIVE.glob('*-left.jpg')) if str(q) not in done and
             __import__('time').strftime('%Y%m%d', __import__('time').localtime(q.stat().st_mtime)) == stamp]
-    live = live[::max(1, len(live) // (MAX_FRAMES // 2))]          # spread over the run
+    if since:                                         # one recording only (live-HHMMSS-...)
+        live = [q for q in live if q.name[5:11] >= since]
+    room = MAX_FRAMES if since else MAX_FRAMES // 2
+    live = live[::max(1, -(-len(live) // room))]      # spread over the run
     scored.sort(key=lambda s: -s[0])
-    scored = scored[:MAX_FRAMES - len(live[:MAX_FRAMES // 2])]
-    for path in live[:MAX_FRAMES // 2]:              # photos taken on purpose: always shown
+    scored = scored[:MAX_FRAMES - len(live[:room])]
+    for path in live[:room]:              # photos taken on purpose: always shown
         color = rect('left', cv2.imread(str(path)))
         line = na.floor_line(color, infos['left']['p'], fm.CAMERA_HEIGHT_M, fm.PITCH_DEG,
                              stereo.geo['baseline'] / 2)
@@ -101,10 +104,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--date', default=__import__('time').strftime('%Y-%m-%d'), help='photos of this day')
+    ap.add_argument('--since', help='only live captures from this time on (HHMMSS)')
     args = ap.parse_args()
     old = {f['path']: f for f in json.load(open(OUT))} if OUT.exists() else {}
     done = {k for k, f in old.items() if any(f['fake'])}   # labelled before: not shown again
-    frames, rect = build_frames(args.date, done)
+    frames, rect = build_frames(args.date, done, args.since)
     if old:                                           # keep earlier labels
         for f in frames:
             if f['path'] in old and len(old[f['path']]['fake']) == len(f['pts']):
