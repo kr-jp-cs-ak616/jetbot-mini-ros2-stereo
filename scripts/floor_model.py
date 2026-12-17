@@ -148,26 +148,44 @@ EDGE_FAKE_SHARE = .6    # trees voting "reflection / tape" that drop a floor-lin
 
 def edge_features(color, pts):
     """Per floor-line point (u, v): the colour, spread and fine texture of bands below and
-    above it, relative to the near floor of its column."""
-    lab = cv2.cvtColor(color, cv2.COLOR_BGR2LAB).astype(np.float32)
-    g = lab[:, :, 0]
+    above it, relative to the near floor of its column. Box sums on integral images: the
+    per-point slicing took ~330 ms a frame on the Nano."""
+    lab8 = cv2.cvtColor(color, cv2.COLOR_BGR2LAB)
+    g = lab8[:, :, 0].astype(np.float32)
     hp = np.abs(g - cv2.GaussianBlur(g, (0, 0), 1.5))
     H, W = g.shape
-    ref = lab[H - 40:].reshape(-1, 3).mean(0)
-    out = []
-    for u, v in pts:
-        u0, u1 = max(0, u - 6), min(W, u + 7)
-        f = [v / H]
-        refc = lab[H - 40:, u0:u1].reshape(-1, 3).mean(0)
-        for a, b in EDGE_BANDS:
-            r0, r1 = int(np.clip(v + min(a, b), 0, H - 1)), int(np.clip(v + max(a, b), 1, H))
-            blk = lab[r0:r1, u0:u1].reshape(-1, 3)
-            m = blk.mean(0) if len(blk) else refc
-            t = hp[r0:r1, u0:u1].mean() if len(blk) else 0
-            f += list(m - refc) + [m[0] / max(refc[0], 1), blk[:, 0].std() if len(blk) else 0, t]
-        f += list(refc - ref)
-        out.append(f)
-    return np.array(out, np.float32)
+    sums, squares = cv2.integral2(lab8, sdepth=cv2.CV_64F, sqdepth=cv2.CV_64F)
+    ii = np.dstack([sums, squares[:, :, :1], cv2.integral(hp, sdepth=cv2.CV_64F)])   # L a b L^2 hp
+    lab = lab8
+    pts = np.asarray(pts, int).reshape(-1, 2)
+    if not len(pts):
+        return np.zeros((0, 1 + 6 * len(EDGE_BANDS) + 3), np.float32)
+    u, v = pts[:, 0], pts[:, 1]
+    u0, u1 = np.maximum(0, u - 6), np.minimum(W, u + 7)
+
+    def box(r0, r1):
+        r0, r1 = np.clip(r0, 0, H), np.clip(r1, 0, H)
+        s = ii[r1, u1] - ii[r0, u1] - ii[r1, u0] + ii[r0, u0]
+        n = ((r1 - r0) * (u1 - u0))[:, None].astype(float)
+        return s, n
+    ref = lab[H - 40:].reshape(-1, 3).astype(float).mean(0)
+    s, n = box(np.full(len(u), H - 40), np.full(len(u), H))
+    refc = s[:, :3] / n
+    cols = [v / H]
+    for a, b in EDGE_BANDS:
+        r0 = np.clip(v + min(a, b), 0, H - 1)
+        r1 = np.clip(v + max(a, b), 1, H)
+        s, n = box(r0, r1)
+        ok = n[:, 0] > 0
+        nn = np.where(n > 0, n, 1)
+        m = np.where(ok[:, None], s[:, :3] / nn, refc)
+        var = np.where(ok, s[:, 3] / nn[:, 0] - m[:, 0] ** 2, 0)
+        t = np.where(ok, s[:, 4] / nn[:, 0], 0)
+        d = m - refc
+        cols += [d[:, 0], d[:, 1], d[:, 2], m[:, 0] / np.maximum(refc[:, 0], 1), np.sqrt(np.maximum(var, 0)), t]
+    d = refc - ref
+    cols += [d[:, 0], d[:, 1], d[:, 2]]
+    return np.stack(cols, 1).astype(np.float32)
 
 
 def edge_fake_share(model, color, pts):

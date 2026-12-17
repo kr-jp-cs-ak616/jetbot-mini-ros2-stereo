@@ -1376,8 +1376,11 @@ def drop_floor_marks(color, line):
         try:
             import cv2
             import floor_model
-            if floor_model.EDGE_MODEL.exists():
-                drop_floor_marks.model = (cv2.ml.RTrees_load(str(floor_model.EDGE_MODEL)), floor_model)
+            path = floor_model.EDGE_MODEL
+            if not path.exists():                      # on the Nano: beside this script
+                path = Path(__file__).resolve().parent / path.name
+            if path.exists():
+                drop_floor_marks.model = (cv2.ml.RTrees_load(str(path)), floor_model)
         except (ImportError, AttributeError):
             pass
     if not drop_floor_marks.model:
@@ -1401,12 +1404,15 @@ def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     disparity = checker.filtered_disparity(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_right, info=blobs)
     xyz, rows, cols = so.points_from_disparity(disparity, geometry)
     offset = geometry['baseline'] / 2
-    line = floor_line(color, info['p'], args.camera_height, args.camera_pitch, offset)
-    line = drop_floor_marks(color, line)
-    if line and len(xyz):
-        # Standing points under the floor line are the floor's reflections and mismatches.
+    edges = floor_line(color, info['p'], args.camera_height, args.camera_pitch, offset)
+    line = drop_floor_marks(color, edges)
+    if edges and len(xyz):
+        # Standing points under the floor line are the floor's reflections and mismatches. Floor
+        # tape and reflection edges (dropped from the line) are on the floor too: what stereo
+        # puts under them is reflection as well (2026-12-17 M28->M29: with them left out, depth
+        # marked the glossy floor in front of the tape).
         height, _ = so.floor_heights(so.level_points(xyz, args.camera_pitch), args.camera_height)
-        drop = below_floor_line(rows, cols, line) & (height >= so.OBSTACLE_MIN_HEIGHT_M)
+        drop = below_floor_line(rows, cols, edges) & (height >= so.OBSTACLE_MIN_HEIGHT_M)
         xyz = xyz[~drop]
     stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
     stereo['floor_line'] = line
