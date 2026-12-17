@@ -220,3 +220,13 @@ def test_fix_that_undoes_an_imu_turn_is_a_stale_frame():
     assert not m.stale_view(r(-48.9), r(107.6), 30.)
     assert not m.stale_view(r(-10.), r(0.), -10.)
     assert not m.stale_view(r(-10.), r(0.), None)
+
+
+def test_far_fix_that_jumps_waits_for_a_second_marker():
+    before, fix = (2.45, -0.2, 0.), dict(x=3.115, y=-.223, yaw=0., range_m=2.17)
+    assert m.far_jump(fix, 27, before, .1, None, 10.) == 'far_jump'
+    assert m.far_jump(dict(fix, range_m=1.4), 27, before, .1, None, 10.) is None     # near: applied
+    assert m.far_jump(fix, 27, before, .4, None, 10.) is None                        # lost anyway
+    assert m.far_jump(dict(fix, x=2.5), 27, before, .1, None, 10.) is None           # small move
+    assert m.far_jump(fix, 28, before, .1, (27, 3.1, -.2, 8.), 10.) is None          # 2 markers agree
+    assert m.far_jump(fix, 27, before, .1, (27, 3.1, -.2, 8.), 10.) == 'far_jump'    # same marker

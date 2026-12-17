@@ -59,7 +59,7 @@ load();
 </script></body></html>'''
 
 
-def build_frames(date, done, since=None):
+def build_frames(date, done, since=None, folder=None):
     infos = fm.load_infos()
     rect = fm.Rect(infos)
     p = np.asarray(infos['left']['p']).reshape(3, 4)
@@ -84,6 +84,9 @@ def build_frames(date, done, since=None):
             __import__('time').strftime('%Y%m%d', __import__('time').localtime(q.stat().st_mtime)) == stamp]
     if since:                                         # one recording only (live-HHMMSS-...)
         live = [q for q in live if q.name[5:11] >= since]
+    if folder:                                        # the Nano's own mark/blocked frames
+        live = [q for q in sorted(Path(folder).glob('*-left.jpg')) if str(q) not in done]
+        since = since or 'folder'
     room = MAX_FRAMES if since else MAX_FRAMES // 2
     live = live[::max(1, -(-len(live) // room))]      # spread over the run
     scored.sort(key=lambda s: -s[0])
@@ -105,10 +108,11 @@ def main():
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--date', default=__import__('time').strftime('%Y-%m-%d'), help='photos of this day')
     ap.add_argument('--since', help='only live captures from this time on (HHMMSS)')
+    ap.add_argument('--dir', help="a folder of the Nano's frames (mark-*-left.jpg) instead")
     args = ap.parse_args()
     old = {f['path']: f for f in json.load(open(OUT))} if OUT.exists() else {}
     done = {k for k, f in old.items() if any(f['fake'])}   # labelled before: not shown again
-    frames, rect = build_frames(args.date, done, args.since)
+    frames, rect = build_frames(args.date, done, args.since, args.dir)
     if old:                                           # keep earlier labels
         for f in frames:
             if f['path'] in old and len(old[f['path']]['fake']) == len(f['pts']):

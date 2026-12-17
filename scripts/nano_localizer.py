@@ -49,6 +49,11 @@ STALE_MIN_TURN_DEG = 15.   # a fix after an IMU turn this big that puts the robo
 STALE_TOL_DEG = 8.         # stood before the turn (within this, or a quarter of the turn) is
                            # an old camera frame: 2026-12-17 03:19-03:20, 11 fixes in a minute
                            # undid each turn and the depth marks landed on the open floor
+FAR_CHECK_M = 1.8          # a fix from a marker this far that moves the pose by more than
+FAR_JUMP_M = .25           # this (or 2 std) waits for a second marker that agrees: 2026-12-17
+FAR_AGREE_M = .25          # 03:42:29 marker 27 at 2.2 m moved the robot 0.76 m off, and the
+FAR_AGREE_S = 5.           # near markers 28/29 put it back 5 s later (the web map jumped)
+LOST_STD_M = .35           # ... unless the pose is this poor anyway
 MAX_BIAS_RAD_S = math.radians(1.5)     # faster than this while stopped is a real turn (pushed, coasting)
 
 
@@ -99,6 +104,19 @@ def stale_view(predicted_yaw, fix_yaw, imu_turn_deg):
         return False
     error = math.degrees(math.atan2(math.sin(fix_yaw - predicted_yaw), math.cos(fix_yaw - predicted_yaw)))
     return abs(error + imu_turn_deg) < max(STALE_TOL_DEG, .25 * abs(imu_turn_deg))
+
+
+def far_jump(fix, marker_id, before, std, pending, now):
+    """None to apply the fix, or why to hold it. pending: the last held far fix
+    (marker_id, x, y, time) or None; a second marker that agrees with it lets both through."""
+    if before is None or fix.get('range_m', 0.) <= FAR_CHECK_M or std > LOST_STD_M:
+        return None
+    if math.hypot(fix['x'] - before[0], fix['y'] - before[1]) <= max(FAR_JUMP_M, 2 * std):
+        return None
+    if (pending is not None and pending[0] != marker_id and now - pending[3] <= FAR_AGREE_S
+            and math.hypot(fix['x'] - pending[1], fix['y'] - pending[2]) <= FAR_AGREE_M):
+        return None
+    return 'far_jump'
 
 
 def stable_fix(observations, anchor):
@@ -491,6 +509,14 @@ def main():
                 reject(marker_id, 'stale_view', now, yaw_deg=round(math.degrees(fix['yaw']), 1),
                        predicted_yaw_deg=round(math.degrees(before[2]), 1), imu_turn_deg=imu_turn_deg)
                 return
+            why = far_jump(fix, marker_id, before, tracker.std(), state.get('far_pending'), now)
+            if why:
+                state['windows'].pop(marker_id, None)
+                state['far_pending'] = (marker_id, fix['x'], fix['y'], now)
+                reject(marker_id, why, now, x_m=round(fix['x'], 3), y_m=round(fix['y'], 3),
+                       range_m=round(fix['range_m'], 3), std_m=round(tracker.std(), 3))
+                return
+            state['far_pending'] = None
             tracker.fix(marker_id, fix, now)
             state['windows'].pop(marker_id, None)
             correction = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
