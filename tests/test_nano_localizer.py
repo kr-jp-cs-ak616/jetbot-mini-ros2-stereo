@@ -230,3 +230,14 @@ def test_far_fix_that_jumps_waits_for_a_second_marker():
     assert m.far_jump(dict(fix, x=2.5), 27, before, .1, None, 10.) is None           # small move
     assert m.far_jump(fix, 28, before, .1, (27, 3.1, -.2, 8.), 10.) is None          # 2 markers agree
     assert m.far_jump(fix, 27, before, .1, (27, 3.1, -.2, 8.), 10.) == 'far_jump'    # same marker
+
+
+def test_far_fix_is_blended_by_std():
+    before = (2., 0., 0.)
+    near = dict(x=2.2, y=0., yaw=.1, range_m=1.)
+    assert m.blend_far(near, before, .2) is near
+    far = m.blend_far(dict(x=2.2, y=0., yaw=.1, range_m=2.5), before, .2)
+    assert far['x'] == pytest.approx(2.1) and 0 < far['yaw'] < .1 and far['std_m'] < .2
+    t = m.PoseTracker(RATES)
+    t.fix(26, far, now=1.)
+    assert t.std() == pytest.approx(far['std_m'])

@@ -53,6 +53,9 @@ FAR_CHECK_M = 1.8          # a fix from a marker this far that moves the pose by
 FAR_JUMP_M = .25           # this (or 2 std) waits for a second marker that agrees: 2026-12-17
 FAR_AGREE_M = .25          # 03:42:29 marker 27 at 2.2 m moved the robot 0.76 m off, and the
 FAR_AGREE_S = 5.           # near markers 28/29 put it back 5 s later (the web map jumped)
+FAR_NOISE_PER_M = .08      # a far fix is blended with the pose by their std (Kalman weight), this std
+                           # per metre of range: fixes from 2.3-3.3 m were 0.2-0.3 m off the next
+                           # near fix (2026-12-17 05:28-05:29), and each one snapped the web map
 LOST_STD_M = .35           # ... unless the pose is this poor anyway
 MAX_BIAS_RAD_S = math.radians(1.5)     # faster than this while stopped is a real turn (pushed, coasting)
 
@@ -117,6 +120,17 @@ def far_jump(fix, marker_id, before, std, pending, now):
             and math.hypot(fix['x'] - pending[1], fix['y'] - pending[2]) <= FAR_AGREE_M):
         return None
     return 'far_jump'
+
+
+def blend_far(fix, before, std):
+    """A fix from beyond FAR_CHECK_M moved only part way: weight std^2 / (std^2 + noise^2)."""
+    if before is None or fix.get('range_m', 0.) <= FAR_CHECK_M:
+        return fix
+    noise = FAR_NOISE_PER_M * fix['range_m']
+    w = std ** 2 / (std ** 2 + noise ** 2)
+    dyaw = math.atan2(math.sin(fix['yaw'] - before[2]), math.cos(fix['yaw'] - before[2]))
+    return dict(fix, x=before[0] + w * (fix['x'] - before[0]), y=before[1] + w * (fix['y'] - before[1]),
+                yaw=before[2] + w * dyaw, std_m=math.sqrt(w) * noise, weight=w)
 
 
 def stable_fix(observations, anchor):
@@ -316,7 +330,7 @@ class PoseTracker:
         self.driving_time = 0.
         self.motion_seconds = {}
         self.imu_turn = 0.
-        self.fix_std = fix_std(self.base_std, fix.get('range_m'))
+        self.fix_std = fix.get('std_m') or fix_std(self.base_std, fix.get('range_m'))
 
     def std(self):
         return (self.fix_std + self.growth * self.driving_time
@@ -517,11 +531,13 @@ def main():
                        range_m=round(fix['range_m'], 3), std_m=round(tracker.std(), 3))
                 return
             state['far_pending'] = None
+            fix = blend_far(fix, before, tracker.std())
             tracker.fix(marker_id, fix, now)
             state['windows'].pop(marker_id, None)
             correction = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
             record('marker_fix', marker_id=marker_id, x_m=round(fix['x'], 3), y_m=round(fix['y'], 3),
                    yaw_deg=round(math.degrees(fix['yaw']), 1), range_m=round(fix['range_m'], 3),
+                   weight=round(fix.get('weight', 1.), 2),
                    correction_cm=None if correction is None else round(correction * 100, 1),
                    predicted_yaw_deg=None if before is None else round(math.degrees(before[2]), 1),
                    motion_s=motion_seconds, imu_turn_deg=imu_turn_deg)
