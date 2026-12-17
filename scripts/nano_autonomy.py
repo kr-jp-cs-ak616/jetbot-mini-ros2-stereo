@@ -97,6 +97,8 @@ SEARCH_MAX_TURNS = 30       # search turns (pose lost) before the goal is given 
 SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
                             # something with a front corner (06:57:31, 11.5 deg, no bump; normal
                             # pulses peak at 5.4 deg)
+SWIPE_FAST_DEG = 5.         # ... and this much of it within SWIPE_WINDOW_S: a brush is a kick, a slow
+SWIPE_WINDOW_S = .6         # drift past 8 deg over a 6 s pulse is not (2026-12-17 05:29:17, open floor)
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
 SIDE_MAX_LATERAL_M = .6
 GROUNDED_HEIGHT_M = .10    # an obstacle must have points this low at its depth
@@ -2457,9 +2459,16 @@ def main():
         kind = contact.feed(now, (a.x, a.y, a.z), (g.x, g.y, g.z))
         if last is not None:
             hold.feed(min(max(now - last, 0.), .1), contact.rate)
+        trail = s.setdefault('hold_trail', collections.deque())
+        if contact.command != 'forward':
+            trail.clear()
+        trail.append((now, hold.yaw))
+        while trail and now - trail[0][0] > SWIPE_WINDOW_S:
+            trail.popleft()
         side = 0.
         if (kind is None and contact.command == 'forward' and not contact.fired
-                and not args.no_heading_hold and abs(hold.yaw) > SWIPE_DEG):
+                and not args.no_heading_hold and abs(hold.yaw) > SWIPE_DEG
+                and abs(hold.yaw - trail[0][1]) >= SWIPE_FAST_DEG):
             kind = contact._fire('swipe')
             side = 1. if hold.yaw > 0 else -1.      # nose pushed left (ccw +): the thing is on the right
         if kind is None:
