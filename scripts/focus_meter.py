@@ -15,9 +15,14 @@ best = {'left': 0, 'right': 0}
 end = time.time() + 1200
 while time.time() < end:
     rclpy.spin_once(n, timeout_sec=.05)
-    if len(last) < 2: continue
+    if not last: continue
     tiles = []
     for s in ('left', 'right'):
+        if s not in last:            # one camera missing (cable): show the other anyway
+            img = np.zeros((480, 640, 3), np.uint8)
+            cv2.putText(img, '%s: no image (check cable)' % s, (40, 240), 0, 1.0, (0, 0, 255), 2)
+            tiles.append(img)
+            continue
         img = cv2.imdecode(np.frombuffer(last[s].data, np.uint8), cv2.IMREAD_COLOR)
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         h, w = g.shape
