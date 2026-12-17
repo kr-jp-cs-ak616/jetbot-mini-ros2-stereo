@@ -81,3 +81,71 @@ def test_observation_memory_is_bounded():
  for i in range(10):b.add(float(i),i)
  assert len(b.items)==3 and b.match(0.) is None
  assert b.match(9.)==(9.,9)
+
+def test_red_floor_tape_is_not_taken_as_the_partition_foot():
+ # 12-08: a red tape line in front of the partition was taken as the wall foot.
+ rng=np.random.default_rng(1)
+ image=np.full((480,640,3),55,np.uint8)
+ floor=np.clip(rng.normal(165,14,(480,640)),0,255).astype(np.uint8)
+ image[330:]=cv2.merge([floor]*3)[330:]
+ cv2.rectangle(image,(20,230),(620,329),(185,180,182),-1)
+ cv2.rectangle(image,(0,380),(639,395),(80,80,190),-1)
+ walls=model_partitions(image,P,np.eye(3),.1)['walls']
+ assert walls and all(w['distance_m']==pytest.approx(400*.1/(329-240),abs=.02) for w in walls)
+
+def test_marker_over_the_panel_foot_is_painted_out_before_line_detection():
+ from jetbot_stereo.boundary_walls import fill_markers
+ aruco=pytest.importorskip('cv2').aruco
+ dictionary=aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+ marker=aruco.generateImageMarker(dictionary,25,150) if hasattr(aruco,'generateImageMarker') else aruco.drawMarker(dictionary,25,150)
+ image=np.full((480,640,3),55,np.uint8);image[350:]=100
+ cv2.rectangle(image,(20,250),(620,349),(180,180,180),-1)
+ clean=model_partitions(image,P,np.eye(3),.1)['walls']
+ assert clean
+ covered=image.copy()
+ x,y=245,240                                  # white border + marker straddling the foot line (y=349)
+ cv2.rectangle(covered,(x-20,y-20),(x+170,y+170),(255,255,255),-1)
+ covered[y:y+150,x:x+150]=marker[:,:,None]
+ filled,quads=fill_markers(covered)
+ assert len(quads)==1
+ masked=model_partitions(covered,P,np.eye(3),.1,mask_markers=True)['walls']
+ assert masked
+ assert masked[0]['distance_m']==pytest.approx(clean[0]['distance_m'],rel=.05)
+ # the original image is still what is shown and masked; only line finding saw the filled image
+ assert model_partitions(covered,P,np.eye(3),.1,mask_markers=True)['masked_rgb'][300,300].tolist()==covered[300,300].tolist()
+
+def test_scene_without_markers_is_unchanged():
+ from jetbot_stereo.boundary_walls import fill_markers
+ image=np.full((480,640,3),55,np.uint8)
+ out,quads=fill_markers(image)
+ assert out is image and quads==[]
+
+@pytest.mark.parametrize('tape_bgr',[(60,60,190),(170,80,40)])
+def test_edge_of_colored_floor_tape_is_not_a_floor_contact(tape_bgr):
+ # Line-tracing tape in front of a panel: its upper border looks like a panel foot.
+ image=np.full((480,640,3),55,np.uint8);image[350:]=100
+ cv2.rectangle(image,(20,250),(620,349),(180,180,180),-1)
+ image[350:364]=tape_bgr
+ assert model_partitions(image,P,np.eye(3),.1)['walls']==[]
+ image[350:364]=100
+ assert len(model_partitions(image,P,np.eye(3),.1)['walls'])==1
+
+def _near_panel(top_y):
+ image=np.full((480,640,3),55,np.uint8);image[350:]=100
+ cv2.rectangle(image,(20,top_y),(620,349),(180,180,180),-1)
+ return image
+
+def test_floor_line_alone_gives_a_wall_when_the_top_is_out_of_view():
+ image=_near_panel(0)
+ assert not model_partitions(image,P,np.eye(3),.1,partition_height_m=.2)['walls']
+ wall,=model_partitions(image,P,np.eye(3),.1,partition_height_m=.2,floor_only=True)['walls']
+ assert wall['floor_only'] and wall['metric_source']=='floor_line_and_known_partition_height'
+ assert wall['distance_m']==pytest.approx(400*.1/(350-240),abs=.01)
+ assert wall['top']['b']==pytest.approx(240-400*.1/wall['distance_m'],abs=3)
+
+def test_floor_line_alone_needs_panel_up_to_the_known_height():
+ # Light only 50 px above the line: a low strip (or a desk front), not a 0.2 m panel at that range.
+ assert not model_partitions(_near_panel(300),P,np.eye(3),.1,partition_height_m=.2,floor_only=True)['walls']
+
+def test_floor_only_needs_the_partition_height():
+ assert not model_partitions(_near_panel(0),P,np.eye(3),.1,floor_only=True)['walls']

@@ -1,0 +1,20 @@
+{
+  "marker_id": 25,
+  "center_from_left_corner_m": 0.3795,
+  "center_above_floor_m": 0.116,
+  "left_camera_to_wall_m": 0.87,
+  "range_assumption": "perpendicular tape distance",
+  "left_corner_map_xy_m": [
+    1.3545000000000003,
+    1.4020000000000001
+  ],
+  "corner_source": "A registered to surveyed ID 24 wall endpoint, B measured along continuous right-angle wall",
+  "marker_anchor_map_xyz_m": [
+    1.3545000000000003,
+    1.0225000000000002,
+    0.116
+  ],
+  "marker_side_m": 0.15,
+  "marker_side_source": "previous 150 mm print and anchor profile",
+  "camera_x_from_wall_tape_m": 0.48450000000000026
+}

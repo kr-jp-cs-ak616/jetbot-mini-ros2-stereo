@@ -2,7 +2,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
 from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration as Config
+from launch.substitutions import LaunchConfiguration as Config, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
@@ -11,21 +11,27 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('map_yaml'),
         DeclareLaunchArgument('calibration_dir'),
-        DeclareLaunchArgument('camera_height_m', default_value='0.099'),
+        DeclareLaunchArgument('camera_height_m', default_value='0.094'),
         DeclareLaunchArgument('camera_pitch_deg', default_value='0.0'),
         DeclareLaunchArgument('partition_height_m', default_value='0.0'),
         DeclareLaunchArgument('partition_pitch_tolerance_deg', default_value='0.0'),
+        DeclareLaunchArgument('floor_only_walls', default_value='false'),
         DeclareLaunchArgument('min_panel_luma', default_value='75.0'),
         DeclareLaunchArgument('show_view', default_value='false'),
         DeclareLaunchArgument('rviz_config', default_value=''),
+        # true: the wall detector releases odometry (TF and AMCL input) only while it agrees
+        # with a re-observed wall. false: odometry TF is always published (needed when
+        # markers are the authority and RTAB-Map runs on the same odometry).
+        DeclareLaunchArgument('guard_odometry', default_value='true'),
         Node(package='jetbot_stereo', executable='boundary_walls', output='screen',
              parameters=[{
                  'localization_only': True,
-                 'guard_reference_odometry': True,
+                 'guard_reference_odometry': ParameterValue(Config('guard_odometry'), value_type=bool),
                  'calibration_dir': Config('calibration_dir'),
                  'camera_height_m': ParameterValue(Config('camera_height_m'), value_type=float),
                  'camera_pitch_deg': ParameterValue(Config('camera_pitch_deg'), value_type=float),
                  'partition_height_m': ParameterValue(Config('partition_height_m'), value_type=float),
+                 'floor_only_walls': ParameterValue(Config('floor_only_walls'), value_type=bool),
                  'partition_pitch_tolerance_deg': ParameterValue(
                      Config('partition_pitch_tolerance_deg'), value_type=float),
                  'min_panel_luma': ParameterValue(Config('min_panel_luma'), value_type=float),
@@ -37,7 +43,8 @@ def generate_launch_description():
         Node(package='rtabmap_odom', executable='stereo_odometry', name='reference_odometry',
              output='screen', parameters=[{
                  'frame_id': 'stereo_camera_link', 'odom_frame_id': 'partition_odom',
-                 'publish_tf': False,
+                 'publish_tf': ParameterValue(PythonExpression(["'", Config('guard_odometry'), "' != 'true'"]),
+                                              value_type=bool),
                  'approx_sync': True, 'approx_sync_max_interval': .025,
                  'topic_queue_size': 5, 'sync_queue_size': 5,
                  'qos': 2, 'qos_camera_info': 2, 'Stereo/MaxDisparity': '256',

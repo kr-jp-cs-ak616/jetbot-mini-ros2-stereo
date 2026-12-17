@@ -3,11 +3,11 @@
 set -euo pipefail
 project_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == --help ]]; then
-    echo '사용법: bash start_boundary_mapping.sh [카메라높이cm=9.9] [하향기울기deg=0]'
+    echo '사용법: bash start_boundary_mapping.sh [카메라높이cm=9.4] [하향기울기deg=0]'
     echo '모터를 움직이지 않습니다. 기존 RTAB-Map 매핑은 먼저 종료하세요.'
     exit 0
 fi
-height_cm="${1:-9.9}";pitch="${2:-0}"
+height_cm="${1:-9.4}";pitch="${2:-0}"
 height_m=$(python3 - "$height_cm" "$pitch" <<'PY'
 import sys,math
 h,p=map(float,sys.argv[1:]);assert math.isfinite(h) and math.isfinite(p) and 2<=h<=200 and abs(p)<=30,'높이/기울기 범위 확인';print(h/100)

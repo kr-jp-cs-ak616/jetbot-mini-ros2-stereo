@@ -1,0 +1,11 @@
+{
+  "frame_id": "map",
+  "description": "Surveyed ArUco markers in the map2_room reference map. 22-24 copied from docs/results/2026-11-25/wall-and-position-results.json; 25 tape-surveyed 2026-12-08.",
+  "markers": {
+    "22": {"x_m": -0.4235, "y_m": 0.061, "normal_yaw_deg": 0.0, "side_m": 0.10},
+    "23": {"x_m": -0.4265, "y_m": -0.0550, "normal_yaw_deg": 180.0, "side_m": 0.15},
+    "24": {"x_m": 0.9815, "y_m": -0.40, "normal_yaw_deg": 90.0, "side_m": 0.15},
+    "25": {"x_m": 1.355, "y_m": 1.023, "normal_yaw_deg": 180.0, "side_m": 0.15,
+           "source": "tape survey, maps/top-wall-panorama-122110-kBYSON/upper-wall-user-route-map.json on the laptop"}
+  }
+}

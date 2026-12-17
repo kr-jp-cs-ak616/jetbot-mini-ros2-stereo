@@ -147,7 +147,7 @@ def main():
     parser.add_argument('dataset', type=Path)
     parser.add_argument('--square-mm', type=float, default=None,
                         help='Square size; use session config, or legacy 121/7 mm if absent')
-    parser.add_argument('--expected-baseline-mm', type=float, default=57)
+    parser.add_argument('--expected-baseline-mm', type=float, default=107)  # tape-measured lens spacing, calibration/mounting-status.json
     parser.add_argument('--intrinsics-dataset', type=Path,
                         help='Reuse lens calibration views; fit stereo pose only from the main dataset')
     parser.add_argument('--check-only', action='store_true')

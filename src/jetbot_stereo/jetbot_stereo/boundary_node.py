@@ -31,7 +31,7 @@ def quaternion_matrix(q):
 class BoundaryWalls(Node):
     def __init__(self):
         super().__init__('partition_boundary_mapper');cv2.setNumThreads(2)
-        self.height=float(self.declare_parameter('camera_height_m',.099).value)
+        self.height=float(self.declare_parameter('camera_height_m',.094).value)
         self.pitch=float(self.declare_parameter('camera_pitch_deg',0.).value)
         measured_height=float(self.declare_parameter('partition_height_m',0.).value)
         if measured_height!=0. and not .015<=measured_height<=2.:
@@ -41,9 +41,13 @@ class BoundaryWalls(Node):
         if not 0.<=self.partition_pitch_tolerance<=4.:
             raise ValueError('Invalid partition pitch tolerance')
         self.min_panel_luma=float(self.declare_parameter('min_panel_luma',75.).value)
+        # Accept a wall from its floor line alone (top out of view), using partition_height_m.
+        self.floor_only=bool(self.declare_parameter('floor_only_walls',False).value)
         if not 0.<=self.min_panel_luma<=255.:
             raise ValueError('Invalid minimum panel brightness')
         self.mask_tracking=bool(self.declare_parameter('tracking_masked_only',False).value)
+        # Paint ArUco markers out before line detection so a marker on a panel does not break its floor edge.
+        self.mask_markers=bool(self.declare_parameter('mask_markers',True).value)
         directory=Path(self.declare_parameter('calibration_dir','').value)
         self.localization_only=self.declare_parameter('localization_only',False).value
         guard_enabled=self.declare_parameter('guard_reference_odometry',False).value
@@ -132,7 +136,7 @@ class BoundaryWalls(Node):
             model=model_partitions(self.pixels(m),c['projection_matrix']['data'],c['rectification_matrix']['data'],
                                    self.height,self.pitch,partition_height_m=self.partition_height,
                                    partition_pitch_tolerance_deg=self.partition_pitch_tolerance,
-                                   min_panel_luma=self.min_panel_luma)
+                                   min_panel_luma=self.min_panel_luma,mask_markers=self.mask_markers,floor_only=self.floor_only)
             models.append(model)
             if self.localization_only:
                 break

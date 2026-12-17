@@ -42,3 +42,17 @@ source /opt/ros/jazzy/setup.bash
 ```
 
 RViz에서 **Fixed Frame**을 `orb_slam2_local_level`로 지정한다. **Add → MarkerArray**를 누르고 토픽에서 `/orb_slam2/replay_map`을 선택한다. 늦게 열었을 때는 표시 항목의 Durability를 **Transient Local**로 지정한다.
+
+## RTAB-Map Database Viewer용 DB 저장
+
+흰 벽 실험의 최종 확인 파일은 **보정한 메시와 대표 좌우 사진을 함께 담은 `*-with-camera.db`**로 저장합니다. 메시를 먼저 내보내고, 여기에 녹화 폴더마다 좌우 사진 한 쌍씩 추가합니다. 회전 기록은 정지 명령 뒤 0.25초가 지난 프레임에서 선택합니다. 정지 시각 기록이 없는 경우 정지 상태로 촬영한 녹화를 입력하세요. Viewer의 아래쪽 **Index**에서 카메라 노드를 선택하고, **File → View optimized mesh**에서 지도를 엽니다.
+
+프로젝트 폴더에서 실행합니다. RTAB-Map Jazzy 개발 헤더, C++ 컴파일러, OpenCV와 PCL 개발 패키지가 필요합니다.
+
+```bash
+/usr/bin/python3 experiments/orb_slam2/save_rtabmap_viewer_db.py \
+  maps/experiment/wall-map.db calibration maps/experiment/wall-map-with-camera.db \
+  maps/experiment/stationary-a maps/experiment/stationary-b
+```
+
+각 녹화 폴더에는 프로젝트 녹화 도구가 생성한 `events.jsonl`, `left.mjpeg`, `right.mjpeg`가 필요합니다. 저장 과정에서 모든 노드의 좌우 이미지와 메시를 다시 읽어 검증합니다. 사진 노드의 지도 좌표는 비워 둡니다.

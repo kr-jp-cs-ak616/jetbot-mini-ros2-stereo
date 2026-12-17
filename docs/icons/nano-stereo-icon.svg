@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-100 -100 200 200" width="200" height="200">
+  <!-- JetBot Mini (stereo-modified), top view, front = +X (right). 1 unit = 1 mm. Origin = wheel-axle centre. -->
+  <title>JetBot Mini (Nano) stereo</title>
+  <!-- wheels (yellow hub, black tyre) -->
+  <g>
+    <rect x="-33" y="-80" width="66" height="22" rx="6" fill="#1b1b1b"/>
+    <rect x="-18" y="-76" width="36" height="14" rx="4" fill="#f5c400"/>
+    <rect x="-33" y="58" width="66" height="22" rx="6" fill="#1b1b1b"/>
+    <rect x="-18" y="62" width="36" height="14" rx="4" fill="#f5c400"/>
+  </g>
+  <!-- green chassis -->
+  <rect x="-85" y="-58" width="150" height="116" rx="18" fill="#1fa64a" stroke="#0f6b2e" stroke-width="3"/>
+  <!-- black top plate -->
+  <rect x="-70" y="-50" width="125" height="100" rx="8" fill="#222"/>
+  <!-- heatsink / Jetson -->
+  <rect x="-40" y="-35" width="70" height="70" rx="4" fill="#3a3a3a"/>
+  <!-- power bank on top -->
+  <rect x="-36" y="-30" width="58" height="60" rx="8" fill="#2c3440" stroke="#4a5566" stroke-width="2"/>
+  <!-- ribbon cables to cameras -->
+  <path d="M20,-25 C45,-30 50,-48 62,-50" stroke="#e8e8e8" stroke-width="6" fill="none"/>
+  <path d="M20,25 C45,30 50,48 62,50" stroke="#e8e8e8" stroke-width="6" fill="none"/>
+  <!-- stereo camera bar (printed mount) -->
+  <rect x="60" y="-68" width="14" height="136" rx="3" fill="#111" stroke="#555" stroke-width="2"/>
+  <!-- left / right cameras, baseline 100 mm -->
+  <g fill="#0b0b0b" stroke="#7ad1ff" stroke-width="2.5">
+    <rect x="70" y="-60" width="12" height="20" rx="2"/>
+    <rect x="70" y="40" width="12" height="20" rx="2"/>
+  </g>
+  <circle cx="84" cy="-50" r="5" fill="#7ad1ff"/>
+  <circle cx="84" cy="50" r="5" fill="#7ad1ff"/>
+  <!-- heading tick -->
+  <path d="M92,0 l-10,-8 v16 z" fill="#ff8a00"/>
+</svg>

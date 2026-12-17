@@ -56,6 +56,15 @@ class ReferenceMotionGuard:
             # so a bad odometry translation cannot make the disagreement invisible.
             matches.append(float(segment.mean(axis=0) @ normal + offset))
         if not matches:
+            # The reference wall is out of view (the robot turned away). A different nearby
+            # wall seen consistently over the last frames (confirmed) becomes the new
+            # reference; without this the guard waited for the first wall forever and a
+            # stop-look-turn robot published no wall scans (2026-12-09 15:55 run).
+            segments = self.nearby_segments(confirmed, rotation, position)
+            if segments:
+                self.reference = min(segments, key=lambda segment: segment[0])[1]
+                self.origin = position.copy()
+                return None
             return 'waiting_for_same_wall'
         if np.ptp(matches) > .16:
             return 'ambiguous_wall_observation'

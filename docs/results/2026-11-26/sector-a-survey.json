@@ -1,0 +1,26 @@
+{
+  "joined_wall_face_map_xy_m": [
+    [
+      1.3545000000000003,
+      1.4020000000000001
+    ],
+    [
+      1.3545000000000003,
+      2.31
+    ]
+  ],
+  "modeled_length_m": 0.908,
+  "length_independently_measured": true,
+  "upper_end_source": "tape-measured length from the surveyed lower junction",
+  "lower_end_source": "live stereo corner and previous surveyed ID 25 junction",
+  "aruco_observed": false,
+  "camera_pose_stored": false,
+  "motor_stops_verified": true,
+  "camera_capture_folders": [
+    "sector-a-capture",
+    "upper-corner-pivot-01",
+    "lower-join-pivot-01"
+  ],
+  "previous_reference_length_m": 0.8479999999999999,
+  "measured_minus_reference_m": 0.060000000000000164
+}

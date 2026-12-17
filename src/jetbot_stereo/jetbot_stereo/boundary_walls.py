@@ -17,8 +17,69 @@ def preprocess(image):
     return dict(gray=smooth,contrast=contrast,edges=edges)
 
 
+_MARKER_DETECTOR = None
+
+
+def _fill_rows(image, mask):
+    """Fill masked pixels row by row from the nearest unmasked pixels left and right.
+
+    Partition edges are close to horizontal in the image, so a horizontal fill
+    carries the panel top and floor boundary straight through the hole
+    (diffusion inpainting smears a large hole into an X instead).
+    """
+    out = image.astype(np.float32)
+    h, w = mask.shape
+    for y in np.nonzero(mask.any(axis=1))[0]:
+        row = mask[y]
+        x = np.nonzero(row)[0]
+        good = np.nonzero(~row)[0]
+        if not len(good):
+            continue
+        for c in range(out.shape[2]):
+            out[y, x, c] = np.interp(x, good, out[y, good, c])
+    return np.clip(out + .5, 0, 255).astype(image.dtype)
+
+
+def fill_markers(image, margin=.35):
+    """Paint ArUco markers (and their white border) out with the surrounding colours.
+
+    A large marker printed on a white partition covers the panel's lower edge, so
+    the floor boundary breaks into two short pieces and the panel is not accepted.
+    Filling the marker area lets the edge run through. Returns (image, quads).
+    """
+    global _MARKER_DETECTOR
+    if not hasattr(cv2, 'aruco'):
+        return image, []
+    if _MARKER_DETECTOR is None:
+        dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
+        if hasattr(cv2.aruco, 'ArucoDetector'):
+            _MARKER_DETECTOR = cv2.aruco.ArucoDetector(dictionary, cv2.aruco.DetectorParameters()).detectMarkers
+        else:
+            parameters = cv2.aruco.DetectorParameters_create()
+            _MARKER_DETECTOR = lambda gray: cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
+    corners, ids, _ = _MARKER_DETECTOR(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+    if ids is None or not len(ids):
+        return image, []
+    mask = np.zeros(image.shape[:2], np.uint8)
+    quads = []
+    for quad in corners:
+        quad = quad.reshape(4, 2)
+        centre = quad.mean(axis=0)
+        grown = centre + (quad - centre) * (1 + margin)       # include the printed white border
+        quads.append(grown)
+        cv2.fillConvexPoly(mask, np.round(grown).astype(np.int32), 255)
+    return _fill_rows(image, mask > 0), quads
+
+
+COLORED_FLOOR_SATURATION=40   # plain grey floor measured ~13; red/blue tape 54-73
+
+
+FLOOR_ONLY_BAND_PX=40       # rows above a floor line that must look like panel (wall >=135 px within 1.25 m)
+FLOOR_ONLY_SCORE=.8         # a wall with both edges seen wins a column over a floor-line-only wall
+
+
 def boundary_pairs(image, *, allow_high_edges=False, allow_low_contrast=False,
-                   min_panel_luma=75., candidate_filter=None):
+                   min_panel_luma=75., candidate_filter=None, floor_only=False):
     proc=preprocess(image);h,w=image.shape[:2]
     detected=cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD).detect(proc['contrast'])[0]
     if detected is None:return [],proc
@@ -58,6 +119,10 @@ def boundary_pairs(image, *, allow_high_edges=False, allow_low_contrast=False,
             contrast=float(np.median(near_bottom-floor))
             interior_variation=float(np.std(inside))
             if np.median(inside)<min_panel_luma or np.median(sat)>55 or interior_variation>27:continue
+            # A colored floor line (red/blue line-tracing tape) right below the edge means the
+            # edge is the tape's border, not where the panel meets the floor.
+            below_sat=np.median(saturation[np.clip(np.rint(by[:,None]+np.arange(2,8)).astype(int),0,h-1),x[:,None]])
+            if below_sat>COLORED_FLOOR_SATURATION:continue
             if contrast<6:
                 # On a smooth light panel the floor can have nearly the same brightness.
                 # Recover the foot only when the floor is observably more textured.
@@ -74,6 +139,29 @@ def boundary_pairs(image, *, allow_high_edges=False, allow_low_contrast=False,
             candidate=dict(top=top,bottom=bottom,x0=int(math.ceil(lo)),x1=int(math.floor(hi)),score=float(score))
             if candidate_filter is None or candidate_filter(candidate):
                 candidates.append(candidate)
+    if floor_only:
+        # Floor line alone: the panel's top may be out of view (near or oblique walls).
+        # The line must have light, plain, low-saturation panel right above it and a darker,
+        # uncoloured floor right below; the top edge is placed later from the known height.
+        for bottom in merged:
+            lo,hi=bottom['lo'],bottom['hi']
+            xs=np.linspace(lo+2,hi-2,35);by=bottom['m']*xs+bottom['b']
+            if min(by)<FLOOR_ONLY_BAND_PX+10 or max(by)>h-20:continue
+            x=np.rint(xs).astype(int)
+            inside=np.concatenate([proc['gray'][np.rint(by-8-FLOOR_ONLY_BAND_PX*f).astype(int),x] for f in [0,.5,1]])
+            sat=np.concatenate([saturation[np.rint(by-8-FLOOR_ONLY_BAND_PX*f).astype(int),x] for f in [0,.5,1]])
+            near_bottom=proc['gray'][np.rint(by-8).astype(int),x].astype(float)
+            floor=proc['gray'][np.rint(by+12).astype(int),x].astype(float)
+            contrast=float(np.median(near_bottom-floor));interior_variation=float(np.std(inside))
+            if (np.median(inside)<min_panel_luma or np.median(sat)>55 or interior_variation>20
+                    or contrast<6):continue
+            below_sat=np.median(saturation[np.clip(np.rint(by[:,None]+np.arange(2,8)).astype(int),0,h-1),x[:,None]])
+            if below_sat>COLORED_FLOOR_SATURATION:continue
+            score=FLOOR_ONLY_SCORE*(hi-lo)*(1+min(contrast,40)/40)/(1+interior_variation/30)
+            candidate=dict(top=None,bottom=bottom,x0=int(math.ceil(lo)),x1=int(math.floor(hi)),
+                           score=float(score),floor_only=True)
+            if candidate_filter is None or candidate_filter(candidate):
+                candidates.append(candidate)
     # At most one wall band per image column. Unknown columns stay unobserved.
     selected=[];occupied=np.zeros(w,bool)
     for c in sorted(candidates,key=lambda c:-c['score']):
@@ -88,7 +176,28 @@ def boundary_pairs(image, *, allow_high_edges=False, allow_low_contrast=False,
     return sorted(selected,key=lambda c:c['x0']),proc
 
 
-def wall_geometry(pair,projection,rectification,height_m,pitch_deg=0.):
+def floor_only_columns(gray,pair,top_line,min_panel_luma,margin=6,max_std=22.):
+    """Longest run (x0, x1) of columns whose predicted panel band is light and plain, or None."""
+    h,w=gray.shape[:2]
+    u=np.arange(pair['x0'],pair['x1']+1)
+    top=np.clip(np.ceil(top_line['m']*u+top_line['b']).astype(int)+margin,0,h-1)
+    bottom=np.clip(np.floor(pair['bottom']['m']*u+pair['bottom']['b']).astype(int)-margin,0,h-1)
+    good=np.zeros(len(u),bool)
+    for k,(x,t,b) in enumerate(zip(u,top,bottom)):
+        if b-t<10:continue
+        band=gray[t:b,x].astype(float)
+        good[k]=np.median(band)>=min_panel_luma and np.std(band)<=max_std
+    best=None;start=None
+    for k,g in enumerate(np.append(good,False)):
+        if g and start is None:start=k
+        elif not g and start is not None:
+            if best is None or k-start>best[1]-best[0]:best=(start,k)
+            start=None
+    if best is None or best[1]-best[0]<w*.1:return None
+    return int(u[best[0]]),int(u[best[1]-1])
+
+
+def wall_geometry(pair,projection,rectification,height_m,pitch_deg=0.,partition_height_m=None):
     if not math.isfinite(height_m) or not math.isfinite(pitch_deg) or not .02<=height_m<=2 or abs(pitch_deg)>30:raise ValueError('Invalid camera mounting geometry')
     p=np.asarray(projection).reshape(3,4);r=np.asarray(rectification).reshape(3,3)
     pitch=math.radians(pitch_deg);c,s=math.cos(pitch),math.sin(pitch)
@@ -105,6 +214,16 @@ def wall_geometry(pair,projection,rectification,height_m,pitch_deg=0.):
     normal2=vh[-1];offset=-normal2@center
     if offset<0:normal2=-normal2;offset=-offset
     n=np.array([normal2[0],0,normal2[1]])
+    if pair.get('top') is None:
+        # Floor line only: the plane comes from the floor contact; the top edge is where a
+        # panel of the known height (partition_height_m) stands on that line.
+        if not partition_height_m:raise ValueError('Floor-only wall needs the partition height')
+        top_level=foot-np.array([0,partition_height_m,0])
+        top_rect=(top_level@camera_to_level)@r.T
+        tv=p[1,1]*top_rect[:,1]/top_rect[:,2]+p[1,2];tu=p[0,0]*top_rect[:,0]/top_rect[:,2]+p[0,2]
+        m_top,b_top=np.polyfit(tu,tv,1)
+        foot_original=foot@camera_to_level
+        return dict(normal_level=n.tolist(),offset_m=float(offset),floor_endpoints_optical=[foot_original[0].tolist(),foot_original[-1].tolist()],floor_endpoints_level=[foot[0].tolist(),foot[-1].tolist()],height_m=float(partition_height_m),height_spread_m=0.,distance_m=float(offset),camera_height_m=height_m,pitch_deg=pitch_deg,metric_source='floor_line_and_known_partition_height',metric_verified=False,top_line={'m':float(m_top),'b':float(b_top)}),rays
     rt=rays(u,pair['top']['m']*u+pair['top']['b']);den=rt@n
     if np.any(den>=-.01):raise ValueError('Top ray does not hit the wall in front')
     tops=rt*(-offset/den[:,None]);heights=height_m-tops[:,1]
@@ -115,7 +234,7 @@ def wall_geometry(pair,projection,rectification,height_m,pitch_deg=0.):
 
 
 def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,partition_height_m=None,
-                     partition_pitch_tolerance_deg=0., min_panel_luma=75.):
+                     partition_pitch_tolerance_deg=0., min_panel_luma=75., mask_markers=False, floor_only=False):
     if partition_height_m is not None and (not math.isfinite(partition_height_m) or not .015<=partition_height_m<=2):
         raise ValueError('Invalid measured partition height')
     if not math.isfinite(partition_pitch_tolerance_deg) or not 0<=partition_pitch_tolerance_deg<=4:
@@ -127,7 +246,7 @@ def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,part
     h,w=image.shape[:2]
 
     def geometry_at(pair, pitch):
-        return wall_geometry(pair,projection,rectification,height_m,pitch)
+        return wall_geometry(pair,projection,rectification,height_m,pitch,partition_height_m)
 
     def fit_near_partition(pair, nominal_height):
         # Retain the configured camera angle as a prior. Only fit pitch from a broad,
@@ -156,6 +275,9 @@ def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,part
 
     def checked_geometry(pair):
         wall,rays=geometry_at(pair,pitch_deg)
+        if pair.get('top') is None:
+            if wall['distance_m']>1.25:raise ValueError('Floor-only wall beyond the near range')
+            return wall,rays
         if partition_height_m is not None:
             # The two edges should give a plausible, consistent height over the observed span.
             tolerance=max(.015,.15*partition_height_m)
@@ -177,16 +299,28 @@ def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,part
             return False
         return True
 
-    pairs,proc=boundary_pairs(image,allow_high_edges=partition_height_m is not None,
+    line_image=fill_markers(image)[0] if mask_markers else image
+    pairs,proc=boundary_pairs(line_image,allow_high_edges=partition_height_m is not None,
                               allow_low_contrast=partition_height_m is not None and partition_pitch_tolerance_deg>0,
                               min_panel_luma=min_panel_luma,
-                              candidate_filter=plausible if partition_height_m is not None else None)
+                              candidate_filter=plausible if partition_height_m is not None else None,
+                              floor_only=floor_only and bool(partition_height_m))
+    gray=proc['gray']
     masked=np.zeros_like(image);depth=np.zeros((h,w),np.float32);walls=[];preview=image.copy();keep=np.zeros((h,w),bool)
     for pair in pairs:
         try:wall,rays=checked_geometry(pair)
         except ValueError:continue
+        if pair.get('top') is None:
+            # The predicted panel (floor line up to the known height) must look like panel in
+            # every column kept: light and plain. A floor line under something else (a desk,
+            # a reflection, a lower or farther surface) fails here and is trimmed or dropped.
+            run=floor_only_columns(gray,pair,wall['top_line'],min_panel_luma)
+            if run is None:continue
+            try:wall,rays=checked_geometry(dict(pair,x0=run[0],x1=run[1]))
+            except ValueError:continue
+            pair=dict(pair,x0=run[0],x1=run[1],top=wall.pop('top_line'))
         u=np.arange(pair['x0'],pair['x1']+1)
-        top=np.ceil(pair['top']['m']*u+pair['top']['b']).astype(int)
+        top=np.clip(np.ceil(pair['top']['m']*u+pair['top']['b']),0,h-1).astype(int)
         bottom=np.floor(pair['bottom']['m']*u+pair['bottom']['b']).astype(int)
         for x,t,b in zip(u,top,bottom):
             # RGB above the panel is removed. Below it is the visible near-side floor.
@@ -197,7 +331,7 @@ def model_partitions(image,projection,rectification,height_m,pitch_deg=0.,*,part
             good=(ds>.15)&(ds<5);depth[vs[good],x]=ds[good]
         polygon=np.array([[u[0],top[0]],[u[-1],top[-1]],[u[-1],bottom[-1]],[u[0],bottom[0]]],np.int32)
         cv2.polylines(preview,[polygon],True,(0,255,255),2)
-        wall.update(x0=int(u[0]),x1=int(u[-1]),top=pair['top'],bottom=pair['bottom'])
+        wall.update(x0=int(u[0]),x1=int(u[-1]),top=pair['top'],bottom=pair['bottom'],floor_only=bool(pair.get('floor_only')))
         walls.append(wall)
     # Walls only: no invented floor depth or free space, and no behind-wall geometry.
     preview[~keep]=0
