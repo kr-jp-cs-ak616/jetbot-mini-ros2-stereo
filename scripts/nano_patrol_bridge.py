@@ -282,6 +282,15 @@ def peer_message(peer_pose, peer_pts, nano_xy, name='waffle-pi', route=()):
 
 
 # ---- the bridge -----------------------------------------------------------------------------
+
+def nano_stop(node):
+    """nano_drive.sh stop; on a slow link (2026-12-17 16:1x: 1-3 s ping) it can outlast the
+    timeout, which used to raise in the callback and kill the bridge."""
+    try:
+        subprocess.run([str(PROJECT / 'nano_drive.sh'), 'stop'], cwd=str(PROJECT), timeout=30)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        node.get_logger().warn('nano stop: %r' % error)
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--port', type=int, default=9090)
@@ -624,7 +633,7 @@ def main():
             if g is None or gid not in ('*', g['id']):
                 return
             g['canceled'] = True
-        subprocess.run([str(PROJECT / 'nano_drive.sh'), 'stop'], cwd=str(PROJECT), timeout=30)
+        nano_stop(node)
         g['proc'].terminate()
 
     def on_align(msg):
@@ -863,7 +872,7 @@ def main():
         with lock:
             g = s['goal']
         if g is not None:
-            subprocess.run([str(PROJECT / 'nano_drive.sh'), 'stop'], cwd=str(PROJECT), timeout=30)
+            nano_stop(node)
         node.destroy_node()
         rclpy.try_shutdown()
 
