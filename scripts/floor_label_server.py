@@ -59,7 +59,7 @@ load();
 </script></body></html>'''
 
 
-def build_frames():
+def build_frames(date, done):
     infos = fm.load_infos()
     rect = fm.Rect(infos)
     p = np.asarray(infos['left']['p']).reshape(3, 4)
@@ -67,7 +67,9 @@ def build_frames():
     stereo = fm.Stereo(infos)
     na = stereo.na
     scored = []
-    for path, pose, _ in fm.frame_records(dates=('2026-12-16',)):
+    for path, pose, _ in fm.frame_records(dates=(date,)):
+        if str(path) in done:
+            continue
         color = rect('left', cv2.imread(str(path)))
         line = na.floor_line(color, infos['left']['p'], fm.CAMERA_HEIGHT_M, fm.PITCH_DEG,
                              stereo.geo['baseline'] / 2)
@@ -77,7 +79,13 @@ def build_frames():
         pts = [(int(q[0]), int(q[1])) for q in line]
         ahead = sum(1 for u, v in pts if wr[min(u, len(wr) - 1)] < 0 or v > wr[min(u, len(wr) - 1)] + 20)
         scored.append((ahead, str(path), pts))
-    for path in sorted(LIVE.glob('*-left.jpg')):     # photos taken on purpose: always shown
+    stamp = date.replace('-', '')
+    live = [q for q in sorted(LIVE.glob('*-left.jpg')) if str(q) not in done and
+            __import__('time').strftime('%Y%m%d', __import__('time').localtime(q.stat().st_mtime)) == stamp]
+    live = live[::max(1, len(live) // (MAX_FRAMES // 2))]          # spread over the run
+    scored.sort(key=lambda s: -s[0])
+    scored = scored[:MAX_FRAMES - len(live[:MAX_FRAMES // 2])]
+    for path in live[:MAX_FRAMES // 2]:              # photos taken on purpose: always shown
         color = rect('left', cv2.imread(str(path)))
         line = na.floor_line(color, infos['left']['p'], fm.CAMERA_HEIGHT_M, fm.PITCH_DEG,
                              stereo.geo['baseline'] / 2)
@@ -92,10 +100,12 @@ def build_frames():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8765)
+    ap.add_argument('--date', default=__import__('time').strftime('%Y-%m-%d'), help='photos of this day')
     args = ap.parse_args()
-    frames, rect = build_frames()
-    if OUT.exists():                                  # keep earlier labels
-        old = {f['path']: f for f in json.load(open(OUT))}
+    old = {f['path']: f for f in json.load(open(OUT))} if OUT.exists() else {}
+    done = {k for k, f in old.items() if any(f['fake'])}   # labelled before: not shown again
+    frames, rect = build_frames(args.date, done)
+    if old:                                           # keep earlier labels
         for f in frames:
             if f['path'] in old and len(old[f['path']]['fake']) == len(f['pts']):
                 f['fake'] = old[f['path']]['fake']
@@ -128,7 +138,8 @@ def main():
             data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             for f, d in zip(frames, data):
                 f['fake'] = d['fake']
-            json.dump(frames, open(OUT, 'w'))
+            mine = {f['path'] for f in frames}
+            json.dump([f for k, f in old.items() if k not in mine] + frames, open(OUT, 'w'))
             self.send(b'ok', 'text/plain')
 
     print('%d frames; open http://localhost:%d' % (len(frames), args.port), flush=True)
