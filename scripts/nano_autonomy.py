@@ -85,6 +85,7 @@ DEPTH_MARK_GRID_M = .04     # ... on this grid,
 DEPTH_MARK_MIN_POINTS = 6   # ... with this many points in a cell, go on the route map every check
                             # (not only when the corridor ahead is blocked): the planner keeps the
                             # robot clear of a box beside the way before a corner reaches it
+DEPTH_WALL_SKIP_BASE_M, DEPTH_WALL_SKIP_PER_M = .1, .25   # ... grows with range: 0.35 m at 1 m
 DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (partitions beside the
                             # robot: re-marked off by the pose error they would narrow passages)
 PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
@@ -770,11 +771,14 @@ def depth_color_jpeg(cv2, disparity, geometry, near_m=.3, far_m=2.5):
 
 
 def depth_off_walls(pose, points, walls, skip_m=DEPTH_WALL_SKIP_M):
-    """Depth marks (right +, forward from pose) not within skip_m of a map wall."""
+    """Depth marks (right +, forward from pose) not within skip_m of a map wall, more far
+    out: range and pose error grow with distance (2026-12-17 M30: the white partition foot
+    1.1 m ahead marked 0.2-0.35 m in front of the mapped wall)."""
     x, y, yaw = pose
     c, s_ = math.cos(yaw), math.sin(yaw)
     return [(lat, fwd) for lat, fwd in points
-            if nearest_wall_m((x + fwd * c + lat * s_, y + fwd * s_ - lat * c), walls) >= skip_m]
+            if nearest_wall_m((x + fwd * c + lat * s_, y + fwd * s_ - lat * c), walls)
+            >= max(skip_m, DEPTH_WALL_SKIP_BASE_M + DEPTH_WALL_SKIP_PER_M * math.hypot(lat, fwd))]
 
 
 def nearest_wall_m(point, walls):
