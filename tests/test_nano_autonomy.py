@@ -1427,3 +1427,15 @@ def test_moving_tracker_frozen_after_wait():
         seen = tr.update(k * .1, pose, _box_points(pose, (.7, -.25 + .04 * k)))
     tr.freeze(seen)
     assert not tr.update(1.2, pose, _box_points(pose, (.7, .23)))
+
+
+def test_camera_marks_get_more_room_than_walls():
+    walls, markers = _room()
+    g = m.GoalPlanner(walls, markers['23'])
+    pose = (.6, .6, 0.)                       # a mark 0.5 m straight ahead
+    g.mark_seen(pose, [(0., .5)])
+    mx, my = .6 + .5, .6
+    gap = m.ROBOT_RADIUS_M + g.CAMERA_MARK_GAP_M
+    assert g.blocked[g.cell(mx, my + gap - .03)]
+    assert not g.blocked[g.cell(mx, my + gap + .03)]
+    assert gap > g.RADIUS_M

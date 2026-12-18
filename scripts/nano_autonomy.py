@@ -1161,6 +1161,7 @@ class GoalPlanner:
     added as obstacles (block_ahead), so a gap that is narrower than the map says is given
     up and another route, or the nearest reachable viewpoint, is tried.
     """
+    CAMERA_MARK_GAP_M = .10      # body to a camera mark (walls: RADIUS_M - ROBOT_RADIUS_M = 6 cm); raise in steps
     GRID_M, RADIUS_M, VIEW_M = .02, ROBOT_RADIUS_M + .06, .8   # robot circle + 6 cm (route corridor + pose error), around the axle
     LOOKAHEAD_M, ALIGN_DEG, REACHED_M = .5, 10., .2   # ALIGN 20 -> 10 deg: 20 deg off over a 0.5 m step is 17 cm sideways (2026-12-11 07:33 m22 run: 8 reverses)
     FACE_DEG = 8.                 # arrival heading tolerance (a 0.1 s turn pulse is ~8 deg)
@@ -1221,11 +1222,17 @@ class GoalPlanner:
     END_CLEAR_M = .30             # axle off a free wall end (robot circle + 17.5 cm) where the room allows
 
     def _inflate(self):
-        def grow(m):
+        def grow(m, src=None):
             r = int(round(m / self.GRID_M))
             kernel = self.cv2.getStructuringElement(self.cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
-            return self.cv2.dilate(np.maximum(np.maximum(self.walls, self.extra), self.peer), kernel) > 0
+            if src is None:
+                src = np.maximum(np.maximum(self.walls, self.extra), self.peer)
+            return self.cv2.dilate(src, kernel) > 0
         self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
+        if self.CAMERA_MARK_GAP_M > self.RADIUS_M - ROBOT_RADIUS_M and self.extra.any():
+            # Camera marks get more room than the map's walls: a plain box is marked at its
+            # edges only and up to ~0.1 m off (2026-12-18 11:26: passed 5 cm off the marks, hit).
+            self.blocked |= grow(ROBOT_RADIUS_M + self.CAMERA_MARK_GAP_M, self.extra)
         self.blocked_ends = self.blocked | (self.ends > 0)
         self.route_mask = self.blocked_ends
         obstacles = np.maximum(np.maximum(self.walls, self.extra), self.peer)
