@@ -783,6 +783,8 @@ MOVING_LINK_M = .12         # depth cells this close belong to one object
 MOVING_MIN_CELLS = 3        # ... objects of fewer cells are not tracked (noise)
 MOVING_MATCH_M = .35        # the same object in the next view: its centre this near
 MOVING_MATCH_GAP_S = 1.     # ... and the views this close in time
+MOVING_FAST_M = .25         # moved this far over the window counts twice toward MOVING_CONFIRM
+MOVING_FAST_SPAN_S = .25
 MOVING_SIZE_RATIO = 1.5     # ... and its cell count within this factor (a box coming into view grows)
 MOVING_WINDOW_S = 1.2       # displacement measured over the last this much
 MOVING_MIN_SPAN_S = .35     # ... at least this long
@@ -870,7 +872,9 @@ class MovingTracker:
             else:
                 says = moved >= MOVING_MIN_M and moved / span >= MOVING_MIN_SPEED
             if says is True:
-                best['confirm'] += 1
+                # A quick walk is in view ~1 s: a big step counts double (4 views were too slow).
+                fast = span >= MOVING_FAST_SPAN_S and moved >= MOVING_FAST_M
+                best['confirm'] += 2 if fast else 1
             elif says is False:
                 best['confirm'] = 0
             best['moving'] = best['confirm'] >= MOVING_CONFIRM and best['id'] not in self.frozen
