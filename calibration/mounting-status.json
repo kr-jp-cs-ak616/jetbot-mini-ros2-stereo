@@ -1,15 +1,15 @@
 {
-  "status": "recalibrated_20261211_final_mount",
+  "status": "recalibrated_20261218_new_left_module",
   "user_baseline_range_mm": [
     100,
     100
   ],
-  "estimated_baseline_mm": 100.07,
-  "source": "captures/videos/20261211-154756-pElwP8/frame-pairs/calibration-result",
+  "estimated_baseline_mm": 100.48,
+  "source": "captures/videos/20261218-093742-qJeKWz/frame-pairs/calibration-result",
   "held_out_pairs_passed": null,
   "held_out_pairs_total": null,
   "physical_distance_ruler_validation": "2026-12-11: 0.785 m stereo vs 0.79 m tape; 0.672 m vs ~0.66 m (marker sheet leans ~1 cm off the wall)",
-  "note": "Recalibrated 2026-12-11 after the final mount fix (row offset had grown to ~1.3 px). 48 stereo pairs from a 60 s video; lens intrinsics reused from the earlier same-day 64-pair dataset (captures/videos/20261211-152052-8o9lqC) because the free fit on this set was degenerate (fx 726 vs 610, k3 -5). Baseline 100.07 mm, stereo RMS 0.170 px, vertical error mean 0.116 px (p95 0.29). Marker-23 wall 0.701 m stereo vs 0.686 m tape (sheet leans ~1 cm). Previous: calibration/backups/before-recal-20261211b/",
+  "note": "Recalibrated 2026-12-18 after replacing the left camera module (old one out of focus). 104 pairs from a 90 s video, 25 mm screen checkerboard. Baseline 100.48 mm, stereo RMS 0.237 px, vertical error mean 0.256 px (p95 0.70). New left lens fx 655 vs right 612 (stable with k3 fixed: a different lens, not a degenerate fit). Not yet checked against a tape distance. Previous: calibration/backups/before-recal-20261218/",
   "deployed_to": [
     "laptop project calibration",
     "Nano host camera bridge calibration directory",
