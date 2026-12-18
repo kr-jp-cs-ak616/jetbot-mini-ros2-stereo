@@ -786,10 +786,11 @@ MOVING_MATCH_GAP_S = 1.     # ... and the views this close in time
 MOVING_SIZE_RATIO = 1.5     # ... and its cell count within this factor (a box coming into view grows)
 MOVING_WINDOW_S = 1.2       # displacement measured over the last this much
 MOVING_MIN_SPAN_S = .35     # ... at least this long
-MOVING_MIN_M = .10          # moved this far (map frame) over the window: moving
-MOVING_MIN_SPEED = .2       # ... and at least this fast (m/s; the pose itself is good to ~0.05 m)
-MOVING_CONFIRM = 3          # views running that say 'moving' before it counts (2: 6 false calls on
-                            # standing boxes in 1254 views of the 2026-12-18 10:17 run, 3: none)
+MOVING_MIN_M = .08          # moved this far (map frame) over the window: moving
+MOVING_MIN_SPEED = .1       # ... and at least this fast (m/s; 0.2 missed a person crossing slowly
+                            # 1 m ahead, 2026-12-18 12:19:38, ~0.1 m/s)
+MOVING_CONFIRM = 4          # views running that say 'moving' before it counts (10:17 run, 1254 views
+                            # of standing boxes: 0.1 m/s and 3 views made 4 false calls, 4 views none)
 MOVING_FOV_EDGE_DEG = 4.    # an object this near the edge of the view is not judged (cut off)
 MOVING_HALF_FOV_DEG = 30.   # half the camera's horizontal view
 MOVING_KEEP_S = .8          # a moving object not seen again for this long is gone
