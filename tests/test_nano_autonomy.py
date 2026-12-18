@@ -1385,3 +1385,45 @@ def test_marks_seen_as_open_floor_twice_are_cleared():
         assert g.clear_seen(pose, near) == 0 and g.clear_seen(pose, near) == 0
     finally:
         m.SURVEY_REGIONS = [m.ROOM_BOUNDS]
+
+
+def _box_points(pose, centre, half=.08, step=.04):
+    """depth_xz-style points (right +, forward) of a square object at map centre, seen from pose."""
+    x, y, yaw = pose
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    out = []
+    for dx in np.arange(-half, half + 1e-9, step):
+        for dy in np.arange(-half, half + 1e-9, step):
+            wx, wy = centre[0] + dx - x, centre[1] + dy - y
+            out.append((round(wx * s_ - wy * c, 3), round(wx * c + wy * s_, 3)))
+    return out
+
+
+def test_moving_tracker_standing_box_while_driving():
+    tr = m.MovingTracker()
+    for k in range(12):                       # robot drives toward a box 0.9 m ahead at 0.12 m/s
+        pose = (.12 * k * .1, 0., 0.)
+        moving = tr.update(k * .1, pose, _box_points(pose, (.9, 0.)))
+        assert not moving
+
+
+def test_moving_tracker_person_crossing():
+    tr = m.MovingTracker()
+    pose = (0., 0., 0.)
+    seen = []
+    for k in range(12):                       # something crosses 0.7 m ahead at 0.4 m/s, right to left
+        seen = tr.update(k * .1, pose, _box_points(pose, (.7, -.25 + .04 * k)))
+    assert len(seen) == 1 and seen[0]['v'][1] > .25
+    robots = m.MovingTracker.as_robots(seen)
+    assert m.route_conflict([(0., 0.), (.3, 0.), (.6, 0.), (.9, 0.)], robots, []) is not None
+    left = m.drop_moving(_box_points(pose, (.7, .2)) + [(.0, .95)], pose, seen)
+    assert left == [(.0, .95)]
+
+
+def test_moving_tracker_frozen_after_wait():
+    tr = m.MovingTracker()
+    pose = (0., 0., 0.)
+    for k in range(12):
+        seen = tr.update(k * .1, pose, _box_points(pose, (.7, -.25 + .04 * k)))
+    tr.freeze(seen)
+    assert not tr.update(1.2, pose, _box_points(pose, (.7, .23)))

@@ -776,6 +776,147 @@ def depth_color_jpeg(cv2, disparity, geometry, near_m=.3, far_m=2.5):
     return cv2.imencode('.jpg', color, [cv2.IMWRITE_JPEG_QUALITY, 70])[1].tobytes()
 
 
+# -- moving obstacles (a person walking by, another team's robot): standing points that keep
+# their shape but change place between views. They are not put on the route map (a mark would
+# stay where the thing was); the robot stands and waits while one is near its next metre.
+MOVING_LINK_M = .12         # depth cells this close belong to one object
+MOVING_MIN_CELLS = 3        # ... objects of fewer cells are not tracked (noise)
+MOVING_MATCH_M = .35        # the same object in the next view: its centre this near
+MOVING_MATCH_GAP_S = 1.     # ... and the views this close in time
+MOVING_SIZE_RATIO = 1.5     # ... and its cell count within this factor (a box coming into view grows)
+MOVING_WINDOW_S = 1.2       # displacement measured over the last this much
+MOVING_MIN_SPAN_S = .35     # ... at least this long
+MOVING_MIN_M = .10          # moved this far (map frame) over the window: moving
+MOVING_MIN_SPEED = .2       # ... and at least this fast (m/s; the pose itself is good to ~0.05 m)
+MOVING_CONFIRM = 3          # views running that say 'moving' before it counts (2: 6 false calls on
+                            # standing boxes in 1254 views of the 2026-12-18 10:17 run, 3: none)
+MOVING_FOV_EDGE_DEG = 4.    # an object this near the edge of the view is not judged (cut off)
+MOVING_HALF_FOV_DEG = 30.   # half the camera's horizontal view
+MOVING_KEEP_S = .8          # a moving object not seen again for this long is gone
+MOVING_PREDICT_S = 1.       # where it will be: now and this far ahead, for the wait
+MOVING_RADIUS_PAD_M = .08   # added to its measured half-size
+MOVING_WAIT_MAX_S = 10.     # waited this long: it does not leave, treat it as standing (mark, route round)
+
+
+def cluster_points(points, link_m=MOVING_LINK_M):
+    """Groups of (x, y) points (lists of indices), linked when nearer than link_m."""
+    n = len(points)
+    seen, groups = [False] * n, []
+    for i in range(n):
+        if seen[i]:
+            continue
+        seen[i] = True
+        stack, group = [i], []
+        while stack:
+            k = stack.pop()
+            group.append(k)
+            for j in range(n):
+                if not seen[j] and math.hypot(points[j][0] - points[k][0], points[j][1] - points[k][1]) < link_m:
+                    seen[j] = True
+                    stack.append(j)
+        groups.append(group)
+    return groups
+
+
+class MovingTracker:
+    """Objects in the depth marks of successive views, tracked on the map; update() says which
+    are moving. pose: the body centreline at the lens (centreline_pose); points (right +,
+    forward) as depth_xz."""
+
+    def __init__(self):
+        self.tracks = []
+        self.next_id = 0
+        self.frozen = set()     # waited out (MOVING_WAIT_MAX_S): from now on standing
+
+    def update(self, t, pose, points):
+        x, y, yaw = pose
+        c, s_ = math.cos(yaw), math.sin(yaw)
+        world = [(x + f * c + r * s_, y + f * s_ - r * c) for r, f in points]
+        objects = []
+        for g in cluster_points(world):
+            if len(g) < MOVING_MIN_CELLS:
+                continue
+            pts = [world[i] for i in g]
+            cx, cy = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+            bearings = [math.degrees(math.atan2(points[i][0], points[i][1])) for i in g]
+            edge = max(abs(b) for b in bearings) > MOVING_HALF_FOV_DEG - MOVING_FOV_EDGE_DEG
+            size = max(math.hypot(p[0] - cx, p[1] - cy) for p in pts)
+            objects.append(dict(x=cx, y=cy, n=len(g), idx=g, edge=edge, size=size))
+        live = [tr for tr in self.tracks if t - tr['hist'][-1][0] <= MOVING_MATCH_GAP_S]
+        used = set()
+        for o in sorted(objects, key=lambda o: -o['n']):
+            best, best_d = None, MOVING_MATCH_M
+            for tr in live:
+                if id(tr) in used:
+                    continue
+                _, tx, ty, tn = tr['hist'][-1]
+                d = math.hypot(o['x'] - tx, o['y'] - ty)
+                if d < best_d and max(o['n'], tn) <= MOVING_SIZE_RATIO * min(o['n'], tn):
+                    best, best_d = tr, d
+            if best is None:
+                best = dict(id=self.next_id, hist=[], confirm=0, moving=False)
+                self.next_id += 1
+                self.tracks.append(best)
+            used.add(id(best))
+            best['hist'].append((t, o['x'], o['y'], o['n']))
+            best['hist'] = [h for h in best['hist'] if t - h[0] <= MOVING_WINDOW_S]
+            best['size'], best['idx'], best['seen'] = o['size'], o['idx'], t
+            t0, x0, y0, _ = best['hist'][0]
+            span = t - t0
+            moved = math.hypot(o['x'] - x0, o['y'] - y0)
+            if o['edge'] or span < MOVING_MIN_SPAN_S:
+                says = None                          # not judged this view
+            else:
+                says = moved >= MOVING_MIN_M and moved / span >= MOVING_MIN_SPEED
+            if says is True:
+                best['confirm'] += 1
+            elif says is False:
+                best['confirm'] = 0
+            best['moving'] = best['confirm'] >= MOVING_CONFIRM and best['id'] not in self.frozen
+            best['v'] = ((o['x'] - x0) / span, (o['y'] - y0) / span) if span > 0 else (0., 0.)
+        self.tracks = [tr for tr in self.tracks if t - tr['seen'] <= MOVING_KEEP_S + MOVING_MATCH_GAP_S]
+        return [tr for tr in self.tracks if tr['moving'] and tr['seen'] == t]
+
+    def moving_now(self, t):
+        """Moving objects seen within MOVING_KEEP_S."""
+        return [tr for tr in self.tracks if tr['moving'] and t - tr['seen'] <= MOVING_KEEP_S]
+
+    def freeze(self, tracks):
+        for tr in tracks:
+            self.frozen.add(tr['id'])
+            tr['moving'] = False
+
+    @staticmethod
+    def as_robots(tracks, ahead_s=MOVING_PREDICT_S):
+        """Disks for route_conflict: each object where it is and where it will be."""
+        out = []
+        for tr in tracks:
+            _, x, y, _ = tr['hist'][-1]
+            vx, vy = tr.get('v', (0., 0.))
+            r = tr.get('size', .1) + MOVING_RADIUS_PAD_M
+            out.append(dict(x=x, y=y, radius_m=r))
+            out.append(dict(x=x + vx * ahead_s, y=y + vy * ahead_s, radius_m=r))
+        return out
+
+
+def drop_moving(points, pose, tracks, near_m=MOVING_LINK_M):
+    """points (right +, forward) without those within near_m of a moving object's points."""
+    if not tracks or not points:
+        return points
+    x, y, yaw = pose
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    centres = []
+    for tr in tracks:
+        _, tx, ty, _ = tr['hist'][-1]
+        centres.append((tx, ty, tr.get('size', .1) + near_m))
+    out = []
+    for r, f in points:
+        wx, wy = x + f * c + r * s_, y + f * s_ - r * c
+        if not any(math.hypot(wx - cx, wy - cy) <= rad for cx, cy, rad in centres):
+            out.append((r, f))
+    return out
+
+
 def depth_off_walls(pose, points, walls, skip_m=DEPTH_WALL_SKIP_M):
     """Depth marks (right +, forward from pose) not within skip_m of a map wall, more far
     out: range and pose error grow with distance (2026-12-17 M30: the white partition foot
@@ -2100,6 +2241,8 @@ def main():
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
     parser.add_argument('--no-floor-end', action='store_true', help='no floor-colour obstacle check')
     parser.add_argument('--no-yield', action='store_true', help='do not wait for the other robot')
+    parser.add_argument('--no-moving', action='store_true',
+                        help='no moving-object tracking: everything seen is marked, no waiting for it')
     parser.add_argument('--no-peer', action='store_true', help='ignore the other robot (/nano/peer_json)')
     parser.add_argument('--no-avoid', action='store_true', help='do not mark camera obstacles on the route map')
     parser.add_argument('--no-depth-avoid', action='store_true',
@@ -2374,6 +2517,34 @@ def main():
                     advice = detour
                 else:
                     advice = ('wait', meet)
+        mv = s.get('moving')
+        movers = mv[1] if mv and not args.no_moving and monotonic() - mv[0] <= MOVING_KEEP_S else []
+        meet = None
+        if advice[0] == 'forward' and movers:
+            route = ((getattr(planner, 'last_route', None) or (([], 0.), None))[0][0])
+            meet = route_conflict(route, MovingTracker.as_robots(movers), [])
+        if meet is None:
+            if s.get('moving_wait_since') is not None:
+                record('moving_wait_end', waited_s=round(monotonic() - s['moving_wait_since'], 1))
+            s['moving_wait_since'] = None
+        else:
+            # Something moving crosses our next metre: stand and let it pass.
+            if s.get('moving_wait_since') is None:
+                s['moving_wait_since'] = s['moving_wait_last'] = monotonic()
+                record('moving_wait_start', meet_m=meet,
+                       objects=[[round(tr['hist'][-1][1], 3), round(tr['hist'][-1][2], 3)] for tr in movers])
+            waited = monotonic() - s['moving_wait_since']
+            if patrol['since'] is not None:      # waiting does not count against the goal's time
+                patrol['since'] += monotonic() - s.get('moving_wait_last', monotonic())
+            s['moving_wait_last'] = monotonic()
+            if waited > MOVING_WAIT_MAX_S:
+                # It does not leave: from now on it is standing (marked, routed round).
+                s['moving_tracker'].freeze(movers)
+                s['moving'] = None
+                s['moving_wait_since'] = None
+                record('moving_wait_giveup', waited_s=round(waited, 1))
+            else:
+                advice = ('wait', meet)
         if advice[0] == 'done' and (advice[1] or 0.) > planner.REACHED_M:
             # At the reachable cell nearest the goal, not at the goal: the marks closed the way.
             # This was counted as reached (2026-12-16 home run: 'done' 2.16 m short, 4 laps
@@ -2683,6 +2854,27 @@ def main():
             image = dict(image, wall_pts=np.zeros((0, 2)), floor_end=None)
         s['depth_xz'] = stereo.get('depth_xz')
         s['free_line'] = None if stereo.get('smeared') else stereo.get('floor_line')
+        if (not args.no_moving and not stereo.get('smeared') and pose_now and 'x_m' in pose_now
+                and pose_now.get('std_m', 1.) <= MARK_MAX_STD_M):
+            # Moving objects (a person, another team's robot): tracked over the views, kept off
+            # the route map; goal_advice waits while one is near the next metre of the route.
+            cpose = centreline_pose((pose_now['x_m'], pose_now['y_m'], math.radians(pose_now['yaw_deg'])))
+            tracker = s.setdefault('moving_tracker', MovingTracker())
+            tracker.update(taken, cpose, [tuple(q) for q in (stereo.get('depth_xz') or [])])
+            movers = tracker.moving_now(taken)
+            if movers:
+                s['depth_xz'] = drop_moving([tuple(q) for q in s['depth_xz'] or []], cpose, movers)
+                stereo = dict(stereo, obstacle_xz=drop_moving([tuple(q) for q in stereo.get('obstacle_xz') or []],
+                                                              cpose, movers))
+                logged = s.setdefault('moving_logged', set())
+                for tr in movers:
+                    if tr['id'] not in logged:
+                        logged.add(tr['id'])
+                        record('moving_seen', id=tr['id'], x_m=round(tr['hist'][-1][1], 3),
+                               y_m=round(tr['hist'][-1][2], 3), v=[round(v, 2) for v in tr['v']],
+                               cells=tr['hist'][-1][3])
+                        s['mark_frame'] = True     # keep the pair to check the call later
+            s['moving'] = (taken, movers)
         if image.get('wall_error'):
             s['wall_error'] = image['wall_error']
         t_wall = monotonic()
