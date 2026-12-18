@@ -20,9 +20,13 @@ from std_msgs.msg import String
 from std_srvs.srv import SetBool
 
 
+SETTLE_S = 1.5   # the caster swings when the direction changes; steady_dps skips this
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--seconds', type=float, default=7.)
+    parser.add_argument('--reverse', action='store_true', help='drive backwards (linear -0.04)')
     args = parser.parse_args()
     if not 0 < args.seconds <= 10:
         raise SystemExit('--seconds must be 0-10')
@@ -30,12 +34,15 @@ def main():
     node = rclpy.create_node('straight_test')
     cmd = node.create_publisher(Twist, '/cmd_vel', 1)
     enable = node.create_client(SetBool, '/jetbot/enable')
-    s = dict(t=None, yaw=0., driving=False, samples=0, status=None, pose=None)
+    s = dict(t=None, yaw=0., steady_yaw=0., start=0., driving=False, samples=0, status=None, pose=None)
 
     def on_imu(m):
         t = m.header.stamp.sec + m.header.stamp.nanosec * 1e-9
         if s['t'] is not None and s['driving']:
-            s['yaw'] += m.angular_velocity.z * min(max(t - s['t'], 0.), .1)
+            dyaw = m.angular_velocity.z * min(max(t - s['t'], 0.), .1)
+            s['yaw'] += dyaw
+            if time.monotonic() - s['start'] >= SETTLE_S:   # caster has swung round by now
+                s['steady_yaw'] += dyaw
             s['samples'] += 1
         s['t'] = t
 
@@ -67,15 +74,17 @@ def main():
         if not call(True):
             raise RuntimeError('enable failed')
         go = Twist()
-        go.linear.x = .04
+        go.linear.x = -.04 if args.reverse else .04
+        s['start'] = time.monotonic()
         s['driving'] = True
-        start = time.monotonic()
+        start = s['start'] = time.monotonic()
         spin(args.seconds, go)
         driven = time.monotonic() - start
         spin(.6, Twist())
         s['driving'] = False
         spin(1.5, Twist())
-        print(json.dumps(dict(seconds=round(driven, 2), yaw_deg=round(math.degrees(s['yaw']), 1),
+        print(json.dumps(dict(reverse=args.reverse, seconds=round(driven, 2), yaw_deg=round(math.degrees(s['yaw']), 1),
+                              steady_dps=round(math.degrees(s['steady_yaw']) / max(driven - SETTLE_S, .1), 2),
                               imu_samples=s['samples'], pwm_settings='see /config/settings.json',
                               pose_before=before, pose_after=s['pose'])), flush=True)
     finally:
