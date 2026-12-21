@@ -1500,3 +1500,14 @@ def test_moving_tracker_two_views_a_second_fast_walker():
     for k in range(5):                        # 2 views a second, crossing 0.8 m ahead at 0.8 m/s
         caught |= bool(tr.update(k * .5, pose, _box_points(pose, (.8, -.6 + .4 * k))))
     assert caught
+
+
+def test_peer_still_counts_from_its_last_move():
+    st = {}
+    r = [dict(x=1., y=1., yaw_deg=0.)]
+    assert m.peer_still_s(st, 0., r) == 0.
+    assert m.peer_still_s(st, 3., [dict(x=1.02, y=1., yaw_deg=3.)]) == 3.
+    assert m.peer_still_s(st, 5., [dict(x=1., y=1., yaw_deg=30.)]) == 0.      # turned in place
+    assert m.peer_still_s(st, 6., [dict(x=1.2, y=1., yaw_deg=30.)]) == 0.     # drove
+    assert m.peer_still_s(st, 10.5, [dict(x=1.2, y=1., yaw_deg=30.)]) == 4.5
+    assert m.peer_still_s(st, 11., []) == 0.

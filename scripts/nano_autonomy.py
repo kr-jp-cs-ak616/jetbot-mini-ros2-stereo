@@ -51,7 +51,26 @@ PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each c
 YIELD_LOOK_M = 1.           # our next this much of route ...
 YIELD_GAP_M = .5            # ... within this of the peer's remaining route (or body + margin): wait
 YIELD_BODY_MARGIN_M = .15   # added to both radii for 'too near the peer itself'
+PEER_STILL_S = 4.           # the peer has not moved (5 cm / 10 deg) this long: it stands; route round
+PEER_STILL_M = .05          # it at once instead of waiting YIELD_MAX_S (2026-12-21 16:46: waited and
+PEER_STILL_DEG = 10.        # detoured 3 times behind a TurtleBot standing on our route)
 YIELD_MAX_S = 20.           # waited this long: route round the peer's route band, if there is a way
+
+
+def peer_still_s(state, now, robots):
+    """Seconds the peer robots have all stood where they are (0 when one moved or none)."""
+    key = [(r['x'], r['y'], r.get('yaw_deg')) for r in robots]
+    last = state.get('peer_still')
+    if not key:
+        state['peer_still'] = None
+        return 0.
+    if last is None or len(last[0]) != len(key) or any(
+            math.hypot(a[0] - b[0], a[1] - b[1]) > PEER_STILL_M or
+            (a[2] is not None and b[2] is not None and abs((a[2] - b[2] + 180) % 360 - 180) > PEER_STILL_DEG)
+            for a, b in zip(last[0], key)):
+        state['peer_still'] = (key, now)
+        return 0.
+    return now - last[1]
 
 
 def route_conflict(route, peer_robots, peer_route, look_m=YIELD_LOOK_M, gap_m=YIELD_GAP_M,
@@ -2485,6 +2504,7 @@ def main():
         # refresh every PEER_REFRESH_S, or at once when a robot moved or (dis)appeared.
         peer = s.get('peer') if monotonic() - s.get('peer_time', -1e9) <= PEER_FRESH_S and not args.no_peer else None
         robots = (peer or {}).get('robots', [])
+        s['peer_still_now'] = peer_still_s(s, monotonic(), robots)
         last = s.get('peer_applied')
         moved = last is None or len(last[1]) != len(robots) or any(
             math.hypot(a['x'] - b['x'], a['y'] - b['y']) > .1 for a, b in zip(last[1], robots))
@@ -2599,15 +2619,17 @@ def main():
                     patrol['since'] += monotonic() - s.get('yield_last', monotonic())
                 s['yield_last'] = monotonic()
                 detour = None
-                if waited > YIELD_MAX_S:
-                    band = [tuple(q) for q in peer.get('route', [])]
+                still = s.get('peer_still_now', 0.)
+                if waited > YIELD_MAX_S or still >= PEER_STILL_S:
+                    # A standing peer's route is not where it goes: route round its body only.
+                    band = [] if still >= PEER_STILL_S else [tuple(q) for q in peer.get('route', [])]
                     planner.set_peer(peer.get('robots', []), [tuple(q) for q in peer.get('pts', [])] + band,
                                      keep_clear=axle[:2])
                     s['peer_applied'] = (monotonic(), peer.get('robots', []))
                     _, miss = planner.plan(axle[:2])
                     if miss <= planner.REACHED_M:
                         detour = planner.advise(axle)
-                        record('yield_detour', waited_s=round(waited, 1))
+                        record('yield_detour', waited_s=round(waited, 1), peer_still_s=round(still, 1))
                         s['yield_since'] = None
                 if detour is not None:
                     advice = detour
