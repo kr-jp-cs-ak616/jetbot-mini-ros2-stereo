@@ -97,6 +97,9 @@ DEPTH_MARK_MIN_POINTS = 6   # ... with this many points in a cell, go on the rou
 DEPTH_WALL_SKIP_BASE_M, DEPTH_WALL_SKIP_PER_M = .1, .25   # ... grows with range: 0.35 m at 1 m
 DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (partitions beside the
                             # robot: re-marked off by the pose error they would narrow passages)
+PEER_MARK_PAD_M = .2        # camera points within a peer robot's radius + this are that robot (its map
+                            # pose was 0.2 m off what our camera saw, 2026-12-21 07:46): not marked,
+PEER_TRAIL_S = 30.          # ... and marks where it stood in the last this many seconds come off
 PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
 SEARCH_LOOK_S = 1.2         # still this long before the next search/look turn: the localizer
                             # needs 1 s of steady view for a fix. 2026-12-16 02:48 run: with 0.2 s
@@ -923,6 +926,20 @@ def drop_moving(points, pose, tracks, near_m=MOVING_LINK_M):
     for r, f in points:
         wx, wy = x + f * c + r * s_, y + f * s_ - r * c
         if not any(math.hypot(wx - cx, wy - cy) <= rad for cx, cy, rad in centres):
+            out.append((r, f))
+    return out
+
+
+def drop_near_robots(points, pose, robots, pad_m=PEER_MARK_PAD_M):
+    """points (right +, forward from pose) without those on another robot (map disks)."""
+    if not robots or not points:
+        return points
+    x, y, yaw = pose
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    out = []
+    for r, f in points:
+        wx, wy = x + f * c + r * s_, y + f * s_ - r * c
+        if not any(math.hypot(wx - b['x'], wy - b['y']) <= b.get('radius_m', .22) + pad_m for b in robots):
             out.append((r, f))
     return out
 
@@ -2473,6 +2490,16 @@ def main():
                        points=len((peer or {}).get('pts', [])))
         if planner.expire_marks():
             record('avoid_expired')
+        if robots:
+            # The other robot is not a standing obstacle: where it stood comes off the route map
+            # (its body is on it through set_peer while it is there).
+            trail = s.setdefault('peer_trail', [])
+            trail.append((monotonic(), [(b['x'], b['y'], b.get('radius_m', .22)) for b in robots]))
+            trail[:] = [t for t in trail if monotonic() - t[0] <= PEER_TRAIL_S]
+            gone = sum(planner.clear_near([(bx, by)], br + PEER_MARK_PAD_M)
+                       for _, bs in trail[-1:] + trail[:-1:5] for bx, by, br in bs)
+            if gone:
+                record('peer_marks_cleared', cells=gone)
         mv = s.get('moving')
         if mv and mv[1] and not args.no_moving and monotonic() - mv[0] <= MOVING_KEEP_S:
             # Marked before it was known to move (feet crossing, 2026-12-18 12:30): its trail
@@ -2512,6 +2539,7 @@ def main():
         if depth_xz and not args.no_avoid and not args.no_depth_avoid and p.get('std_m', 1.) <= MARK_MAX_STD_M:
             # Depth avoidance: what stands within 1 m, beside the way too, goes on the route map.
             depth_xz = depth_off_walls(centreline_pose(pose), depth_xz, s['walls'])
+            depth_xz = drop_near_robots(depth_xz, centreline_pose(pose), robots)
             new = planner.mark_seen(centreline_pose(pose), depth_xz)
             if new:
                 if planner.plan(axle[:2])[1] > planner.REACHED_M:
@@ -2529,7 +2557,7 @@ def main():
                 and p.get('std_m', 1.) <= MARK_MAX_STD_M and p.get('camera_stale_s', 99.) >= STALE_CAMERA_S):
             # Avoidance: put what the camera sees on the planner's map at once and route round
             # it (before: turn away, and only after 3 blocks on one spot a fixed 0.3 m patch).
-            new = planner.mark_seen(centreline_pose(pose), obstacle_xz)
+            new = planner.mark_seen(centreline_pose(pose), drop_near_robots(obstacle_xz, centreline_pose(pose), robots))
             _, miss = planner.plan(axle[:2])
             if miss > planner.REACHED_M:
                 planner.drop_last_marks()        # these marks closed the way: drop them, keep the old rules

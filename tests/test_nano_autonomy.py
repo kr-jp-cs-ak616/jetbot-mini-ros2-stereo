@@ -1465,3 +1465,11 @@ def test_marks_seen_once_go_after_20_s_standing_ones_stay(monkeypatch):
     clock[0] = 130.
     assert g.expire_marks()
     assert g.extra[box] and not g.extra[feet]
+
+
+def test_points_on_the_peer_robot_are_not_marked():
+    pose = (0., 0., 0.)                             # facing +x
+    robots = [dict(x=1.0, y=0.0, radius_m=.2)]
+    pts = [(0., .9), (.0, 1.15), (.8, 1.0)]         # on it, on it (pose 15 cm off), far to the right
+    assert m.drop_near_robots(pts, pose, robots) == [(.8, 1.0)]
+    assert m.drop_near_robots(pts, pose, []) == pts
