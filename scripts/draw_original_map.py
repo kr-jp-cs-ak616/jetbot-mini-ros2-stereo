@@ -73,7 +73,7 @@ def main():
     ax.text(.06, .62, '+Y', color=ORIGIN, fontsize=14, fontweight='bold', zorder=7)
     ax.text(.08, -.17, '(0, 0)', color=ORIGIN, fontsize=14, fontweight='bold', zorder=7)
     ax.text(.95, -.13, 'ArUco markers (DICT_4X4_50), map frame = TurtleBot old_map\n'
-            '26-30: 2026-12-14 tape survey (all 15 cm); 29, 30 re-measured 2026-12-17\n'
+            '26-30: 2026-12-14 tape survey (all 15 cm); 28, 29, 30 re-measured 2026-12-21\n'
             'layout (0,0) = map (%.3f, %.3f), no rotation\n'
             'Bar = marker on wall, arrow = facing side' % (ox, oy),
             fontsize=8.5, va='top', zorder=8, bbox=dict(fc='white', ec='#777', pad=5))
