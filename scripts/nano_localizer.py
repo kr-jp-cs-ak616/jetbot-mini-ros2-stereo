@@ -133,6 +133,18 @@ def blend_far(fix, before, std):
                 yaw=before[2] + w * dyaw, std_m=math.sqrt(w) * noise, weight=w)
 
 
+def marker_in_map(pose, observations):
+    """Where the marker stands (map x, y, normal yaw in degrees) seen from the lens pose
+    (x, y, yaw): the marker survey (--trust) for markers on partitions that get moved."""
+    x, y, yaw = pose
+    t = np.median(np.array([o['center_optical_m'] for o in observations]), axis=0)
+    fwd, right = float(t[2]), float(t[0])
+    normals = [rodrigues(o['rotation_vector_rad'])[:, 2] for o in observations]
+    rel = math.atan2(np.median([-n[0] for n in normals]), np.median([n[2] for n in normals]))
+    return (x + fwd * math.cos(yaw) + right * math.sin(yaw), y + fwd * math.sin(yaw) - right * math.cos(yaw),
+            math.degrees(math.atan2(math.sin(yaw + rel), math.cos(yaw + rel))))
+
+
 def stable_fix(observations, anchor):
     """Median pose of a still marker: (fix dict, None) or (None, reason)."""
     if len(observations) < MIN_OBSERVATIONS:
@@ -373,10 +385,14 @@ def main():
     parser.add_argument('--gyro-scale', type=float, default=.97,
                         help='IMU turn x this (2026-12-10 full turns, both ways: the BNO055 read ~3%% too much)')
     parser.add_argument('--no-imu', action='store_true', help='ignore /nano/imu (motor-state turn rates only)')
+    parser.add_argument('--trust', default='',
+                        help='marker survey: only these ids (e.g. 26,27) fix the pose; every steady view of '
+                             'any marker is logged as marker_seen with where it stands from the pose')
     parser.add_argument('--log', type=Path, default=Path.home() / 'nano_pose_logs' /
                         ('nano-pose-%s.jsonl' % datetime.now().strftime('%Y%m%d-%H%M%S')))
     args = parser.parse_args()
     markers = load_markers(args.markers)
+    trust = {int(v) for v in args.trust.split(',') if v.strip()}
     tracker = PoseTracker(dict(forward=args.forward_speed, backward=args.backward_speed,
                                left=args.turn_left_rate, right=args.turn_right_rate),
                           gyro_scale=args.gyro_scale)
@@ -510,6 +526,16 @@ def main():
             if fix is None and why != 'too_few_observations':
                 reject(marker_id, why, now, samples=len(window),
                        range_m=round(float(np.median([o['range_m'] for _, o in window])), 3))
+            if fix is not None and trust and tracker.pose is not None:
+                mx, my, myaw = marker_in_map(tracker.pose, [o for _, o in window])
+                record('marker_seen', marker_id=marker_id, x_m=round(mx, 3), y_m=round(my, 3),
+                       normal_yaw_deg=round(myaw, 1), range_m=round(fix['range_m'], 3),
+                       pose=[round(tracker.pose[0], 3), round(tracker.pose[1], 3),
+                             round(math.degrees(tracker.pose[2]), 1)],
+                       std_m=round(tracker.std(), 3), fixed_by=tracker.marker_id,
+                       driving_s=round(tracker.driving_time, 2), motion=tracker.motion)
+            if trust and marker_id not in trust:
+                continue
             if fix is not None and (best is None or fix['range_m'] < best[1]['range_m']):
                 best = (marker_id, fix)
         if best is not None:
