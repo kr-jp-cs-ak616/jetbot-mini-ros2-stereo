@@ -56,6 +56,13 @@ FAR_AGREE_S = 5.           # near markers 28/29 put it back 5 s later (the web m
 FAR_NOISE_PER_M = .08      # a far fix is blended with the pose by their std (Kalman weight), this std
                            # per metre of range: fixes from 2.3-3.3 m were 0.2-0.3 m off the next
                            # near fix (2026-12-17 05:28-05:29), and each one snapped the web map
+YAW_FIX_STD_DEG = 1.5       # heading from one marker view: this, plus YAW_FIX_STD_PER_M per metre:
+YAW_FIX_STD_PER_M = 1.5     # 15 cm markers put the heading 3-7 deg off from 1.5-2 m (2026-12-21 survey:
+                            # marker 26 measured 19 cm off through marker 30), and every fix moved the
+                            # robot sideways by range x that angle
+YAW_IMU_STD_PER_DEG = .03   # the IMU heading since the last fix: this per degree turned,
+YAW_IMU_STD_PER_S = .05     # ... and this (deg) per second of motion
+YAW_BLEND_MAX_DEG = 15.     # a fix this far off the IMU heading is taken as it is (picked up, IMU lost)
 LOST_STD_M = .35           # ... unless the pose is this poor anyway
 MAX_BIAS_RAD_S = math.radians(1.5)     # faster than this while stopped is a real turn (pushed, coasting)
 
@@ -143,6 +150,26 @@ def marker_in_map(pose, observations):
     rel = math.atan2(np.median([-n[0] for n in normals]), np.median([n[2] for n in normals]))
     return (x + fwd * math.cos(yaw) + right * math.sin(yaw), y + fwd * math.sin(yaw) - right * math.cos(yaw),
             math.degrees(math.atan2(math.sin(yaw + rel), math.cos(yaw + rel))))
+
+
+def blend_yaw(fix, before, marker_xy, pose_yaw_std_deg):
+    """The fix with its heading pulled toward the IMU heading by their std (marker: YAW_FIX_STD_DEG
+    + per metre of range), and its position turned with it about the marker (the position comes from
+    the same marker angle). Returns (fix, weight of the marker heading)."""
+    if before is None or pose_yaw_std_deg is None:
+        return fix, 1.
+    err = math.atan2(math.sin(fix['yaw'] - before[2]), math.cos(fix['yaw'] - before[2]))
+    if abs(math.degrees(err)) > YAW_BLEND_MAX_DEG:
+        return fix, 1.
+    sm = YAW_FIX_STD_DEG + YAW_FIX_STD_PER_M * fix.get('range_m', 1.)
+    w = pose_yaw_std_deg ** 2 / (pose_yaw_std_deg ** 2 + sm ** 2 + 1e-12)
+    d = -(1. - w) * err                        # turn the fix this much back toward the IMU heading
+    c, s_ = math.cos(d), math.sin(d)
+    mx, my = marker_xy
+    dx, dy = fix['x'] - mx, fix['y'] - my
+    fused = math.sqrt(1. / (1. / max(pose_yaw_std_deg, 1e-3) ** 2 + 1. / sm ** 2))
+    return dict(fix, x=mx + c * dx - s_ * dy, y=my + s_ * dx + c * dy, yaw=fix['yaw'] + d,
+                yaw_std_deg=fused), w
 
 
 def stable_fix(observations, anchor):
@@ -276,6 +303,7 @@ class PoseTracker:
                  std_per_second_turning=.005):
         self.rates, self.base_std, self.growth = rates, base_std, std_per_second_moving
         self.fix_std = base_std
+        self.yaw_fix_std = None   # deg, heading std at the last fix (None: no IMU blend yet)
         self.turn_growth = std_per_second_turning
         self.gyro_scale = gyro_scale
         self.imu_time = None
@@ -343,6 +371,15 @@ class PoseTracker:
         self.motion_seconds = {}
         self.imu_turn = 0.
         self.fix_std = fix.get('std_m') or fix_std(self.base_std, fix.get('range_m'))
+        self.yaw_fix_std = fix.get('yaw_std_deg', YAW_FIX_STD_DEG + YAW_FIX_STD_PER_M * fix.get('range_m', 1.)
+                                   if 'range_m' in fix else None)
+
+    def yaw_std(self, now):
+        """Heading std (deg) now, or None when the IMU does not carry the heading."""
+        if self.yaw_fix_std is None or not self.imu_fresh(now):
+            return None
+        return (self.yaw_fix_std + YAW_IMU_STD_PER_DEG * abs(math.degrees(self.imu_turn))
+                + YAW_IMU_STD_PER_S * self.moving_time)
 
     def std(self):
         return (self.fix_std + self.growth * self.driving_time
@@ -557,13 +594,15 @@ def main():
                        range_m=round(fix['range_m'], 3), std_m=round(tracker.std(), 3))
                 return
             state['far_pending'] = None
+            m = markers[marker_id]
+            fix, yaw_w = blend_yaw(fix, before, (m['x_m'], m['y_m']), tracker.yaw_std(now))
             fix = blend_far(fix, before, tracker.std())
             tracker.fix(marker_id, fix, now)
             state['windows'].pop(marker_id, None)
             correction = None if before is None else math.hypot(fix['x'] - before[0], fix['y'] - before[1])
             record('marker_fix', marker_id=marker_id, x_m=round(fix['x'], 3), y_m=round(fix['y'], 3),
                    yaw_deg=round(math.degrees(fix['yaw']), 1), range_m=round(fix['range_m'], 3),
-                   weight=round(fix.get('weight', 1.), 2),
+                   weight=round(fix.get('weight', 1.), 2), yaw_weight=round(yaw_w, 2),
                    correction_cm=None if correction is None else round(correction * 100, 1),
                    predicted_yaw_deg=None if before is None else round(math.degrees(before[2]), 1),
                    motion_s=motion_seconds, imu_turn_deg=imu_turn_deg)

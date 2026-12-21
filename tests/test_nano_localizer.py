@@ -241,3 +241,30 @@ def test_far_fix_is_blended_by_std():
     t = m.PoseTracker(RATES)
     t.fix(26, far, now=1.)
     assert t.std() == pytest.approx(far['std_m'])
+
+
+def test_marker_heading_blends_with_the_imu_and_the_position_turns_with_it():
+    marker = (2.0, 0.0)
+    before = (0.5, 0.0, 0.)                          # 1.5 m in front of the marker, facing it
+    # the marker says the heading is 6 deg off: its pose is the true one turned about the marker
+    e = math.radians(6.)
+    fix = dict(x=2.0 - 1.5 * math.cos(e), y=-1.5 * math.sin(e), yaw=e, range_m=1.5)
+    out, w = m.blend_yaw(fix, before, marker, 1.5)
+    assert 0. < w < .3
+    assert abs(math.degrees(out['yaw'])) < 1.5       # mostly the IMU heading
+    assert abs(math.hypot(out['x'] - 2.0, out['y']) - 1.5) < 1e-9   # still 1.5 m from the marker
+    assert abs(out['y']) < .04                       # the sideways jump (16 cm) mostly gone
+    far, w2 = m.blend_yaw(dict(fix, yaw=math.radians(30.)), before, marker, 1.5)
+    assert w2 == 1. and far['yaw'] == math.radians(30.)
+    same, w3 = m.blend_yaw(fix, before, marker, None)
+    assert w3 == 1. and same is fix
+
+
+def test_tracker_heading_std_grows_with_turning():
+    t = m.PoseTracker(dict(forward=.1, backward=.1, left=90., right=90.))
+    t.fix(26, dict(x=0., y=0., yaw=0., range_m=1.), 0.)
+    t.imu_time = 0.
+    assert abs(t.yaw_std(.1) - (m.YAW_FIX_STD_DEG + m.YAW_FIX_STD_PER_M)) < 1e-9
+    t.imu_turn = math.radians(90.)
+    assert t.yaw_std(.1) > t.yaw_fix_std + 2.
+    assert t.yaw_std(5.) is None                     # IMU stale
