@@ -167,7 +167,9 @@ def blend_yaw(fix, before, marker_xy, pose_yaw_std_deg):
     c, s_ = math.cos(d), math.sin(d)
     mx, my = marker_xy
     dx, dy = fix['x'] - mx, fix['y'] - my
-    fused = math.sqrt(1. / (1. / max(pose_yaw_std_deg, 1e-3) ** 2 + 1. / sm ** 2))
+    # Not below YAW_FIX_STD_DEG: views of one marker share its error, so many of them in a row
+    # are not worth more than one.
+    fused = max(math.sqrt(1. / (1. / max(pose_yaw_std_deg, 1e-3) ** 2 + 1. / sm ** 2)), YAW_FIX_STD_DEG)
     return dict(fix, x=mx + c * dx - s_ * dy, y=my + s_ * dx + c * dy, yaw=fix['yaw'] + d,
                 yaw_std_deg=fused), w
 
