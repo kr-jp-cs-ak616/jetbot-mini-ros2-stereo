@@ -1450,3 +1450,18 @@ def test_clear_near_drops_a_walkers_marks_but_not_bumps():
     assert g.extra[g.cell(1.1, .6)] and g.extra[far]
     assert g.clear_near([(1.1, .6)], .12) > 0
     assert not g.extra[g.cell(1.1, .6)] and g.extra[far]
+
+
+def test_marks_seen_once_go_after_20_s_standing_ones_stay(monkeypatch):
+    walls, markers = _room()
+    g = m.GoalPlanner(walls, markers['23'])
+    clock = [100.]
+    monkeypatch.setattr(m, 'monotonic', lambda: clock[0])
+    g.mark_seen((.6, .6, 0.), [(0., .5)])        # a box at (1.1, 0.6), seen ...
+    g.mark_seen((.6, .6, 0.), [(.4, .5)])        # feet at (1.1, 0.2), seen once
+    clock[0] = 101.5
+    g.mark_seen((.6, .6, 0.), [(.01, .5)])       # ... and again 1.5 s later, about the same place
+    box, feet = g.cell(1.1, .6), g.cell(1.1, .2)
+    clock[0] = 130.
+    assert g.expire_marks()
+    assert g.extra[box] and not g.extra[feet]

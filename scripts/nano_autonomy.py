@@ -83,6 +83,11 @@ SEEN_FREE_TIMES = 2         # ... this many views running: the mark goes (re-che
 SEEN_FREE_BEARING_DEG = 1.5
 MARK_KEEP_S = 600.          # marks outlive the goal this long (06:57: the box marked at 06:20 was
                             # forgotten at the next goal and hit again)
+MARK_ONCE_KEEP_S = 20.      # ... but one seen in a single moment only (nothing marked there again
+                            # MARK_HELD_AFTER_S or more later) goes after this: feet walking past,
+                            # never confirmed moving, stayed 10 minutes on the map (2026-12-21)
+MARK_HELD_AFTER_S = 1.      # marked again this long after the first view, within MARK_HELD_NEAR_M:
+MARK_HELD_NEAR_M = .05      # ... it stands (kept MARK_KEEP_S)
 DEPTH_MARK_REACH_M = 1.     # depth avoidance: standing points this near (forward),
 DEPTH_MARK_HALF_M = .5      # ... this far to each side of the centreline,
 DEPTH_MARK_GRID_M = .04     # ... on this grid,
@@ -1196,6 +1201,8 @@ class GoalPlanner:
             _cv2.circle(self.ends, self.cell(*e)[::-1], r, 255, -1)
         self.extra = np.zeros_like(self.walls)
         self.extra_t = np.zeros(self.walls.shape, np.float64)   # monotonic time each mark was set
+        self.extra_first = np.zeros(self.walls.shape, np.float64)  # ... first set
+        self.held = np.zeros(self.walls.shape, bool)            # seen again later: it stands
         self.free_n = np.zeros(self.walls.shape, np.int16)      # views in a row that saw floor there
         self.sticky = np.zeros(self.walls.shape, bool)          # bump marks: the camera missed those
         self.peer = np.zeros_like(self.walls)     # another robot and its lidar (set_peer)
@@ -1254,7 +1261,7 @@ class GoalPlanner:
             for side in np.arange(-width_m / 2, width_m / 2 + 1e-9, self.GRID_M) - right_m:
                 cell = self.cell(x + along * c - side * s_, y + along * s_ + side * c)
                 self.extra[cell], self.extra_t[cell] = 255, now
-                self.sticky[cell] = True
+                self.sticky[cell] = self.held[cell] = True
         self._inflate()
 
     def mark_seen(self, pose, points):
@@ -1263,13 +1270,22 @@ class GoalPlanner:
         x, y, yaw = pose
         c, s_ = math.cos(yaw), math.sin(yaw)
         self.last_marks = []
+        now = monotonic()
+        k = int(math.ceil(MARK_HELD_NEAR_M / self.GRID_M))
         for lat, fwd in points:
             cell = self.cell(x + fwd * c + lat * s_, y + fwd * s_ - lat * c)
-            self.extra_t[cell] = monotonic()
+            self.extra_t[cell] = now
             self.free_n[cell] = 0
+            r0, c0 = max(cell[0] - k, 0), max(cell[1] - k, 0)
+            win = (slice(r0, cell[0] + k + 1), slice(c0, cell[1] + k + 1))
+            old = (self.extra[win] > 0) & (now - self.extra_first[win] >= MARK_HELD_AFTER_S)
             if not self.extra[cell]:
                 self.extra[cell] = 255
+                self.extra_first[cell] = now
+                self.held[cell] = False
                 self.last_marks.append(cell)
+            if old.any():                  # seen there before, a while ago: it stands
+                self.held[win] |= self.extra[win] > 0
         if self.last_marks:
             self._inflate()
         return len(self.last_marks)
@@ -1369,7 +1385,8 @@ class GoalPlanner:
     def expire_marks(self, keep_s=MARK_KEEP_S, now=None):
         """Forget marks older than keep_s. True if any went."""
         now = monotonic() if now is None else now
-        old = (self.extra > 0) & (now - self.extra_t > keep_s)
+        old = (self.extra > 0) & ((now - self.extra_t > keep_s)
+                                  | (~self.held & ~self.sticky & (now - self.extra_first > MARK_ONCE_KEEP_S)))
         if old.any():
             self.extra[old] = 0
             self.sticky[old] = False
