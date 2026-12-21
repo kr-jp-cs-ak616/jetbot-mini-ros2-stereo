@@ -944,6 +944,11 @@ class MovingTracker:
         return out
 
 
+def tracker_last(tracker):
+    """Time of the newest view the tracker has taken (-inf if none)."""
+    return max((tr['seen'] for tr in tracker.tracks), default=-math.inf)
+
+
 def drop_moving(points, pose, tracks, near_m=MOVING_LINK_M):
     """points (right +, forward) without those within near_m of a moving object's points."""
     if not tracks or not points:
@@ -1791,6 +1796,26 @@ def pick_offload(results, frames, now, last, max_age_s=LAPTOP_MAX_AGE_S):
             break          # older ones are older still
         return r, left, right
     return None
+
+
+def skipped_offload(results, frames, last, upto):
+    """Laptop results newer than `last` and older than `upto` (left stamps) whose pair the Nano
+    still holds: [(arrival of the later frame, result)], oldest first. A replan takes 0.3-0.65 s
+    on a quarter of the checks and only the newest result is checked; these still feed the
+    moving-object tracker (2026-12-21: a walker was in 1-2 checked views)."""
+    def arrival(side, stamp):
+        for entry in reversed(frames.get(side, ())):
+            if abs(entry[0] - stamp) < 1e-6:
+                return entry[1]
+        return None
+    out = []
+    for r in results:
+        if (last is not None and r['left_stamp'] <= last + 1e-9) or r['left_stamp'] >= upto - 1e-9:
+            continue
+        al, ar = arrival('left', r['left_stamp']), arrival('right', r['right_stamp'])
+        if al is not None and ar is not None:
+            out.append((min(al, ar), r))
+    return sorted(out, key=lambda e: e[0])
 
 
 # ---- behaviour ---------------------------------------------------------------------------
@@ -2920,6 +2945,10 @@ def main():
             return              # the next laptop result is on its way (~1/15 s)
         if picked is not None:
             image, (tl, ml, left), (tr, mr, right) = picked
+            with laptop_lock:
+                results = list(s['laptop'])
+                frames = {side: list(v) for side, v in s['frame_log'].items()}
+            s['skipped_views'] = skipped_offload(results, frames, s['last'][0] if s['last'] else None, tl)
             s['last'] = (tl, tr)
             set_check_source('laptop')
             t0 = monotonic()
@@ -2978,6 +3007,19 @@ def main():
             # the route map; goal_advice waits while one is near the next metre of the route.
             cpose = centreline_pose((pose_now['x_m'], pose_now['y_m'], math.radians(pose_now['yaw_deg'])))
             tracker = s.setdefault('moving_tracker', MovingTracker())
+            for t_k, r_k in s.pop('skipped_views', []):
+                # Views skipped while the last check replanned: tracked only, at their own pose.
+                p_k = None
+                for t_p, p in reversed(s['pose_hist']):
+                    if t_p <= t_k:
+                        p_k = p
+                        break
+                if (p_k is None or 'x_m' not in p_k or p_k.get('std_m', 1.) > MARK_MAX_STD_M
+                        or taken_while_turning(s['pulses'], t_k) or t_k <= tracker_last(tracker)):
+                    continue
+                cp_k = centreline_pose((p_k['x_m'], p_k['y_m'], math.radians(p_k['yaw_deg'])))
+                tracker.update(t_k, cp_k, depth_off_walls(cp_k, list(r_k['stereo'].get('depth_xz') or []), s['walls']))
+                s['skipped_tracked'] = s.get('skipped_tracked', 0) + 1
             # Off the mapped walls: marker boards and partition feet changed shape between views
             # and were called moving (2026-12-21 replay: 6 of 13 calls).
             tracker.update(taken, cpose, depth_off_walls(cpose, [tuple(q) for q in (stereo.get('depth_xz') or [])],
@@ -3255,6 +3297,7 @@ def main():
             reason += ' (stop: %s)' % error
         ms = s['check_ms']
         record('stop', reason=reason, counts=policy.counts, turn_views_skipped=s.get('turn_views', 0),
+               skipped_views_tracked=s.get('skipped_tracked', 0),
                check_ms_median=round(float(np.median(ms))) if ms else None)
         log.close()
         node.destroy_node()

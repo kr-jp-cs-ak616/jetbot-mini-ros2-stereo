@@ -1511,3 +1511,11 @@ def test_peer_still_counts_from_its_last_move():
     assert m.peer_still_s(st, 6., [dict(x=1.2, y=1., yaw_deg=30.)]) == 0.     # drove
     assert m.peer_still_s(st, 10.5, [dict(x=1.2, y=1., yaw_deg=30.)]) == 4.5
     assert m.peer_still_s(st, 11., []) == 0.
+
+
+def test_skipped_laptop_results_are_listed_for_the_tracker():
+    res = [dict(left_stamp=s_, right_stamp=s_ + .001) for s_ in (1., 2., 3., 4.)]
+    frames = {'left': [(s_, s_ + .1, None) for s_ in (1., 2., 3., 4.)],
+              'right': [(s_ + .001, s_ + .12, None) for s_ in (1., 3., 4.)]}   # pair 2 lost its right frame
+    out = m.skipped_offload(res, frames, 1., 4.)
+    assert [round(t, 2) for t, _ in out] == [3.1]
