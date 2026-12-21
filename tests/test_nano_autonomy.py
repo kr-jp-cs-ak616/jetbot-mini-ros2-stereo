@@ -1491,3 +1491,12 @@ def test_moving_tracker_slow_checks_standing_box():
     pose = (0., 0., 0.)
     for k in range(15):                       # a box with 2 cm of jitter, 3 checks a second
         assert not tr.update(k / 3., pose, _box_points(pose, (.7, .02 * (k % 2))))
+
+
+def test_moving_tracker_two_views_a_second_fast_walker():
+    tr = m.MovingTracker()
+    pose = (0., 0., 0.)
+    caught = False
+    for k in range(5):                        # 2 views a second, crossing 0.8 m ahead at 0.8 m/s
+        caught |= bool(tr.update(k * .5, pose, _box_points(pose, (.8, -.6 + .4 * k))))
+    assert caught

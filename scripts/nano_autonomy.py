@@ -790,6 +790,10 @@ def depth_color_jpeg(cv2, disparity, geometry, near_m=.3, far_m=2.5):
 MOVING_LINK_M = .12         # depth cells this close belong to one object
 MOVING_MIN_CELLS = 3        # ... objects of fewer cells are not tracked (noise)
 MOVING_MATCH_M = .35        # the same object in the next view: its centre this near
+MOVING_MATCH_SPEED = 1.2    # ... plus this times the gap (m/s): the Nano judges ~2 views/s, and a walker
+                            # moved 0.3-0.5 m and changed shape between them (2026-12-21: 0 of 7 caught)
+MOVING_MATCH_MAX_M = .7
+MOVING_CUT_SIZE_RATIO = 3.  # size check for objects cut by the view edge or seen after a gap
 MOVING_MATCH_GAP_S = 1.     # ... and the views this close in time
 MOVING_FAST_M = .25         # moved this far over the window counts twice toward MOVING_CONFIRM
 MOVING_FAST_SPAN_S = .25
@@ -858,13 +862,16 @@ class MovingTracker:
         live = [tr for tr in self.tracks if t - tr['hist'][-1][0] <= MOVING_MATCH_GAP_S]
         used = set()
         for o in sorted(objects, key=lambda o: -o['n']):
-            best, best_d = None, MOVING_MATCH_M
+            best, best_d = None, math.inf
             for tr in live:
                 if id(tr) in used:
                     continue
-                _, tx, ty, tn = tr['hist'][-1]
+                tt, tx, ty, tn = tr['hist'][-1]
+                gap = t - tt
+                reach = min(MOVING_MATCH_MAX_M, MOVING_MATCH_M + MOVING_MATCH_SPEED * max(0., gap - .15))
+                ratio = MOVING_CUT_SIZE_RATIO if (o['edge'] or tr.get('edge') or gap > .3) else MOVING_SIZE_RATIO
                 d = math.hypot(o['x'] - tx, o['y'] - ty)
-                if d < best_d and max(o['n'], tn) <= MOVING_SIZE_RATIO * min(o['n'], tn):
+                if d < min(reach, best_d) and max(o['n'], tn) <= ratio * min(o['n'], tn):
                     best, best_d = tr, d
             if best is None:
                 best = dict(id=self.next_id, hist=[], confirm=0, moving=False)
@@ -873,7 +880,7 @@ class MovingTracker:
             used.add(id(best))
             best['hist'].append((t, o['x'], o['y'], o['n']))
             best['hist'] = [h for h in best['hist'] if t - h[0] <= MOVING_WINDOW_S]
-            best['size'], best['idx'], best['seen'] = o['size'], o['idx'], t
+            best['size'], best['idx'], best['seen'], best['edge'] = o['size'], o['idx'], t, o['edge']
             t0, x0, y0, _ = best['hist'][0]
             span = t - t0
             moved = math.hypot(o['x'] - x0, o['y'] - y0)
@@ -2949,7 +2956,10 @@ def main():
             # the route map; goal_advice waits while one is near the next metre of the route.
             cpose = centreline_pose((pose_now['x_m'], pose_now['y_m'], math.radians(pose_now['yaw_deg'])))
             tracker = s.setdefault('moving_tracker', MovingTracker())
-            tracker.update(taken, cpose, [tuple(q) for q in (stereo.get('depth_xz') or [])])
+            # Off the mapped walls: marker boards and partition feet changed shape between views
+            # and were called moving (2026-12-21 replay: 6 of 13 calls).
+            tracker.update(taken, cpose, depth_off_walls(cpose, [tuple(q) for q in (stereo.get('depth_xz') or [])],
+                                                         s['walls']))
             movers = tracker.moving_now(taken)
             suspects = [tr for tr in tracker.tracks
                         if tr['seen'] == taken and tr['confirm'] > 0 and not tr['moving'] and tr['id'] not in tracker.frozen]
