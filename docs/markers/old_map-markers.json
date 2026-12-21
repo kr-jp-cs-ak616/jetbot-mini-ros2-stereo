@@ -1,6 +1,6 @@
 {
  "frame_id": "map",
- "description": "old_map room (team_project3 ros/maps/old_map, 2026-12-14): markers 26-30 tape-surveyed 2026-12-14 from the floor plan corners (scripts/walls_from_plan.py); 2026-12-21: 29 x=3.081 (moved, tape: 118.2 cm from the x=1.824 wall to its west edge), 30 x=0.533 (tape: 113.4 cm from the marker-26 wall)",
+ "description": "old_map room (team_project3 ros/maps/old_map, 2026-12-14): markers 26-30 tape-surveyed 2026-12-14 from the floor plan corners (scripts/walls_from_plan.py); 2026-12-21: 29 x=3.081 (moved, tape: 118.2 cm from the x=1.824 wall to its west edge), 30 x=0.533 (tape: 113.4 cm from the marker-26 wall); 28 y=0.055 (tape 2026-12-21: 170.5 cm from the north wall to its north edge, 158.3 cm from the south partition to its south edge; that partition 343.2 cm from the north wall)",
  "markers": {
   "26": {
    "x_m": -0.676,
@@ -16,7 +16,7 @@
   },
   "28": {
    "x_m": 4.224,
-   "y_m": 0.544,
+   "y_m": 0.055,
    "normal_yaw_deg": 180.0,
    "side_m": 0.15
   },
