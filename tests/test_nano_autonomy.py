@@ -1473,3 +1473,21 @@ def test_points_on_the_peer_robot_are_not_marked():
     pts = [(0., .9), (.0, 1.15), (.8, 1.0)]         # on it, on it (pose 15 cm off), far to the right
     assert m.drop_near_robots(pts, pose, robots) == [(.8, 1.0)]
     assert m.drop_near_robots(pts, pose, []) == pts
+
+
+def test_moving_tracker_slow_checks_person_crossing():
+    tr = m.MovingTracker()
+    pose = (0., 0., 0.)
+    seen, t_seen = [], None
+    for k in range(6):                        # 3 checks a second, crossing 0.7 m ahead at 0.3 m/s
+        seen = tr.update(k / 3., pose, _box_points(pose, (.7, -.3 + .1 * k)))
+        if seen and t_seen is None:
+            t_seen = k / 3.
+    assert t_seen is not None and t_seen <= 1.4
+
+
+def test_moving_tracker_slow_checks_standing_box():
+    tr = m.MovingTracker()
+    pose = (0., 0., 0.)
+    for k in range(15):                       # a box with 2 cm of jitter, 3 checks a second
+        assert not tr.update(k / 3., pose, _box_points(pose, (.7, .02 * (k % 2))))

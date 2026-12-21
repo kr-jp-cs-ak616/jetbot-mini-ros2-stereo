@@ -799,6 +799,8 @@ MOVING_MIN_SPAN_S = .35     # ... at least this long
 MOVING_MIN_M = .08          # moved this far (map frame) over the window: moving
 MOVING_MIN_SPEED = .1       # ... and at least this fast (m/s; 0.2 missed a person crossing slowly
                             # 1 m ahead, 2026-12-18 12:19:38, ~0.1 m/s)
+MOVING_CONFIRM_S = .6       # ... or at least 2 such views over this long: the laptop checks only 3
+                            # times a second on a slow day (2026-12-21 16:40: no walker caught in 3 runs)
 MOVING_CONFIRM = 4          # views running that say 'moving' before it counts (10:17 run, 1254 views
                             # of standing boxes: 0.1 m/s and 3 views made 4 false calls, 4 views none)
 MOVING_FOV_EDGE_DEG = 4.    # an object this near the edge of the view is not judged (cut off)
@@ -879,13 +881,17 @@ class MovingTracker:
                 says = None                          # not judged this view
             else:
                 says = moved >= MOVING_MIN_M and moved / span >= MOVING_MIN_SPEED
+            if says is True and not best['confirm']:
+                best['since'] = t
             if says is True:
                 # A quick walk is in view ~1 s: a big step counts double (4 views were too slow).
                 fast = span >= MOVING_FAST_SPAN_S and moved >= MOVING_FAST_M
                 best['confirm'] += 2 if fast else 1
             elif says is False:
                 best['confirm'] = 0
-            best['moving'] = best['confirm'] >= MOVING_CONFIRM and best['id'] not in self.frozen
+            sure = best['confirm'] >= MOVING_CONFIRM or (
+                best['confirm'] >= 2 and t - best.get('since', t) >= MOVING_CONFIRM_S)
+            best['moving'] = sure and best['id'] not in self.frozen
             best['v'] = ((o['x'] - x0) / span, (o['y'] - y0) / span) if span > 0 else (0., 0.)
         self.tracks = [tr for tr in self.tracks if t - tr['seen'] <= MOVING_KEEP_S + MOVING_MATCH_GAP_S]
         return [tr for tr in self.tracks if tr['moving'] and tr['seen'] == t]
