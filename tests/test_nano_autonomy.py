@@ -1439,3 +1439,14 @@ def test_camera_marks_get_more_room_than_walls():
     assert g.blocked[g.cell(mx, my + gap - .03)]
     assert not g.blocked[g.cell(mx, my + gap + .03)]
     assert gap > g.RADIUS_M
+
+
+def test_clear_near_drops_a_walkers_marks_but_not_bumps():
+    walls, markers = _room()
+    g = m.GoalPlanner(walls, markers['23'])
+    g.mark_seen((.6, .6, 0.), [(0., .5)])      # feet marked at (1.1, 0.6) before known to move
+    g.mark_seen((.6, .6, 0.), [(.3, .5)])      # something else at (1.1, 0.3)
+    far = g.cell(1.1, .3)
+    assert g.extra[g.cell(1.1, .6)] and g.extra[far]
+    assert g.clear_near([(1.1, .6)], .12) > 0
+    assert not g.extra[g.cell(1.1, .6)] and g.extra[far]

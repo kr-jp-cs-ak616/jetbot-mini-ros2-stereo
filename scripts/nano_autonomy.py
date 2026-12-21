@@ -1310,6 +1310,23 @@ class GoalPlanner:
             self._inflate()
         return cleared
 
+    def clear_near(self, xys, radius_m):
+        """Forget camera marks (not bump marks) within radius_m of the points (map x, y): where
+        a moving object was marked before it was known to move. Returns the cells cleared."""
+        if not self.extra.any() or not xys:
+            return 0
+        rows, cols = np.ogrid[:self.ny, :self.nx]
+        xs, ys = self.x0 + (cols + .5) * self.GRID_M, self.y0 + (rows + .5) * self.GRID_M
+        near = np.zeros(self.extra.shape, bool)
+        for x, y in xys:
+            near |= (xs - x) ** 2 + (ys - y) ** 2 <= radius_m ** 2
+        gone = near & (self.extra > 0) & ~self.sticky
+        n = int(gone.sum())
+        if n:
+            self.extra[gone] = 0
+            self._inflate()
+        return n
+
     def drop_last_marks(self):
         """Undo the cells the last mark_seen added (they shut the goal off); older marks stay
         (clearing them all let the route swing back through the box every few checks,
@@ -2439,6 +2456,15 @@ def main():
                        points=len((peer or {}).get('pts', [])))
         if planner.expire_marks():
             record('avoid_expired')
+        mv = s.get('moving')
+        if mv and mv[1] and not args.no_moving and monotonic() - mv[0] <= MOVING_KEEP_S:
+            # Marked before it was known to move (feet crossing, 2026-12-18 12:30): its trail
+            # comes off the route map, else the route bends round where it walked.
+            trail = [(h[1], h[2]) for tr in mv[1] for h in tr['hist']]
+            radius = max(tr.get('size', .1) for tr in mv[1]) + MOVING_RADIUS_PAD_M + planner.GRID_M
+            gone = planner.clear_near(trail, radius)
+            if gone:
+                record('moving_marks_cleared', cells=gone)
         hit = s.pop('contact_mark', None)
         if hit is not None and not args.no_avoid:
             # Bumped into something driving forward (a plain box stereo could not range,
@@ -2874,6 +2900,12 @@ def main():
             tracker = s.setdefault('moving_tracker', MovingTracker())
             tracker.update(taken, cpose, [tuple(q) for q in (stereo.get('depth_xz') or [])])
             movers = tracker.moving_now(taken)
+            suspects = [tr for tr in tracker.tracks
+                        if tr['seen'] == taken and tr['confirm'] > 0 and not tr['moving'] and tr['id'] not in tracker.frozen]
+            if suspects:
+                # Seen moving once, not yet sure: not marked yet (a standing thing is marked a
+                # view or two later; a walker never is).
+                s['depth_xz'] = drop_moving([tuple(q) for q in s['depth_xz'] or []], cpose, suspects)
             if movers:
                 s['depth_xz'] = drop_moving([tuple(q) for q in s['depth_xz'] or []], cpose, movers)
                 stereo = dict(stereo, obstacle_xz=drop_moving([tuple(q) for q in stereo.get('obstacle_xz') or []],
