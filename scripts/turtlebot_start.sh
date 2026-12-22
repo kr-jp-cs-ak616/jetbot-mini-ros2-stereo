@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# TurtleBot launch + marker start in one command (asks the TurtleBot password once).
+#   ./scripts/turtlebot_start.sh            Ctrl+C stops both
+set -u
+HOST=${TURTLEBOT_HOST:-test@192.168.0.187}
+CTL=/tmp/tb-ctl
+here=$(cd "$(dirname "$0")/.." && pwd)
+ssh -o ControlMaster=auto -o ControlPath=$CTL -o ControlPersist=4h -fN "$HOST" || exit 1
+ssh -o ControlPath=$CTL "$HOST" 'source /opt/ros/jazzy/setup.bash; source ~/turtlebot3_ws/install/setup.bash;
+  export ROS_DOMAIN_ID=99 TURTLEBOT3_MODEL=waffle_pi;
+  exec ros2 launch "$HOME/team_project3_ros/robot/src/waffle_pi.launch.py"' > "$here/captures/turtlebot_launch.log" 2>&1 &
+launch=$!
+stop() {
+  ssh -o ControlPath=$CTL "$HOST" 'pkill -INT -f "[w]affle_pi.launch.py"' 2>/dev/null
+  wait $launch 2>/dev/null
+  echo "TurtleBot launch stopped (log: captures/turtlebot_launch.log)"
+}
+trap stop EXIT
+trap 'exit 130' INT TERM
+echo "TurtleBot launch started (log: captures/turtlebot_launch.log)"
+source /opt/ros/jazzy/setup.bash
+python3 -u "$here/scripts/turtlebot_marker_pose.py" --init

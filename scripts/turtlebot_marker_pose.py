@@ -186,7 +186,17 @@ def main():
 
     markers = load_markers(args.markers)
     detect = marker_detector()
-    sock = ws_client_connect(args.host, args.port)
+    # Started together with the TurtleBot launch: wait for its rosbridge instead of failing
+    waited = 0
+    while True:
+        try:
+            sock = ws_client_connect(args.host, args.port)
+            break
+        except OSError as error:
+            if waited % 10 == 0:
+                print('waiting for rosbridge %s:%d (%s)' % (args.host, args.port, error), flush=True)
+            waited += 2
+            time.sleep(2.)
     for topic, typ, rate in [('/camera/image_raw/compressed', 'sensor_msgs/msg/CompressedImage', args.rate_ms),
                              ('/camera/camera_info', 'sensor_msgs/msg/CameraInfo', 2000),
                              ('/amcl_pose', 'geometry_msgs/msg/PoseWithCovarianceStamped', 0),
@@ -229,6 +239,10 @@ def main():
         msg = json.loads(buf)
         buf = b''
         topic, m = msg.get('topic'), msg.get('msg') or {}
+        if args.init and init_sent and not amcl and time.monotonic() > fit_after + 7.:
+            # AMCL was not up yet when the start went out: send it again from the next steady views
+            init_sent, init_views = False, []
+            print('no AMCL pose 10 s after the start: sending it again', flush=True)
         if topic == '/amcl_pose':
             p = m['pose']['pose']
             amcl = (p['position']['x'], p['position']['y'], yaw_of(p['orientation']))
