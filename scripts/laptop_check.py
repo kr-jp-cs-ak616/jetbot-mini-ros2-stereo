@@ -116,7 +116,8 @@ def main():
     import collections
     import cv2
     import rclpy
-    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, qos_profile_sensor_data
+    image_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
     from sensor_msgs.msg import CameraInfo, CompressedImage, Image, LaserScan
     from std_msgs.msg import String
     rclpy.init()
@@ -141,8 +142,10 @@ def main():
     for side in ('left', 'right'):
         node.create_subscription(CameraInfo, '/stereo/%s/camera_info' % side,
                                  lambda m, side=side: on_info(side, m), qos_profile_sensor_data)
+        # Reliable, depth 1: the nano sends pictures in 1.4 KB pieces (config/fastdds_small_udp.xml) and resends
+        # only the lost pieces to a reliable reader; best effort lost about half the pictures on Wi-Fi (2026-12-22)
         node.create_subscription(CompressedImage, '/stereo/%s/image_raw/compressed' % side,
-                                 lambda m, side=side: on_image(side, m), qos_profile_sensor_data)
+                                 lambda m, side=side: on_image(side, m), image_qos)
     log.info('laptop_check: %s from the nano JPEG pairs' % na.LAPTOP_TOPIC)
     try:
         loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, CameraInfo, CompressedImage, Image,

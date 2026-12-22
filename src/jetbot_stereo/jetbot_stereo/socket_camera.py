@@ -6,7 +6,11 @@ import threading
 import rclpy
 from rclpy.node import Node
 from rclpy.executors import ExternalShutdownException
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
+
+# Reliable writer, depth 1: a reliable reader (laptop_check) gets lost pieces resent; best-effort readers still
+# match and get what arrives (2026-12-22, with config/fastdds_small_udp.xml)
+IMAGE_QOS = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST)
 from sensor_msgs.msg import CameraInfo, CompressedImage
 from .calibration import load_calibration, validate_pair
 from .protocol import recv_frame
@@ -34,7 +38,7 @@ class SocketCamera(Node):
                 setattr(info, attr, [float(v) for v in data[key]['data']])
             self.infos.append(info)
             self.image_pubs.append(self.create_publisher(
-                CompressedImage, f'/stereo/{side}/image_raw/compressed', qos_profile_sensor_data))
+                CompressedImage, f'/stereo/{side}/image_raw/compressed', IMAGE_QOS))
             self.info_pubs.append(self.create_publisher(
                 CameraInfo, f'/stereo/{side}/camera_info', qos_profile_sensor_data))
         self.counts = [0, 0]
