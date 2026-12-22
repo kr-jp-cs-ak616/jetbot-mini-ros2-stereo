@@ -2600,7 +2600,10 @@ def main():
             # off the route map; route_conflict still stops us short of its body.
             gx, gy = planner.goal
             on_goal = lambda x, y, r=0.: math.hypot(x - gx, y - gy) < r + PEER_GOAL_CLEAR_M
-            route_robots = [r for r in robots if not on_goal(r['x'], r['y'], r.get('radius_m', .22))]
+            # A robot whose padded, inflated disk covers the goal blocks it too (2026-12-22 16:35:
+            # TurtleBot 0.49 m from M30: every check searched the whole grid, ~5 s, goal skipped).
+            route_robots = [r for r in robots if not on_goal(
+                r['x'], r['y'], r.get('radius_m', .22) + PEER_ROUTE_PAD_M + planner.RADIUS_M - PEER_GOAL_CLEAR_M + .02)]
             pts = [tuple(q) for q in (peer or {}).get('pts', ()) if not on_goal(q[0], q[1])]
             if planner.set_peer(route_robots, pts, keep_clear=axle[:2]) and moved:
                 record('peer_update', robots=[[r.get('x'), r.get('y')] for r in robots],
