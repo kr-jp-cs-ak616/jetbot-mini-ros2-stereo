@@ -7,7 +7,7 @@ CTL=/tmp/tb-ctl
 here=$(cd "$(dirname "$0")/.." && pwd)
 ssh -o ControlMaster=auto -o ControlPath=$CTL -o ControlPersist=4h -fN "$HOST" || exit 1
 ssh -o ControlPath=$CTL "$HOST" 'source /opt/ros/jazzy/setup.bash; source ~/turtlebot3_ws/install/setup.bash;
-  export ROS_DOMAIN_ID=99 TURTLEBOT3_MODEL=waffle_pi ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS=192.168.0.249;
+  export ROS_DOMAIN_ID=99 TURTLEBOT3_MODEL=waffle_pi LDS_MODEL=LDS-03 PATH="$HOME/.local/bin:$PATH" ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST ROS_STATIC_PEERS=192.168.0.249;
   exec ros2 launch "$HOME/team_project3_ros/robot/src/waffle_pi.launch.py"' > "$here/captures/turtlebot_launch.log" 2>&1 &
 launch=$!
 stop() {
