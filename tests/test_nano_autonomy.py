@@ -1519,3 +1519,9 @@ def test_skipped_laptop_results_are_listed_for_the_tracker():
               'right': [(s_ + .001, s_ + .12, None) for s_ in (1., 3., 4.)]}   # pair 2 lost its right frame
     out = m.skipped_offload(res, frames, 1., 4.)
     assert [round(t, 2) for t, _ in out] == [3.1]
+
+
+def test_far_specks_are_dropped_near_ones_and_groups_kept():
+    cells = [(.0, .8), (.2, .3),                             # far speck, near speck
+             (-.2, .9), (-.16, .9), (-.12, .9), (-.12, .94)] # a foot
+    assert m.drop_specks(cells) == sorted([(.2, .3), (-.2, .9), (-.16, .9), (-.12, .9), (-.12, .94)])

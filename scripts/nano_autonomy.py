@@ -1682,6 +1682,37 @@ def drop_floor_marks(color, line):
 drop_floor_marks.model = None
 
 
+MARKER_BOARD_MARGIN = .6    # ArUco quad grown by this (its white board): stereo there is not marked;
+                            # the pattern matched ~0.45 m short (2026-12-22 10:50:29, marker 30)
+SPECK_MIN_CELLS = 3         # depth cells in a group (DEPTH_MARK_GRID_M apart) below this are specks:
+SPECK_LINK_M = .06          # floor dirt, tape ends (2026-12-22 10:46:52, 10:47:39) ...
+SPECK_KEEP_NEAR_M = .4      # ... but any cell this near (forward) is kept
+
+
+def drop_specks(cells, min_cells=SPECK_MIN_CELLS, link_m=SPECK_LINK_M, near_m=SPECK_KEEP_NEAR_M):
+    """Depth cells (right +, forward) without small far groups."""
+    cells = list(cells)
+    keep = []
+    for g in cluster_points(cells, link_m):
+        if len(g) >= min_cells:
+            keep += [cells[i] for i in g]
+        else:
+            keep += [cells[i] for i in g if cells[i][1] < near_m]
+    return sorted(keep)
+
+
+def marker_board_mask(cv2, color, shape, margin=MARKER_BOARD_MARGIN):
+    """Boolean mask (of `shape`, the disparity image) over the ArUco boards in view, or None."""
+    _, quads = bw.fill_markers(color, margin=margin)
+    if not quads:
+        return None
+    k = shape[1] / color.shape[1]
+    mask = np.zeros(shape, np.uint8)
+    for q in quads:
+        cv2.fillConvexPoly(mask, np.round(np.asarray(q) * k).astype(np.int32), 1)
+    return mask > 0
+
+
 def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     """Stereo corridor, wall floor lines and floor end of one rectified pair.
 
@@ -1692,6 +1723,10 @@ def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     blobs = []
     disparity = checker.filtered_disparity(cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_right, info=blobs)
     xyz, rows, cols = so.points_from_disparity(disparity, geometry)
+    boards = marker_board_mask(cv2, color, disparity.shape)
+    if boards is not None and len(xyz):
+        on = boards[rows, cols] & (xyz[:, 2] >= SPECK_KEEP_NEAR_M)   # a thing right in front stays
+        xyz, rows, cols = xyz[~on], rows[~on], cols[~on]
     offset = geometry['baseline'] / 2
     edges = floor_line(color, info['p'], args.camera_height, args.camera_pitch, offset)
     line = drop_floor_marks(color, edges)
@@ -1708,6 +1743,8 @@ def image_checks(cv2, checker, geometry, info, color, gray_right, args):
     extra = floor_line_cells(line)
     if extra:
         stereo['depth_xz'] = sorted(set(stereo.get('depth_xz') or []) | set(extra))
+    if stereo.get('depth_xz'):
+        stereo['depth_xz'] = drop_specks(stereo['depth_xz'])
     stereo['floating_blobs'] = sum(1 for b in blobs if not b['grounded'] and b['pixels'] >= 5)
     t_stereo = clock()
     # Wall model image scale: half size is ~4x faster but missed a wall at 1.2 m that full
