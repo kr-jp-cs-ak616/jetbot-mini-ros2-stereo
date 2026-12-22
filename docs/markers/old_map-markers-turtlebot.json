@@ -1,41 +1,41 @@
 {
- "frame_id": "map",
- "description": "old_map markers in the TurtleBot's own map (team_project3 ros/maps/old_map.pgm), 2026-12-16: measured from the TurtleBot camera (fx 1306 px, tape-checked at 0.645/0.695 m) while its lidar matched the map (scripts/scan_map_match.py = AMCL within 1 cm). source 'turtlebot' = measured so; 'floor_plan' = copied unverified from old_map-markers.json (the nano's floor-plan frame, ~7-11 cm off this map at 29/30).",
- "markers": {
-  "26": {
-   "x_m": -0.676,
-   "y_m": -0.966,
-   "normal_yaw_deg": 0.0,
-   "side_m": 0.15,
-   "source": "floor_plan"
-  },
-  "27": {
-   "x_m": 2.429,
-   "y_m": 1.832,
-   "normal_yaw_deg": -90.0,
-   "side_m": 0.15,
-   "source": "floor_plan"
-  },
-  "28": {
-   "x_m": 4.224,
-   "y_m": 0.544,
-   "normal_yaw_deg": 180.0,
-   "side_m": 0.15,
-   "source": "floor_plan"
-  },
-  "29": {
-   "x_m": 2.795,
-   "y_m": -1.459,
-   "normal_yaw_deg": 92.2,
-   "side_m": 0.15,
-   "source": "turtlebot"
-  },
-  "30": {
-   "x_m": 0.55,
-   "y_m": -2.195,
-   "normal_yaw_deg": 90.0,
-   "side_m": 0.15,
-   "source": "turtlebot"
+  "frame_id": "map",
+  "description": "old_map markers in the TurtleBot's own map (team_project3 ros/maps/old_map.pgm), 2026-12-16: measured from the TurtleBot camera (fx 1306 px, tape-checked at 0.645/0.695 m) while its lidar matched the map (scripts/scan_map_match.py = AMCL within 1 cm). source 'turtlebot' = measured so; 'floor_plan' = copied unverified from old_map-markers.json (the nano's floor-plan frame, ~7-11 cm off this map at 29/30).",
+  "markers": {
+    "26": {
+      "x_m": -0.676,
+      "y_m": -0.966,
+      "normal_yaw_deg": 0.0,
+      "side_m": 0.15,
+      "source": "floor_plan"
+    },
+    "27": {
+      "x_m": 2.429,
+      "y_m": 1.832,
+      "normal_yaw_deg": -90.0,
+      "side_m": 0.15,
+      "source": "floor_plan"
+    },
+    "28": {
+      "x_m": 4.224,
+      "y_m": 0.055,
+      "normal_yaw_deg": 180.0,
+      "side_m": 0.15,
+      "source": "floor_plan, tape 2026-12-21"
+    },
+    "29": {
+      "x_m": 3.17,
+      "y_m": -1.459,
+      "normal_yaw_deg": 92.2,
+      "side_m": 0.15,
+      "source": "turtlebot lidar-fit 2026-12-22"
+    },
+    "30": {
+      "x_m": 0.55,
+      "y_m": -2.195,
+      "normal_yaw_deg": 90.0,
+      "side_m": 0.15,
+      "source": "turtlebot"
+    }
   }
- }
 }
