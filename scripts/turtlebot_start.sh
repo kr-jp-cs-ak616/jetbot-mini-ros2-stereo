@@ -16,7 +16,19 @@ stop() {
   echo "TurtleBot launch stopped (log: captures/turtlebot_launch.log)"
 }
 trap stop EXIT
-trap 'exit 130' INT TERM
+trap 'kill $marker 2>/dev/null; exit 130' INT TERM
 echo "TurtleBot launch started (log: captures/turtlebot_launch.log)"
 source /opt/ros/jazzy/setup.bash
-python3 -u "$here/scripts/turtlebot_marker_pose.py" --init
+python3 -u "$here/scripts/turtlebot_marker_pose.py" --init &
+marker=$!
+# If the launch fails (it ends on its own), stop waiting and show why
+while kill -0 $marker 2>/dev/null; do
+  if ! kill -0 $launch 2>/dev/null; then
+    kill $marker 2>/dev/null
+    echo "TurtleBot launch ended. Last lines of captures/turtlebot_launch.log:"
+    tail -5 "$here/captures/turtlebot_launch.log"
+    break
+  fi
+  sleep 1
+done
+wait $marker 2>/dev/null
