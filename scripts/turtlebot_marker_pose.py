@@ -124,6 +124,9 @@ def main():
     ap.add_argument('--show', action='store_true', help='window with the detections')
     ap.add_argument('--correct', action='store_true',
                     help='publish the marker nudge to the TurtleBot /initialpose (default: only log it)')
+    ap.add_argument('--init', action='store_true',
+                    help='no /amcl_pose yet (TurtleBot just started): send one /initialpose from 5 steady marker '
+                         'views (lidar AMCL takes over from there)')
     ap.add_argument('--weight', type=float, default=.5, help='part of the marker-AMCL gap a nudge closes')
     ap.add_argument('--log', default=str(here.parent / 'captures/turtlebot_marker_pose.jsonl'))
     args = ap.parse_args()
@@ -138,7 +141,7 @@ def main():
         sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ, throttle_rate=rate))))
     read = sock.makefile('rb').read
     send = None
-    if args.correct:
+    if args.correct or args.init:
         sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic='/initialpose',
                                                      type='geometry_msgs/msg/PoseWithCovarianceStamped'))))
 
@@ -152,7 +155,8 @@ def main():
                                     orientation=dict(x=0., y=0., z=math.sin(pose[2] / 2), w=math.cos(pose[2] / 2))),
                           covariance=cov))))))
             return True
-    assist = MarkerAssist(args.weight, send)
+    assist = MarkerAssist(args.weight, send if args.correct else None)
+    init_views, init_sent = [], False
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     log = open(args.log, 'a')
     K = D = None
@@ -209,6 +213,19 @@ def main():
                            calibrated=calibrated)
                 line = 'm%d  %.2fm  marker x=%.2f y=%.2f yaw=%.0f' % (marker_id, obs['range_m'], x, y,
                                                                      math.degrees(cyaw))
+                if args.init and not amcl and not init_sent:
+                    # A start for AMCL: 5 views in a row agreeing within 3 cm / 2 deg.
+                    init_views = [v for v in init_views if math.hypot(v[0] - x, v[1] - y) <= .03
+                                  and abs(math.degrees(wrap(v[2] - cyaw))) <= 2.] + [(x, y, cyaw)]
+                    if len(init_views) >= 5:
+                        ax = sum(v[0] for v in init_views) / len(init_views)
+                        ay = sum(v[1] for v in init_views) / len(init_views)
+                        ayaw = math.atan2(sum(math.sin(v[2]) for v in init_views), sum(math.cos(v[2]) for v in init_views))
+                        send((ax, ay, ayaw), .1, math.radians(5.))
+                        init_sent = True
+                        rec.update(initialpose=[round(ax, 3), round(ay, 3), round(math.degrees(ayaw), 1)])
+                        print('SENT initialpose from m%d: x=%.3f y=%.3f yaw=%.1f' % (
+                            marker_id, ax, ay, math.degrees(ayaw)), flush=True)
                 if amcl:
                     dxy = math.hypot(x - amcl[0], y - amcl[1])
                     dyaw = math.degrees(wrap(cyaw - amcl[2]))
