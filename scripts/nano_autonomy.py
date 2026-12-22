@@ -1648,8 +1648,8 @@ class Rectifier:
 # no pose or map, so the laptop runs them on the same JPEG pairs and sends the result on
 # LAPTOP_TOPIC; the Nano matches it to the frames it holds and does the pose/map half.
 LAPTOP_TOPIC = '/laptop/check'
-LAPTOP_ALIVE_S = .5         # no laptop result for this long: the Nano checks its own images again
-LAPTOP_MAX_AGE_S = .5       # a laptop result for frames that arrived on the Nano longer ago is not used
+LAPTOP_ALIVE_S = .8         # no laptop result for this long: the Nano checks its own images again
+LAPTOP_MAX_AGE_S = .8       # a laptop result for frames that arrived on the Nano longer ago is not used
 FRAME_KEEP = 30             # recent frames kept per side to match laptop results (~2 s at 15 fps)
 OFFLOAD_PARAMS = ('check_distance', 'camera_height', 'camera_pitch', 'partition_height', 'wall_scale',
                   'no_floor_end')

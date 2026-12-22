@@ -1275,7 +1275,7 @@ def test_pick_offload_takes_newest_fresh_result_for_held_frames():
     r, left, right = m.pick_offload(res, frames, now=10.7, last=None)
     assert r is res[1] and left[2] == 'L2' and right[2] == 'R2'
     assert m.pick_offload(res, frames, now=10.7, last=2.) is None           # already checked
-    assert m.pick_offload(res, frames, now=11.2, last=None) is None         # frames too old
+    assert m.pick_offload(res, frames, now=10.5 + m.LAPTOP_MAX_AGE_S + .2, last=None) is None   # frames too old
     assert m.pick_offload([dict(left_stamp=3., right_stamp=3.01)], frames, 10.7, None) is None  # not held
 
 
