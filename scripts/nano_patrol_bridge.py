@@ -81,6 +81,30 @@ AVOID_FRESH_S = 5.    # marks/route from the last check: checks come every ~1-3 
 INITIAL_POSE_FILE = PROJECT / 'captures' / 'initial_pose.json'   # web start pose for the next home run
 
 
+
+# The nano for the peer's Nav2 obstacle layer: its body as points in the map frame (2026-12-22).
+# The nano sits below the TurtleBot's lidar, so the lidar never marks it; these points do.
+PEER_CLOUD_TOPIC = '/peer_cloud'
+PEER_CLOUD_Z_M = .1
+
+
+def body_points(x, y, radius_m):
+    """A filled disc of points: the center, a ring at half radius and a ring at the edge."""
+    pts = [(x, y)]
+    for r, n in ((radius_m * .5, 6), (radius_m, 12)):
+        pts += [(x + r * math.cos(2 * math.pi * k / n), y + r * math.sin(2 * math.pi * k / n)) for k in range(n)]
+    return pts
+
+
+def peer_cloud_msg(points, stamp_s, frame='map', z=PEER_CLOUD_Z_M):
+    """A rosbridge JSON sensor_msgs/PointCloud2 (x, y, z float32) of map-frame points."""
+    data = b''.join(struct.pack('<fff', px, py, z) for px, py in points)
+    sec = int(stamp_s)
+    return dict(header=dict(stamp=dict(sec=sec, nanosec=int((stamp_s - sec) * 1e9)), frame_id=frame),
+                height=1, width=len(points), is_bigendian=False, point_step=12, row_step=12 * len(points),
+                is_dense=True, data=base64.b64encode(data).decode(),
+                fields=[dict(name=n, offset=4 * i, datatype=7, count=1) for i, n in enumerate('xyz')])
+
 def wrap(a):
     return math.atan2(math.sin(a), math.cos(a))
 
@@ -480,6 +504,8 @@ def main():
                     sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ))))
                 sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic='/inspection/peer_obstacles',
                                                              type='std_msgs/msg/String'))))
+                sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic=PEER_CLOUD_TOPIC,
+                                                             type='sensor_msgs/msg/PointCloud2'))))
                 peer['sock'] = sock
                 node.get_logger().info('peer connected %s:%d' % (host, port))
                 read = sock.makefile('rb')
@@ -534,9 +560,11 @@ def main():
                                      yaw_deg=round(math.degrees(syaw), 1), radius_m=NANO_RADIUS_M)],
                         pts=[[round(x, 3), round(y, 3)] for x, y in marks],
                         route=[list(tf.to_server(x, y)[:2]) for x, y in (av or {}).get('route', [])])
+            cloud = peer_cloud_msg(body_points(sx, sy, NANO_RADIUS_M) + [tuple(q) for q in marks], time.time())
             try:
                 sock.sendall(ws_client_frame(json.dumps(dict(op='publish', topic='/inspection/peer_obstacles',
                                                              msg=dict(data=json.dumps(body))))))
+                sock.sendall(ws_client_frame(json.dumps(dict(op='publish', topic=PEER_CLOUD_TOPIC, msg=cloud))))
             except OSError:
                 pass
 
