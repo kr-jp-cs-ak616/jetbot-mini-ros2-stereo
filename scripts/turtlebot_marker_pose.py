@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """TurtleBot position and heading from the surveyed ArUco markers, read-only over its rosbridge.
 
-Run on the laptop (source /opt/ros/jazzy/setup.bash first, for the shared marker code):
+Run on the laptop (source /opt/ros/jazzy/setup.bash first, for the shared marker code).
+TurtleBot just started (no AMCL pose): --init starts AMCL from a marker, then fits the lidar to the
+map walls and restarts AMCL there if the marker start was off (a moved marker):
     python3 scripts/turtlebot_marker_pose.py [--host 192.168.0.187] [--show]
 
 Subscribes to /camera/image_raw/compressed, /camera/camera_info, /amcl_pose (not
@@ -113,6 +115,57 @@ class MarkerAssist:
         return None
 
 
+SCAN_FORWARD_M = -.064      # base_scan ahead of base_footprint (TurtleBot3 Waffle Pi)
+FIT_CLIP_M = .3
+
+
+def map_distance(grid_msg):
+    """(distance-to-wall image in m, resolution, origin x, origin y) of an OccupancyGrid message."""
+    info = grid_msg['info']
+    w, h, res = info['width'], info['height'], info['resolution']
+    occ = (np.array(grid_msg['data'], np.int16).reshape(h, w) > 50).astype(np.uint8)
+    dist = cv2.distanceTransform(1 - occ, cv2.DIST_L2, 5) * res
+    return dist, res, info['origin']['position']['x'], info['origin']['position']['y']
+
+
+def scan_points(scan_msg, max_range=3.5):
+    """Scan points (x forward, y left) in base_footprint."""
+    r = np.array([v if v is not None else np.nan for v in scan_msg['ranges']], float)
+    a = scan_msg['angle_min'] + np.arange(len(r)) * scan_msg['angle_increment']
+    ok = np.isfinite(r) & (r > .12) & (r < max_range)
+    return np.column_stack((r[ok] * np.cos(a[ok]) + SCAN_FORWARD_M, r[ok] * np.sin(a[ok])))
+
+
+def fit_score(dmap, pts, pose):
+    """Mean distance (clipped) of the scan points, put at pose, to the map's walls."""
+    dist, res, ox, oy = dmap
+    x, y, yaw = pose
+    c, s_ = math.cos(yaw), math.sin(yaw)
+    gx = x + pts[:, 0] * c - pts[:, 1] * s_
+    gy = y + pts[:, 0] * s_ + pts[:, 1] * c
+    j, i = ((gx - ox) / res).astype(int), ((gy - oy) / res).astype(int)
+    h, w = dist.shape
+    v = (i >= 0) & (i < h) & (j >= 0) & (j < w)
+    d = np.full(len(pts), FIT_CLIP_M)
+    d[v] = np.minimum(dist[i[v], j[v]], FIT_CLIP_M)
+    return float(d.mean())
+
+
+def lidar_fit(dmap, pts, pose, reach_m=.5, reach_deg=10.):
+    """Pose near `pose` where the scan sits best on the map walls: (pose, score), coarse to fine."""
+    best = (fit_score(dmap, pts, pose), pose)
+    for step_m, step_deg, span_m, span_deg in ((.05, 2., reach_m, reach_deg), (.01, .5, .05, 2.)):
+        cx, cy, cyaw = best[1]
+        for dth in np.radians(np.arange(-span_deg, span_deg + 1e-6, step_deg)):
+            for dx in np.arange(-span_m, span_m + 1e-6, step_m):
+                for dy in np.arange(-span_m, span_m + 1e-6, step_m):
+                    cand = (cx + dx, cy + dy, cyaw + dth)
+                    sc = fit_score(dmap, pts, cand)
+                    if sc < best[0]:
+                        best = (sc, cand)
+    return best[1], best[0]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--host', default='192.168.0.187')
@@ -137,7 +190,9 @@ def main():
     for topic, typ, rate in [('/camera/image_raw/compressed', 'sensor_msgs/msg/CompressedImage', args.rate_ms),
                              ('/camera/camera_info', 'sensor_msgs/msg/CameraInfo', 2000),
                              ('/amcl_pose', 'geometry_msgs/msg/PoseWithCovarianceStamped', 0),
-                             ('/tf_static', 'tf2_msgs/msg/TFMessage', 0)]:
+                             ('/tf_static', 'tf2_msgs/msg/TFMessage', 0)] + (
+            [('/map', 'nav_msgs/msg/OccupancyGrid', 0), ('/scan', 'sensor_msgs/msg/LaserScan', 1000)]
+            if args.init else []):
         sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ, throttle_rate=rate))))
     read = sock.makefile('rb').read
     send = None
@@ -157,6 +212,7 @@ def main():
             return True
     assist = MarkerAssist(args.weight, send if args.correct else None)
     init_views, init_sent = [], False
+    dmap, scan, fit_done, fit_after = None, None, False, None
     Path(args.log).parent.mkdir(parents=True, exist_ok=True)
     log = open(args.log, 'a')
     K = D = None
@@ -176,6 +232,36 @@ def main():
         if topic == '/amcl_pose':
             p = m['pose']['pose']
             amcl = (p['position']['x'], p['position']['y'], yaw_of(p['orientation']))
+        elif topic == '/map':
+            dmap = map_distance(m)
+        elif topic == '/scan':
+            scan = m
+            if (args.init and not fit_done and amcl and dmap is not None
+                    and (fit_after is None or time.monotonic() >= fit_after)):
+                # The marker start (or an old AMCL pose) can be off if a marker was moved: fit the
+                # lidar to the map walls around AMCL and restart AMCL there when that is clearly better
+                # (2026-12-22: marker 29 moved, the start was 0.37 m off, 47% -> 77% of points on walls).
+                pts = scan_points(scan)
+                before = fit_score(dmap, pts, amcl)
+                fitted, after = lidar_fit(dmap, pts, amcl)
+                shift = math.hypot(fitted[0] - amcl[0], fitted[1] - amcl[1])
+                turn = abs(math.degrees(wrap(fitted[2] - amcl[2])))
+                fit_done = True
+                rec = dict(t=round(time.time(), 2), lidar_fit=[round(fitted[0], 3), round(fitted[1], 3),
+                                                              round(math.degrees(fitted[2]), 1)],
+                           amcl=[round(amcl[0], 3), round(amcl[1], 3), round(math.degrees(amcl[2]), 1)],
+                           score_before=round(before, 3), score_after=round(after, 3))
+                if after < .7 * before and (shift > .05 or turn > 2.):
+                    send(fitted, .05, math.radians(3.))
+                    rec['sent'] = True
+                    print('SENT lidar-fitted initialpose x=%.3f y=%.3f yaw=%.1f (moved %.2f m %.1f deg, '
+                          'wall gap %.3f -> %.3f m): check the marker file if a marker gave the start' % (
+                              fitted[0], fitted[1], math.degrees(fitted[2]), shift, turn, before, after), flush=True)
+                else:
+                    print('lidar fit agrees with AMCL (moved %.2f m %.1f deg, wall gap %.3f -> %.3f m)' % (
+                        shift, turn, before, after), flush=True)
+                log.write(json.dumps(rec) + '\n')
+                log.flush()
         elif topic == '/camera/camera_info':
             k = m.get('k') or []
             if len(k) == 9 and min(k[0], k[4]) > 0:
@@ -223,6 +309,7 @@ def main():
                         ayaw = math.atan2(sum(math.sin(v[2]) for v in init_views), sum(math.cos(v[2]) for v in init_views))
                         send((ax, ay, ayaw), .1, math.radians(5.))
                         init_sent = True
+                        fit_after = time.monotonic() + 3.     # let AMCL take the start first
                         rec.update(initialpose=[round(ax, 3), round(ay, 3), round(math.degrees(ayaw), 1)])
                         print('SENT initialpose from m%d: x=%.3f y=%.3f yaw=%.1f' % (
                             marker_id, ax, ay, math.degrees(ayaw)), flush=True)
