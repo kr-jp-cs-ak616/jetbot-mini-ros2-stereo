@@ -51,6 +51,10 @@ PEER_REFRESH_S = 3.         # its lidar points are re-applied this often (each c
 YIELD_LOOK_M = 1.           # our next this much of route ...
 YIELD_GAP_M = .5            # ... within this of the peer's remaining route (or body + margin): wait
 YIELD_BODY_MARGIN_M = .15   # added to both radii for 'too near the peer itself'
+PEER_ROUTE_PAD_M = .09      # the peer's disk grows by this on the route map: with the planner's robot
+                            # radius + 6 cm the centres stay ~0.5 m apart (was 0.405: 2026-12-22 16:20
+                            # passed 0.348 from a standing TurtleBot's centre and brushed it)
+PEER_GOAL_WAIT_S = 180.     # goal too near a standing peer: wait at most this long, then the goal times out
 PEER_STILL_S = 4.           # the peer has not moved (5 cm / 10 deg) this long: it stands; route round
 PEER_STILL_M = .05          # it at once instead of waiting YIELD_MAX_S (2026-12-21 16:46: waited and
 PEER_STILL_DEG = 10.        # detoured 3 times behind a TurtleBot standing on our route)
@@ -85,7 +89,12 @@ def route_conflict(route, peer_robots, peer_route, look_m=YIELD_LOOK_M, gap_m=YI
                 break
         prev = q
         for r in peer_robots:
-            if math.hypot(q[0] - r['x'], q[1] - r['y']) <= r.get('radius_m', .22) + own_radius_m + YIELD_BODY_MARGIN_M:
+            near = r.get('radius_m', .22) + own_radius_m + YIELD_BODY_MARGIN_M
+            d = math.hypot(q[0] - r['x'], q[1] - r['y'])
+            d0 = math.hypot(route[0][0] - r['x'], route[0][1] - r['y'])
+            # Already inside (pose error, it came to us): only steps that close in count, so
+            # we may still back off it.
+            if d <= near and (d0 > near or d < d0 - .01):
                 return round(along, 2)
         for p in peer_route:
             if math.hypot(q[0] - p[0], q[1] - p[1]) <= gap_m:
@@ -1005,6 +1014,19 @@ def nearest_wall_m(point, walls):
 
 
 TURN_VIEW_SETTLE_S = .15   # a pair taken this soon after a turn pulse ends is still smeared
+SMEAR_WINDOW_S = .15        # IMU: mean |yaw rate| over this long before a pair arrived ...
+SMEAR_DPS = 35.             # ... above this: smeared (2026-12-22 16:15:32 a pair from a turn the pulse
+                            # list missed put a blurred partition 1 m off as marks, kept 10 min)
+
+
+def gyro_smeared(gyro, t, window_s=SMEAR_WINDOW_S, limit_dps=SMEAR_DPS):
+    """Mean |yaw rate| (deg/s) over [t - window_s, t] from gyro [(time, |rate|)], and whether
+    it is over limit_dps. (None, False) without IMU samples there."""
+    rates = [r for tt, r in gyro if t - window_s <= tt <= t]
+    if not rates:
+        return None, False
+    mean = sum(rates) / len(rates)
+    return mean, mean > limit_dps
 
 
 def taken_while_turning(pulses, t, settle_s=TURN_VIEW_SETTLE_S):
@@ -1416,7 +1438,7 @@ class GoalPlanner:
         grid = np.zeros_like(self.walls)
         for r in robots:
             centre = self.cell(r['x'], r['y'])[::-1]
-            self.cv2.circle(grid, centre, int(round(r.get('radius_m', .22) / self.GRID_M)), 255, -1)
+            self.cv2.circle(grid, centre, int(round((r.get('radius_m', .22) + PEER_ROUTE_PAD_M) / self.GRID_M)), 255, -1)
         for x, y in points:
             if keep_clear is not None and math.hypot(x - keep_clear[0], y - keep_clear[1]) < self.PEER_KEEP_CLEAR_M:
                 continue
@@ -2672,12 +2694,14 @@ def main():
                 if s.get('yield_since') is not None:
                     record('yield_end', waited_s=round(monotonic() - s['yield_since'], 1))
                 s['yield_since'] = None
+                s['yield_no_way'] = False
             else:
                 if s.get('yield_since') is None:
                     s['yield_since'] = s['yield_last'] = monotonic()
                     record('yield_start', meet_m=meet, peer=[[r.get('x'), r.get('y')] for r in peer.get('robots', [])])
                 waited = monotonic() - s['yield_since']
-                if patrol['since'] is not None:      # waiting does not count against the goal's time
+                if patrol['since'] is not None and waited <= PEER_GOAL_WAIT_S:
+                    # waiting does not count against the goal's time (up to PEER_GOAL_WAIT_S)
                     patrol['since'] += monotonic() - s.get('yield_last', monotonic())
                 s['yield_last'] = monotonic()
                 detour = None
@@ -2689,10 +2713,16 @@ def main():
                                      keep_clear=axle[:2])
                     s['peer_applied'] = (monotonic(), peer.get('robots', []))
                     _, miss = planner.plan(axle[:2])
-                    if miss <= planner.REACHED_M:
+                    new_route = ((getattr(planner, 'last_route', None) or (([], 0.), None))[0][0])
+                    if miss <= planner.REACHED_M and route_conflict(new_route, peer.get('robots', []), []) is None:
                         detour = planner.advise(axle)
                         record('yield_detour', waited_s=round(waited, 1), peer_still_s=round(still, 1))
                         s['yield_since'] = None
+                    elif not s.get('yield_no_way'):
+                        # No way round that keeps clear of it (the goal is beside it): wait, do not
+                        # creep in (2026-12-22 16:20: 82 detours in 30 s, then touched it).
+                        s['yield_no_way'] = True
+                        record('yield_no_way', waited_s=round(waited, 1), peer_still_s=round(still, 1))
                 if detour is not None:
                     advice = detour
                 else:
@@ -2861,6 +2891,8 @@ def main():
         now = monotonic()
         last = contact.last_t
         kind = contact.feed(now, (a.x, a.y, a.z), (g.x, g.y, g.z))
+        if contact.rate is not None:
+            s.setdefault('gyro', collections.deque(maxlen=600)).append((now, abs(contact.rate)))
         if last is not None:
             hold.feed(min(max(now - last, 0.), .1), contact.rate)
         trail = s.setdefault('hold_trail', collections.deque())
@@ -3029,7 +3061,11 @@ def main():
                             hint_pose)
         pose_now = after_contact(pose_now, taken, s.get('contact_time'))
         stereo = image['stereo']
-        if taken_while_turning(s['pulses'], min(ml, mr)):
+        smear_dps, gyro_smear = gyro_smeared(s.get('gyro', ()), min(ml, mr))
+        s['smear_dps'] = None if smear_dps is None else round(smear_dps, 1)
+        if taken_while_turning(s['pulses'], min(ml, mr)) or gyro_smear:
+            if gyro_smear:
+                s['gyro_views'] = s.get('gyro_views', 0) + 1
             # Smeared by the turn: not judged (no points, walls or floor end). 2026-12-16 runs:
             # views taken mid-turn put partitions 1.5-2 m off on the route map 0.6-1 m ahead.
             s['turn_views'] = s.get('turn_views', 0) + 1
@@ -3052,7 +3088,8 @@ def main():
                         p_k = p
                         break
                 if (p_k is None or 'x_m' not in p_k or p_k.get('std_m', 1.) > MARK_MAX_STD_M
-                        or taken_while_turning(s['pulses'], t_k) or t_k <= tracker_last(tracker)):
+                        or taken_while_turning(s['pulses'], t_k) or gyro_smeared(s.get('gyro', ()), t_k)[1]
+                        or t_k <= tracker_last(tracker)):
                     continue
                 cp_k = centreline_pose((p_k['x_m'], p_k['y_m'], math.radians(p_k['yaw_deg'])))
                 tracker.update(t_k, cp_k, depth_off_walls(cp_k, list(r_k['stereo'].get('depth_xz') or []), s['walls']))
@@ -3171,7 +3208,7 @@ def main():
                     cv2.imwrite(str(path), to_color(raw))
             record(kind + '_frames', file=str(photo_dir / name),
                    source=result.get('source'), state=result['state'], stereo=result.get('stereo_state'),
-                   clearance_m=result.get('clearance_m'), pose=pose_now)
+                   clearance_m=result.get('clearance_m'), pose=pose_now, smear_dps=s.get('smear_dps'))
 
     def call_enable(value):
         if not enable.wait_for_service(timeout_sec=3):
@@ -3300,7 +3337,7 @@ def main():
                        wall=result.get('wall'), stereo=result.get('stereo_state'), map=result.get('map'),
                        clearance_m=result.get('clearance_m'), turn_hint=result.get('turn_hint'), goal=result.get('goal'), ms=result.get('ms'),
                        floating_blobs=result.get('floating_blobs'), path_forward_m=result.get('path_forward_m'),
-                       pose=s['pose'], pose_used=result.get('pose_used'),
+                       pose=s['pose'], pose_used=result.get('pose_used'), smear_dps=s.get('smear_dps'),
                        battery_v=(policy.status or {}).get('battery_voltage'))
             s['decision'] = (command, reason)
             now = monotonic()
@@ -3333,7 +3370,7 @@ def main():
         except Exception as error:     # context already shut down by a signal
             reason += ' (stop: %s)' % error
         ms = s['check_ms']
-        record('stop', reason=reason, counts=policy.counts, turn_views_skipped=s.get('turn_views', 0),
+        record('stop', reason=reason, counts=policy.counts, turn_views_skipped=s.get('turn_views', 0), gyro_views_skipped=s.get('gyro_views', 0),
                skipped_views_tracked=s.get('skipped_tracked', 0),
                check_ms_median=round(float(np.median(ms))) if ms else None)
         log.close()

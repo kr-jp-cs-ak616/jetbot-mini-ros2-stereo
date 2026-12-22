@@ -1525,3 +1525,20 @@ def test_far_specks_are_dropped_near_ones_and_groups_kept():
     cells = [(.0, .8), (.2, .3),                             # far speck, near speck
              (-.2, .9), (-.16, .9), (-.12, .9), (-.12, .94)] # a foot
     assert m.drop_specks(cells) == sorted([(.2, .3), (-.2, .9), (-.16, .9), (-.12, .9), (-.12, .94)])
+
+
+def test_route_conflict_lets_us_back_off_a_peer_we_are_already_near():
+    tb = [dict(x=0., y=0., radius_m=.22)]
+    # Outside its zone, a route into it meets it.
+    assert m.route_conflict([(1., 0.), (.6, 0.), (.4, 0.)], tb, []) is not None
+    # Inside the zone (0.4 m), moving away is free; closing in is not.
+    assert m.route_conflict([(.4, 0.), (.5, 0.), (.7, 0.)], tb, []) is None
+    assert m.route_conflict([(.4, 0.), (.35, 0.)], tb, []) is not None
+
+
+def test_gyro_smeared_uses_mean_rate_before_the_pair():
+    gyro = [(9.8, 5.), (9.9, 80.), (9.95, 90.), (10., 70.)]
+    mean, smeared = m.gyro_smeared(gyro, 10.)
+    assert smeared and 70 < mean < 90
+    assert m.gyro_smeared([(9.9, 10.), (10., 20.)], 10.)[1] is False
+    assert m.gyro_smeared([], 10.) == (None, False)
