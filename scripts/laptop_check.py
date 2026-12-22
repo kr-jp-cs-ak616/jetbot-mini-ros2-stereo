@@ -109,6 +109,8 @@ def main():
     parser.add_argument('--wall-scale', type=float, default=1.)
     parser.add_argument('--no-floor-end', action='store_true')
     parser.add_argument('--no-depth-topics', action='store_true', help='only /laptop/check')
+    parser.add_argument('--workers', type=int, default=3,
+                        help='pairs checked at once, each in its own process (same result per pair)')
     parser.add_argument('--show', action='store_true',
                         help='window with what each check saw (also /laptop/check_view/compressed)')
     args = parser.parse_args()
@@ -156,10 +158,43 @@ def main():
     rclpy.try_shutdown()
 
 
+# ---- checks in worker processes: the same image_checks per pair, two pairs at a time (2026-12-22) ----
+_W = {}
+
+
+def _worker_init(infos, args):
+    import cv2
+    _W.update(cv2=cv2, args=args, infos=infos, rect=na.Rectifier(cv2, infos, infos['left']['size']),
+              geometry=so.stereo_geometry(infos['left']['p'], infos['right']['p'], np.eye(3).ravel()))
+    _W['checker'] = so.StereoObstacle(_W['geometry'], args.camera_height, args.camera_pitch)
+
+
+def _worker_check(left_jpg, right_jpg, tl, tr, want_view, rate):
+    """One pair: (message, ms, image, disparity, depth colour jpeg or None, view jpeg or None)."""
+    cv2, args = _W['cv2'], _W['args']
+    t0 = monotonic()
+    color = _W['rect']('left', cv2.imdecode(np.frombuffer(left_jpg, np.uint8), cv2.IMREAD_COLOR))
+    gray_r = _W['rect']('right', cv2.imdecode(np.frombuffer(right_jpg, np.uint8), cv2.IMREAD_GRAYSCALE))
+    image, disparity = na.image_checks(cv2, _W['checker'], _W['geometry'], _W['infos']['left'], color, gray_r, args)
+    message = na.offload_message(image, tl, tr, args)
+    ms = (monotonic() - t0) * 1000
+    depth_jpg = None if args.no_depth_topics else na.depth_color_jpeg(cv2, disparity, _W['geometry'])
+    view_jpg = None
+    if want_view:
+        raw = raw_disparity(cv2, _W['checker'], cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_r)
+        view = check_view(cv2, color, disparity, image, _W['geometry'], args, rate, raw)
+        view_jpg = cv2.imencode('.jpg', view, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
+    return message, ms, image, disparity, depth_jpg, view_jpg
+
+
 def loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, CameraInfo, CompressedImage, Image,
          LaserScan, String):
+    import concurrent.futures
+    import multiprocessing
+    pool, running = None, {}            # future -> (left stamp, left msg, monotonic of the older frame)
+    newest_sent = -1.
     while rclpy.ok():
-        rclpy.spin_once(node, timeout_sec=.02)
+        rclpy.spin_once(node, timeout_sec=.005 if running else .02)
         for _ in range(10):                       # take in what queued during the last check
             rclpy.spin_once(node, timeout_sec=0.)
         now = monotonic()
@@ -173,47 +208,64 @@ def loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, Camer
                 log.info('no stereo pairs (nano cameras on? ROS_DOMAIN_ID=16, ROS_STATIC_PEERS?)')
         if {'left', 'right'} - set(s['infos']):
             continue
+        if pool is None:
+            s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
+            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
+            pool = concurrent.futures.ProcessPoolExecutor(
+                args.workers, mp_context=multiprocessing.get_context('spawn'),
+                initializer=_worker_init, initargs=(s['infos'], args))
+        for fut in [f for f in running if f.done()]:
+            tl, left, older = running.pop(fut)
+            try:
+                message, ms, image, disparity, depth_jpg, view_jpg = fut.result()
+            except Exception as error:   # an odd frame: skip it
+                log.warn('check: %r' % error)
+                continue
+            if tl <= newest_sent:        # a newer pair already went out: the nano keeps the newest
+                continue
+            newest_sent = tl
+            check_pub.publish(String(data=message))
+            s['done'].append((ms, (monotonic() - older) * 1000))
+            try:
+                publish_extras(args, s, cv2, image, disparity, depth_jpg, view_jpg, left, depth_pubs, color_pub,
+                               CompressedImage, Image, CameraInfo, LaserScan)
+            except Exception as error:
+                log.warn('view: %r' % error)
+        if len(running) >= args.workers:
+            continue
         pair = newest_pair(s['frames'], s['last'])
         if pair is None:
             continue
         (tl, ml, left), (tr, mr, right) = pair
         s['last'] = tl
-        if s['rect'] is None:
-            s['rect'] = na.Rectifier(cv2, s['infos'], s['infos']['left']['size'])
-            s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
-            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
-        t0 = monotonic()
+        want_view = args.show and monotonic() - s['view_time'] >= VIEW_EVERY_S
+        if want_view:
+            s['view_time'] = monotonic()
+        fut = pool.submit(_worker_check, bytes(left.data), bytes(right.data), tl, tr, want_view, s['rate'])
+        running[fut] = (tl, left, min(ml, mr))
+
+
+def publish_extras(args, s, cv2, image, disparity, depth_jpg, view_jpg, left, depth_pubs, color_pub,
+                   CompressedImage, Image, CameraInfo, LaserScan):
+    if not args.no_depth_topics:
+        for pub, msg in zip(depth_pubs, na.depth_messages(disparity, s['geometry'],
+                                                          image['stereo'].get('depth_xz'), left.header.stamp,
+                                                          Image, CameraInfo, LaserScan)):
+            pub.publish(msg)
+        jpg = CompressedImage()
+        jpg.header.stamp, jpg.header.frame_id, jpg.format = left.header.stamp, 'stereo_left', 'jpeg'
+        jpg.data = depth_jpg
+        color_pub.publish(jpg)
+    if view_jpg is not None:
+        msg = CompressedImage()
+        msg.header.stamp, msg.header.frame_id, msg.format = left.header.stamp, 'stereo_left', 'jpeg'
+        msg.data = view_jpg
+        s['view_pub'].publish(msg)
         try:
-            color = s['rect']('left', cv2.imdecode(np.frombuffer(left.data, np.uint8), cv2.IMREAD_COLOR))
-            gray_r = s['rect']('right', cv2.imdecode(np.frombuffer(right.data, np.uint8), cv2.IMREAD_GRAYSCALE))
-            image, disparity = na.image_checks(cv2, s['checker'], s['geometry'], s['infos']['left'],
-                                               color, gray_r, args)
-            check_pub.publish(String(data=na.offload_message(image, tl, tr, args)))
-            s['done'].append(((monotonic() - t0) * 1000, (monotonic() - min(ml, mr)) * 1000))
-            if not args.no_depth_topics:
-                for pub, msg in zip(depth_pubs, na.depth_messages(disparity, s['geometry'],
-                                                                  image['stereo'].get('depth_xz'), left.header.stamp,
-                                                                  Image, CameraInfo, LaserScan)):
-                    pub.publish(msg)
-                jpg = CompressedImage()
-                jpg.header.stamp, jpg.header.frame_id, jpg.format = left.header.stamp, 'stereo_left', 'jpeg'
-                jpg.data = na.depth_color_jpeg(cv2, disparity, s['geometry'])
-                color_pub.publish(jpg)
-            if args.show and monotonic() - s['view_time'] >= VIEW_EVERY_S:
-                s['view_time'] = monotonic()
-                raw = raw_disparity(cv2, s['checker'], cv2.cvtColor(color, cv2.COLOR_BGR2GRAY), gray_r)
-                view = check_view(cv2, color, disparity, image, s['geometry'], args, s['rate'], raw)
-                msg = CompressedImage()
-                msg.header.stamp, msg.header.frame_id, msg.format = left.header.stamp, 'stereo_left', 'jpeg'
-                msg.data = cv2.imencode('.jpg', view, [cv2.IMWRITE_JPEG_QUALITY, 75])[1].tobytes()
-                s['view_pub'].publish(msg)
-                try:
-                    cv2.imshow('laptop check (nano stereo)', view)
-                    cv2.waitKey(1)
-                except cv2.error:            # no display: the topic only
-                    pass
-        except Exception as error:   # an odd frame: skip it
-            log.warn('check: %r' % error)
+            cv2.imshow('laptop check (nano stereo)', cv2.imdecode(np.frombuffer(view_jpg, np.uint8), cv2.IMREAD_COLOR))
+            cv2.waitKey(1)
+        except cv2.error:            # no display: the topic only
+            pass
 
 
 if __name__ == '__main__':

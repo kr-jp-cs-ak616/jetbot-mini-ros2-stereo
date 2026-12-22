@@ -1703,7 +1703,7 @@ def drop_specks(cells, min_cells=SPECK_MIN_CELLS, link_m=SPECK_LINK_M, near_m=SP
 
 def marker_board_mask(cv2, color, shape, margin=MARKER_BOARD_MARGIN):
     """Boolean mask (of `shape`, the disparity image) over the ArUco boards in view, or None."""
-    _, quads = bw.fill_markers(color, margin=margin)
+    quads = bw.marker_quads(color, margin=margin)     # no fill needed here, only where the boards are
     if not quads:
         return None
     k = shape[1] / color.shape[1]

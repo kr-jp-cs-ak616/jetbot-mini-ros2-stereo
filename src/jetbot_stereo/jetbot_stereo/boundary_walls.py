@@ -26,17 +26,32 @@ def _fill_rows(image, mask):
     Partition edges are close to horizontal in the image, so a horizontal fill
     carries the panel top and floor boundary straight through the hole
     (diffusion inpainting smears a large hole into an X instead).
+
+    Same arithmetic as np.interp per row and channel (slope * (x - left) + f[left],
+    edge values past the ends), done for all rows at once (2026-12-22: 40 -> few ms).
     """
     out = image.astype(np.float32)
     h, w = mask.shape
-    for y in np.nonzero(mask.any(axis=1))[0]:
-        row = mask[y]
-        x = np.nonzero(row)[0]
-        good = np.nonzero(~row)[0]
-        if not len(good):
-            continue
-        for c in range(out.shape[2]):
-            out[y, x, c] = np.interp(x, good, out[y, good, c])
+    rows = np.nonzero(mask.any(axis=1) & ~mask.all(axis=1))[0]
+    if not len(rows):
+        return np.clip(out + .5, 0, 255).astype(image.dtype)
+    m = mask[rows]
+    cols = np.arange(w)
+    left = np.maximum.accumulate(np.where(m, -1, cols), axis=1)            # last good column <= x
+    right = np.minimum.accumulate(np.where(m, w, cols)[:, ::-1], axis=1)[:, ::-1]   # first good >= x
+    ri, xi = np.nonzero(m)
+    lo, hi = left[ri, xi], right[ri, xi]
+    y = rows[ri]
+    f = out.astype(np.float64)
+    both = (lo >= 0) & (hi < w)
+    res = np.empty((len(xi), out.shape[2]), np.float64)
+    res[lo < 0] = f[y[lo < 0], hi[lo < 0]]
+    res[hi >= w] = f[y[hi >= w], lo[hi >= w]]
+    yb, lb, hb, xb = y[both], lo[both], hi[both], xi[both]
+    fl, fh = f[yb, lb], f[yb, hb]
+    slope = (fh - fl) / (hb - lb).astype(np.float64)[:, None]
+    res[both] = slope * (xb - lb).astype(np.float64)[:, None] + fl
+    out[y, xi] = res
     return np.clip(out + .5, 0, 255).astype(image.dtype)
 
 
@@ -47,9 +62,23 @@ def fill_markers(image, margin=.35):
     the floor boundary breaks into two short pieces and the panel is not accepted.
     Filling the marker area lets the edge run through. Returns (image, quads).
     """
-    global _MARKER_DETECTOR
-    if not hasattr(cv2, 'aruco'):
+    quads = marker_quads(image, margin)
+    if not quads:
         return image, []
+    mask = np.zeros(image.shape[:2], np.uint8)
+    for grown in quads:
+        cv2.fillConvexPoly(mask, np.round(grown).astype(np.int32), 255)
+    return _fill_rows(image, mask > 0), quads
+
+
+_LAST_MARKERS = [None, None]     # (image fingerprint, corners): one image is searched once per check
+
+
+def _marker_corners(image):
+    global _MARKER_DETECTOR
+    key = (image.shape, image.__array_interface__['data'][0], hash(image.tobytes()))
+    if _LAST_MARKERS[0] == key:
+        return _LAST_MARKERS[1]
     if _MARKER_DETECTOR is None:
         dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
         if hasattr(cv2.aruco, 'ArucoDetector'):
@@ -58,17 +87,20 @@ def fill_markers(image, margin=.35):
             parameters = cv2.aruco.DetectorParameters_create()
             _MARKER_DETECTOR = lambda gray: cv2.aruco.detectMarkers(gray, dictionary, parameters=parameters)
     corners, ids, _ = _MARKER_DETECTOR(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
-    if ids is None or not len(ids):
-        return image, []
-    mask = np.zeros(image.shape[:2], np.uint8)
+    corners = [] if ids is None or not len(ids) else [c.reshape(4, 2) for c in corners]
+    _LAST_MARKERS[:] = [key, corners]
+    return corners
+
+
+def marker_quads(image, margin=.35):
+    """The ArUco markers in view grown by `margin` (their white border), as 4x2 arrays."""
+    if not hasattr(cv2, 'aruco'):
+        return []
     quads = []
-    for quad in corners:
-        quad = quad.reshape(4, 2)
+    for quad in _marker_corners(image):
         centre = quad.mean(axis=0)
-        grown = centre + (quad - centre) * (1 + margin)       # include the printed white border
-        quads.append(grown)
-        cv2.fillConvexPoly(mask, np.round(grown).astype(np.int32), 255)
-    return _fill_rows(image, mask > 0), quads
+        quads.append(centre + (quad - centre) * (1 + margin))       # include the printed white border
+    return quads
 
 
 COLORED_FLOOR_SATURATION=40   # plain grey floor measured ~13; red/blue tape 54-73
