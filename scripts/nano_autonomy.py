@@ -133,9 +133,11 @@ SEARCH_LOOK_S = 1.2         # still this long before the next search/look turn: 
                             # needs 1 s of steady view for a fix. 2026-12-16 02:48 run: with 0.2 s
                             # settles marker 30 was in view on 6 turns and rejected 'moving' each time
 SEARCH_MAX_TURNS = 30       # search turns (pose lost) before the goal is given up: ~2.5 turns
-SWIPE_DEG = 8.              # forward pulse yawed this far despite the heading hold: brushed
+SWIPE_DEG = 10.             # forward pulse yawed this far despite the heading hold: brushed
                             # something with a front corner (06:57:31, 11.5 deg, no bump; normal
-                            # pulses peak at 5.4 deg)
+                            # pulses peak at 5.4 deg). Was 8: 2026-12-22 four swipes at 8.4-8.9 deg
+                            # on open floor (16:43:53 marked a block either side of the nano; the
+                            # 99th percentile of 291 forward pulses that day was 8.4 deg)
 SWIPE_FAST_DEG = 5.         # ... and this much of it within SWIPE_WINDOW_S: a brush is a kick, a slow
 SWIPE_WINDOW_S = .6         # drift past 8 deg over a 6 s pulse is not (2026-12-17 05:29:17, open floor)
 SIDE_MIN_LATERAL_M = .09    # outside the robot corridor
