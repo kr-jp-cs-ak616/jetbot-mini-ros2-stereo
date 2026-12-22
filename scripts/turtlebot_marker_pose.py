@@ -276,6 +276,11 @@ def main():
                         shift, turn, before, after), flush=True)
                 log.write(json.dumps(rec) + '\n')
                 log.flush()
+                if not args.show and not args.correct:
+                    # Start done: stop pulling the camera and scan over Wi-Fi (~200 KB/s that the nano needs)
+                    for t in ('/camera/image_raw/compressed', '/scan', '/map'):
+                        sock.sendall(ws_client_frame(json.dumps(dict(op='unsubscribe', topic=t))))
+                    print('start done: camera and scan unsubscribed (Ctrl+C stops the TurtleBot launch too)', flush=True)
         elif topic == '/camera/camera_info':
             k = m.get('k') or []
             if len(k) == 9 and min(k[0], k[4]) > 0:
