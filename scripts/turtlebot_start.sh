@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # TurtleBot launch + marker start in one command (asks the TurtleBot password once).
 #   ./scripts/turtlebot_start.sh            Ctrl+C stops both
-set -u
+
 HOST=${TURTLEBOT_HOST:-test@192.168.0.187}
 CTL=/tmp/tb-ctl
 here=$(cd "$(dirname "$0")/.." && pwd)
