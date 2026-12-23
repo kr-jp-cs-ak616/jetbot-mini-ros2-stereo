@@ -267,6 +267,7 @@ PEER_ROUTE_DONE_M = .3   # ... and when the peer is this near its end
 DODGE_MARGIN_M = .12     # the nano stands idle on the peer's route: move this far clear of its body
 DODGE_RADII_M = (.3, .45, .6, .8, 1.)   # spots tried around the nano, nearest first,
 DODGE_STEP_DEG = 30      # ... every this many degrees
+DODGE_VIEW_M, DODGE_VIEW_DEG = 1.5, 40.   # not in front of the peer at its goal (its camera view)
 DODGE_AGAIN_S = 15.      # after a dodge drive, not again this soon
 DODGE_POSE_STD_M = .15   # only on a pose this good (a marker fix not long ago)
 
@@ -294,11 +295,13 @@ def remaining_route(route, pose):
     return [[round(x, 3), round(y, 3)] for x, y in out]
 
 
-def dodge_spot(planner, nano_xy, route, peer_xy, clear_m=PEER_RADIUS_M + NANO_RADIUS_M + DODGE_MARGIN_M):
+def dodge_spot(planner, nano_xy, route, peer_xy, clear_m=PEER_RADIUS_M + NANO_RADIUS_M + DODGE_MARGIN_M,
+               end_yaw=None):
     """Where the idle nano should go so the peer's remaining route (map x, y list, from the
     peer on) passes clear of it: None when it already does or no spot is free. Spots around
     the nano, nearest first, off the map's walls, reached straight, clear of the route, the
-    peer and the route's end (where the peer will stand)."""
+    peer and the route's end (where the peer will stand), and with end_yaw (its arrival
+    heading) not in front of it there: that is the marker it came to photograph."""
     if not route or min(math.hypot(q[0] - nano_xy[0], q[1] - nano_xy[1]) for q in route) >= clear_m:
         return None
     end = route[-1]
@@ -312,6 +315,10 @@ def dodge_spot(planner, nano_xy, route, peer_xy, clear_m=PEER_RADIUS_M + NANO_RA
                 continue
             if math.hypot(peer_xy[0] - x, peer_xy[1] - y) < clear_m or math.hypot(end[0] - x, end[1] - y) < clear_m + .1:
                 continue
+            if end_yaw is not None and math.hypot(x - end[0], y - end[1]) < DODGE_VIEW_M:
+                off = math.atan2(y - end[1], x - end[0]) - end_yaw
+                if abs(math.degrees(math.atan2(math.sin(off), math.cos(off)))) < DODGE_VIEW_DEG:
+                    continue
             return (round(x, 3), round(y, 3))
     return None
 
@@ -521,7 +528,7 @@ def main():
 
     # -- peer robot: read its map pose and lidar (map frame), send ours
     peer_pub = node.create_publisher(String, '/nano/peer_json', 10)
-    peer = dict(pose=None, pose_t=None, pts=[], sock=None, route=[], route_t=None)
+    peer = dict(pose=None, pose_t=None, pts=[], sock=None, route=[], route_t=None, goal=None)
 
     def peer_loop(host, port):
         while True:
@@ -530,6 +537,7 @@ def main():
                 for topic, typ in (('/inspection/map_pose', 'geometry_msgs/msg/PoseStamped'),
                                    ('/inspection/scan_map', 'std_msgs/msg/String'),
                                    ('/plan', 'nav_msgs/msg/Path'),
+                                   ('/inspection/goal', 'std_msgs/msg/String'),
                                    ('/inspection/goal_status', 'std_msgs/msg/String')):
                     sock.sendall(ws_client_frame(json.dumps(dict(op='subscribe', topic=topic, type=typ))))
                 sock.sendall(ws_client_frame(json.dumps(dict(op='advertise', topic='/inspection/peer_obstacles',
@@ -562,10 +570,19 @@ def main():
                         peer['route'] = [tf.to_nano(q['pose']['position']['x'], q['pose']['position']['y'])[:2]
                                          for q in m['msg'].get('poses', [])]
                         peer['route_t'] = time.monotonic()
+                    elif m['topic'] == '/inspection/goal':
+                        try:
+                            g = json.loads(m['msg']['data'])
+                            yaw = g.get('yaw')
+                            yaw = float(yaw) if yaw is not None and math.isfinite(float(yaw)) else None
+                            gx, gy, gyaw = tf.to_nano(float(g['x']), float(g['y']), yaw or 0.)
+                            peer['goal'], peer['goal_yaw'] = (gx, gy), (None if yaw is None else gyaw)
+                        except (ValueError, KeyError, TypeError):
+                            pass
                     elif m['topic'] == '/inspection/goal_status':
                         st = json.loads(m['msg']['data']).get('state', '')
                         if st in ('SUCCEEDED', 'FAILED', 'CANCELED', 'CANCELLED', 'ABORTED', 'REJECTED'):
-                            peer['route'] = []
+                            peer['route'], peer['goal'] = [], None
             except Exception as error:
                 peer['sock'] = None
                 node.get_logger().warning('peer %s:%d: %s (retry in 5 s)' % (host, port, error))
@@ -599,11 +616,21 @@ def main():
             except OSError:
                 pass
 
-    dodge = dict(planner=None, until=-1e9)
+    dodge = dict(planner=None, until=-1e9, paused=False)   # paused: the web's stop, until its next goal
 
     def maybe_dodge(p, now):
         """The TurtleBot's route runs over the idle nano: drive it to a spot clear of the route."""
-        if a.no_dodge or not a.execute or not peer['route'] or now < dodge['until']:
+        if a.no_dodge or not a.execute or dodge['paused'] or now < dodge['until']:
+            return
+        route = remaining_route(list(peer['route']), peer['pose'])
+        pg = peer.get('goal')
+        if pg is not None and math.hypot(pg[0] - peer['pose'][0], pg[1] - peer['pose'][1]) <= PEER_ROUTE_DONE_M:
+            pg = peer['goal'] = None         # it is there
+        if pg is not None and not route:
+            # Nav2 does not plan into the nano standing on its goal (the nano is on its costmap):
+            # the goal itself is what has to be cleared.
+            route = [pg]
+        if not route:
             return
         if p.get('x_m') is None or p.get('std_m', 1.) > DODGE_POSE_STD_M or now - (s['pose_t'] or -1e9) > 2.:
             return
@@ -613,8 +640,8 @@ def main():
         if dodge['planner'] is None:
             dodge['planner'] = na.GoalPlanner(na.load_room(Path(a.room)), point=(0., 0.))
         ax, ay, _ = na.axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
-        route = remaining_route(list(peer['route']), peer['pose'])
-        spot = dodge_spot(dodge['planner'], (ax, ay), route, peer['pose'][:2])
+        spot = dodge_spot(dodge['planner'], (ax, ay), route, peer['pose'][:2],
+                          end_yaw=peer.get('goal_yaw') if peer.get('goal') is not None else None)
         if spot is None:
             return
         dodge['until'] = now + 1e9               # until the drive ends
@@ -716,6 +743,7 @@ def main():
         except (ValueError, KeyError, TypeError):
             node.get_logger().warning('bad goal: %r' % msg.data)
             return
+        dodge['paused'] = False
         with lock:
             busy = s['goal'] is not None
         if busy:
@@ -728,6 +756,7 @@ def main():
             gid = json.loads(msg.data).get('goalId')
         except (ValueError, AttributeError):
             gid = msg.data
+        dodge['paused'] = True            # stopped from the web: no stepping aside until the next goal
         with lock:
             g = s['goal']
             if g is None or gid not in ('*', g['id']):

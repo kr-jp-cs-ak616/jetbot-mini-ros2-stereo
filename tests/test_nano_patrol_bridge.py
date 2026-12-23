@@ -102,3 +102,14 @@ def test_dodge_spot_steps_off_the_peer_route_and_not_toward_its_end():
     g2 = na.GoalPlanner(wall, point=(0., 0.))
     spot2 = b.dodge_spot(g2, (0., .05), route, (-1.5, 0.))
     assert spot2 is not None and spot2[1] < 0
+
+
+def test_dodge_spot_clears_the_peer_goal_but_not_into_its_view():
+    import nano_autonomy as na
+    box = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = na.GoalPlanner(box, point=(0., 0.))
+    goal = (0., 0.)                                           # the nano stands on the peer's goal
+    spot = b.dodge_spot(g, goal, [goal], (-1.5, 0.), end_yaw=0.)   # it will face +x there
+    assert spot is not None
+    assert math.hypot(*spot) >= b.PEER_RADIUS_M + b.NANO_RADIUS_M + b.DODGE_MARGIN_M + .1
+    assert abs(math.degrees(math.atan2(spot[1], spot[0]))) >= b.DODGE_VIEW_DEG
