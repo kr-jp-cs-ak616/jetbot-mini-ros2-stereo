@@ -871,8 +871,26 @@ MOVING_HALF_FOV_DEG = 30.   # half the camera's horizontal view
 MOVING_KEEP_S = .8          # a moving object not seen again for this long is gone
 MOVING_PREDICT_S = 1.       # where it will be: now and this far ahead, for the wait
 MOVING_RADIUS_PAD_M = .08   # added to its measured half-size
+MOVING_MAX_RAW_STD_M = .15  # moving is judged only on a localizer pose this good (its std counts
+                            # turns too; 2026-12-23 15:22:25 a box at std 0.19 'moved' 0.2 m/s
+                            # and its marks were cleared, then hit)
 MOVING_WAIT_MAX_S = 10.     # waited this long: it does not leave, treat it as standing (mark, route round)
 
+# Something was marked near ahead (kept even after its mark was cleared) and the camera gives no
+# range now: short steps, no extension. 2026-12-23 15:23: a box's marks were cleared as 'moving',
+# stereo said 'unknown' at 0.2 m, the map said 2.3 m clear: one 8 s pulse into the box.
+CAUTION_RANGE_M = 1.        # a mark this near the axle ...
+CAUTION_HALF_DEG = 40.      # ... within this of the heading ...
+CAUTION_KEEP_S = 120.       # ... made this recently
+CAUTION_STEP_M = .12        # ... allows forward steps of at most this
+# A view filled by one flat surface while driving forward: pressed against it (no floor, no
+# edge in sight). 2026-12-23 15:22:36 / 15:23:09 box face: 8x6 block-mean range 21-58; the
+# 519 pairs kept today otherwise >= 80, except a trouser leg in front (60).
+FACE_GRID = (8, 6)
+FACE_RANGE = 66.            # max - min of the grid's block means (0-255) below this: a face
+FACE_VIEWS = 2              # ... in this many left views running ...
+FACE_GAP_S = .15            # ... at least this far apart ...
+FACE_AFTER_S = .3           # ... from this far into a forward pulse
 
 def cluster_points(points, link_m=MOVING_LINK_M):
     """Groups of (x, y) points (lists of indices), linked when nearer than link_m."""
@@ -904,7 +922,8 @@ class MovingTracker:
         self.next_id = 0
         self.frozen = set()     # waited out (MOVING_WAIT_MAX_S): from now on standing
 
-    def update(self, t, pose, points):
+    def update(self, t, pose, points, since=-math.inf):
+        """since: views before this (the end of the last turn) are not compared with this one."""
         x, y, yaw = pose
         c, s_ = math.cos(yaw), math.sin(yaw)
         world = [(x + f * c + r * s_, y + f * s_ - r * c) for r, f in points]
@@ -938,7 +957,10 @@ class MovingTracker:
                 self.tracks.append(best)
             used.add(id(best))
             best['hist'].append((t, o['x'], o['y'], o['n']))
-            best['hist'] = [h for h in best['hist'] if t - h[0] <= MOVING_WINDOW_S]
+            kept = [h for h in best['hist'] if t - h[0] <= MOVING_WINDOW_S and h[0] >= since]
+            if len(kept) < len(best['hist']) and any(h[0] < since for h in best['hist']):
+                best['confirm'] = 0         # seen before the turn: a fresh start
+            best['hist'] = kept
             best['size'], best['idx'], best['seen'], best['edge'] = o['size'], o['idx'], t, o['edge']
             t0, x0, y0, _ = best['hist'][0]
             span = t - t0
@@ -982,6 +1004,37 @@ class MovingTracker:
             out.append(dict(x=x, y=y, radius_m=r))
             out.append(dict(x=x + vx * ahead_s, y=y + vy * ahead_s, radius_m=r))
         return out
+
+
+def last_turn_end(pulses, t, settle_s=None):
+    """End (+ settle_s) of the last left/right pulse that started before t, or -inf."""
+    settle_s = TURN_VIEW_SETTLE_S if settle_s is None else settle_s
+    for start, kind, seconds in reversed(pulses):
+        if start <= t and kind in ('left', 'right'):
+            return start + seconds + settle_s
+    return -math.inf
+
+
+def caution_ahead(axle, marks, now, range_m=CAUTION_RANGE_M, half_deg=CAUTION_HALF_DEG,
+                  keep_s=CAUTION_KEEP_S):
+    """A mark (t, x, y) made within keep_s lies within range_m of the axle (x, y, yaw) and
+    half_deg of its heading."""
+    x, y, yaw = axle
+    for t, mx, my in marks:
+        if now - t > keep_s:
+            continue
+        d = math.hypot(mx - x, my - y)
+        a = math.atan2(my - y, mx - x) - yaw
+        if d <= range_m and abs(math.degrees(math.atan2(math.sin(a), math.cos(a)))) <= half_deg:
+            return True
+    return False
+
+
+def face_spread(gray, grid=FACE_GRID):
+    """max - min of the block means of a grey image on a grid (cols, rows)."""
+    import cv2
+    small = cv2.resize(gray, grid, interpolation=cv2.INTER_AREA).astype(float)
+    return float(small.max() - small.min())
 
 
 def tracker_last(tracker):
@@ -2311,6 +2364,8 @@ class Policy:
                     seconds = forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
                                               self.max_forward_pulse, self.forward_speed)
                 seconds = min(seconds, goal[1] / self.forward_speed)
+                if self.check.get('caution'):
+                    seconds = min(seconds, CAUTION_STEP_M / self.forward_speed)
                 # The map route corridor (robot circle + pose std) bounds the step too: in the
                 # 07:33 m22 run 'clear' steps of 0.45 m with 0.07 m route room ended too close.
                 room = (self.check.get('map') or {}).get('path_clearance_m')
@@ -2324,8 +2379,11 @@ class Policy:
         if state == 'clear' and goal is None:
             self.turns = 0
             self.counts['forward'] += 1
-            return self._pulse('forward', forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
-                                                          self.max_forward_pulse, self.forward_speed), now, 'clear')
+            seconds = forward_pulse_s(self.check.get('clearance_m'), self.forward_pulse,
+                                      self.max_forward_pulse, self.forward_speed)
+            if self.check.get('caution'):
+                seconds = min(seconds, CAUTION_STEP_M / self.forward_speed)
+            return self._pulse('forward', max(.1, seconds), now, 'clear')
         self.counts['blocked' if state == 'blocked' else 'unknown'] += 1
         if self.turns >= self.max_turns:
             return self._stuck('no_clear_way', now)
@@ -2339,7 +2397,7 @@ class Policy:
         """Seconds more of forward motion a view taken during the pulse allows, or None."""
         c, age = self.check, now - self.check_time
         goal = c.get('goal')
-        if c['state'] != 'clear' or age > self.continuous_max_age:
+        if c['state'] != 'clear' or age > self.continuous_max_age or c.get('caution'):
             return None
         if goal is not None and goal[0] != 'forward':
             return None                       # a turn is due: finish the pulse, stop, look, turn
@@ -2590,6 +2648,13 @@ def main():
         return not next_goal(pose, 'skipped_' + reason)
     policy.on_stuck = skip_goal
 
+    def remember_marks(xy):
+        """Where things were marked, kept CAUTION_KEEP_S even if the marks are cleared."""
+        marks = s.setdefault('recent_marks', collections.deque(maxlen=400))
+        now = monotonic()
+        for x, y in xy:
+            marks.append((now, float(x), float(y)))
+
     def goal_advice(pose_report, pose_age, state, camera_blocked=None, obstacle_xz=None):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
         if patrol.get('over'):
@@ -2720,6 +2785,8 @@ def main():
             planner.block_ahead(axle_pose(hit[:3]), distance_m=ROBOT_RADIUS_M + .06,
                                 width_m=.26 if not side else .16, right_m=.1 * side)
             record('avoid_contact_marked', pose=[round(v, 3) for v in hit])
+            hx, hy, hyaw = axle_pose(hit[:3])
+            remember_marks([(hx + (ROBOT_RADIUS_M + .06) * math.cos(hyaw), hy + (ROBOT_RADIUS_M + .06) * math.sin(hyaw))])
             advice = planner.advise(axle)
         else:
             advice = planner.advise(axle)
@@ -2749,10 +2816,12 @@ def main():
                     record('avoid_dropped', cells=new, why='depth')
                 else:
                     cx, cy, cyaw = centreline_pose(pose)
+                    map_xy = [[round(cx + f * math.cos(cyaw) + r * math.sin(cyaw), 3),
+                               round(cy + f * math.sin(cyaw) - r * math.cos(cyaw), 3)] for r, f in depth_xz]
                     record('depth_marked', cells=new,
                            pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)],
-                           map_xy=[[round(cx + f * math.cos(cyaw) + r * math.sin(cyaw), 3),
-                                    round(cy + f * math.sin(cyaw) - r * math.cos(cyaw), 3)] for r, f in depth_xz])
+                           map_xy=map_xy)
+                    remember_marks(map_xy)
                     s['mark_frame'] = True       # keep the pair: what the web map's red points came from
                 advice = planner.advise(axle)
         if (advice[0] == 'forward' and camera_blocked and obstacle_xz and not args.no_avoid
@@ -2767,6 +2836,9 @@ def main():
             else:
                 record('avoid_marked', cells=new, points=len(obstacle_xz),
                        pose=[round(pose[0], 3), round(pose[1], 3), round(math.degrees(pose[2]), 1)])
+                cx, cy, cyaw = centreline_pose(pose)
+                remember_marks([(cx + f * math.cos(cyaw) + r * math.sin(cyaw),
+                                 cy + f * math.sin(cyaw) - r * math.cos(cyaw)) for r, f in obstacle_xz])
                 advice = planner.advise(axle)
                 if advice[0] == 'forward':
                     advice = ('turn', 'left' if (sum(a for a, _ in obstacle_xz) > 0) else 'right', .2)
@@ -2972,6 +3044,41 @@ def main():
         with laptop_lock:
             s['frame_log'][side].append(entry)
         policy.on_image(monotonic())
+        if side == 'left' and not args.no_contact:
+            check_face(message)
+
+    def check_face(message):
+        """Pressed against a flat face while driving forward (FACE_*): stop, back off, mark ahead."""
+        now = monotonic()
+        if policy.command != 'forward' or now - (policy.pulse_start or now) < FACE_AFTER_S:
+            s['face_views'] = 0
+            return
+        if now - s.get('face_time', -math.inf) < FACE_GAP_S:
+            return
+        s['face_time'] = now
+        try:
+            if isinstance(message, CompressedImage):
+                gray = cv2.imdecode(np.frombuffer(message.data, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_8)
+            else:
+                gray = to_gray(message)
+            spread = face_spread(gray)
+        except Exception:          # never stop the image feed over this
+            return
+        s['face_views'] = s.get('face_views', 0) + 1 if spread < FACE_RANGE else 0
+        if s['face_views'] < FACE_VIEWS:
+            return
+        s['face_views'] = 0
+        pose = s['pose'] or {}
+        record('face_blocked', spread=round(spread, 1), after_s=round(now - policy.pulse_start, 2),
+               pose=[pose.get('x_m'), pose.get('y_m'), pose.get('yaw_deg')])
+        with policy_lock:
+            stopped = policy.on_contact('face', now)
+        if stopped:
+            s['contact_time'] = now
+            if args.execute:
+                cmd_pub.publish(Twist())
+            if 'x_m' in pose:
+                s['contact_mark'] = (pose['x_m'], pose['y_m'], math.radians(pose['yaw_deg']), 0.)
 
     def on_status(message):
         try:
@@ -3173,7 +3280,8 @@ def main():
         s['depth_xz'] = stereo.get('depth_xz')
         s['free_line'] = None if stereo.get('smeared') else stereo.get('floor_line')
         if (not args.no_moving and not stereo.get('smeared') and pose_now and 'x_m' in pose_now
-                and pose_now.get('std_m', 1.) <= MARK_MAX_STD_M):
+                and pose_now.get('std_m', 1.) <= MARK_MAX_STD_M
+                and (s['pose'] or {}).get('std_m', 1.) <= MOVING_MAX_RAW_STD_M):
             # Moving objects (a person, another team's robot): tracked over the views, kept off
             # the route map; goal_advice waits while one is near the next metre of the route.
             cpose = centreline_pose((pose_now['x_m'], pose_now['y_m'], math.radians(pose_now['yaw_deg'])))
@@ -3185,17 +3293,18 @@ def main():
                     if t_p <= t_k:
                         p_k = p
                         break
-                if (p_k is None or 'x_m' not in p_k or p_k.get('std_m', 1.) > MARK_MAX_STD_M
+                if (p_k is None or 'x_m' not in p_k or p_k.get('std_m', 1.) > min(MARK_MAX_STD_M, MOVING_MAX_RAW_STD_M)
                         or taken_while_turning(s['pulses'], t_k) or gyro_smeared(s.get('gyro', ()), t_k)[1]
                         or t_k <= tracker_last(tracker)):
                     continue
                 cp_k = centreline_pose((p_k['x_m'], p_k['y_m'], math.radians(p_k['yaw_deg'])))
-                tracker.update(t_k, cp_k, depth_off_walls(cp_k, list(r_k['stereo'].get('depth_xz') or []), s['walls']))
+                tracker.update(t_k, cp_k, depth_off_walls(cp_k, list(r_k['stereo'].get('depth_xz') or []), s['walls']),
+                               since=last_turn_end(s['pulses'], t_k))
                 s['skipped_tracked'] = s.get('skipped_tracked', 0) + 1
             # Off the mapped walls: marker boards and partition feet changed shape between views
             # and were called moving (2026-12-21 replay: 6 of 13 calls).
             tracker.update(taken, cpose, depth_off_walls(cpose, [tuple(q) for q in (stereo.get('depth_xz') or [])],
-                                                         s['walls']))
+                                                         s['walls']), since=last_turn_end(s['pulses'], taken))
             movers = tracker.moving_now(taken)
             suspects = [tr for tr in tracker.tracks
                         if tr['seen'] == taken and tr['confirm'] > 0 and not tr['moving'] and tr['id'] not in tracker.frozen]
@@ -3264,6 +3373,14 @@ def main():
             status_pub_patrol.publish(String(data=json.dumps(dict(
                 goal=list(goals[patrol['index']]), index=patrol['index'], lap=patrol['laps'],
                 advice=list(result['goal'])))))
+        if (result['state'] == 'clear' and stereo.get('clearance_m') is None and pose_now and 'x_m' in pose_now
+                and caution_ahead(axle_pose((pose_now['x_m'], pose_now['y_m'], math.radians(pose_now['yaw_deg']))),
+                                  s.get('recent_marks', ()), monotonic())):
+            result['caution'] = True
+            if monotonic() - s.get('caution_logged', -math.inf) > 2.:
+                s['caution_logged'] = monotonic()
+                record('caution', source=result.get('source'), stereo=stereo.get('state'),
+                       pose=[pose_now['x_m'], pose_now['y_m'], pose_now['yaw_deg']])
         if pose_now and 'x_m' in pose_now:
             result['pose_used'] = {k: pose_now.get(k) for k in ('x_m', 'y_m', 'yaw_deg', 'std_m', 'source', 'hint_travel_m')}
         result['ms'] = dict(image.get('ms') or {}, rest=round((monotonic() - t_wall) * 1000))

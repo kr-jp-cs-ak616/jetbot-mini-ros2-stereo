@@ -1579,3 +1579,48 @@ def test_same_spots_holds_a_detour_only_while_the_peer_stays_put():
     assert not m.same_spots([(2.2, .26)], r)          # it moved 10 cm: judge again
     assert not m.same_spots(None, r) and not m.same_spots([], r)
     assert not m.same_spots([(2.1, .27)], r + [dict(x=0., y=0.)])
+
+
+def test_caution_ahead_needs_a_recent_mark_near_and_ahead():
+    marks = [(100., 1.7, -0.47)]
+    axle = (1.77, -0.9, math.radians(80))
+    assert m.caution_ahead(axle, marks, 110.)
+    assert not m.caution_ahead(axle, marks, 100. + m.CAUTION_KEEP_S + 1)       # too old
+    assert not m.caution_ahead((1.77, -0.9, math.radians(-100)), marks, 110.)   # behind
+    assert not m.caution_ahead((0.5, -0.9, math.radians(0)), marks, 110.)       # too far
+
+
+def test_caution_caps_the_forward_step_and_stops_extension():
+    p = m.Policy(duration_s=60, continuous=True)
+    p.begin(0.)
+    p.on_status(dict(battery_voltage=12.), 0.)
+    p.on_image(1.)
+    p.on_check(dict(state='clear', clearance_m=None, source='map', goal=('forward', 2., 0.), caution=True), 1.)
+    cmd, why = p.step(1.)
+    assert cmd == 'forward'
+    assert p.until - 1. <= m.CAUTION_STEP_M / p.forward_speed + 1e-6
+    p.on_check(dict(state='clear', clearance_m=None, source='map', goal=('forward', 2., 0.), caution=True), 1.2)
+    p.on_status(dict(battery_voltage=12.), 1.3)
+    p.on_image(1.3)
+    assert p._continue_s(1.3) is None
+
+
+def test_face_spread_flags_a_flat_view_only():
+    flat = np.full((480, 640), 120, np.uint8) + np.linspace(0, 30, 640).astype(np.uint8)[None, :]
+    room = np.full((480, 640), 200, np.uint8)
+    room[300:] = 90                      # floor darker than the wall
+    room[200:260, 100:200] = 20          # a marker / dark cupboard
+    assert m.face_spread(flat) < m.FACE_RANGE
+    assert m.face_spread(room) >= m.FACE_RANGE
+
+
+def test_moving_tracker_does_not_compare_across_a_turn():
+    tr = m.MovingTracker()
+    box = [(0., .6), (.03, .6), (-.03, .6), (0., .63)]
+    tr.update(0., (0., 0., 0.), box)
+    tr.update(.5, (0., 0., 0.), box)
+    # after a turn the pose yaw is off: the same box shows up 0.2 m aside
+    moved = [(r + .2, f) for r, f in box]
+    for k in range(6):
+        out = tr.update(1. + .4 * k, (0., 0., 0.), moved, since=.9)
+    assert not out and not any(t['moving'] for t in tr.tracks)
