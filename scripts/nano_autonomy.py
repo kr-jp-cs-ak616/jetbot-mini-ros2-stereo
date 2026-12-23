@@ -128,6 +128,8 @@ DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (parti
 PEER_MARK_PAD_M = .2        # camera points within a peer robot's radius + this are that robot (its map
                             # pose was 0.2 m off what our camera saw, 2026-12-21 07:46): not marked,
 PEER_TRAIL_S = 30.          # ... and marks where it stood in the last this many seconds come off
+SIDE_SPOT_MAX_STD_M = .22  # pose std accepted at a side spot: the robot on the goal hides its marker, so no
+                           # fix comes there (2026-12-23 17:22-17:25: 3 min of search turns 8 cm from it)
 SIDE_SPOT_M = .6            # a standing robot on our goal: stop this far to its side instead (same facing,
                             # or facing the goal's marker), beside it (2026-12-23: 4 min waiting at M30)
 PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
@@ -1421,6 +1423,11 @@ class GoalPlanner:
                 src = np.maximum(np.maximum(self.walls, self.extra), self.peer)
             return self.cv2.dilate(src, kernel) > 0
         self.blocked, self.core, self.wide = grow(self.RADIUS_M), grow(self.CORE_M), grow(self.WIDE_M)
+        # The core without the other robot: its disk is already padded (PEER_ROUTE_PAD_M), and
+        # a nano that drifted into that pad could not leave it (2026-12-23 17:26: 0.39 m from
+        # the parked TurtleBot's centre, inside its core, every plan failed: goal_unreachable).
+        self.core_fixed = (grow(self.CORE_M, np.maximum(self.walls, self.extra))
+                           if self.peer.any() else self.core)
         if self.CAMERA_MARK_GAP_M > self.RADIUS_M - ROBOT_RADIUS_M and self.extra.any():
             # Camera marks get more room than the map's walls: a plain box is marked at its
             # edges only and up to ~0.1 m off (2026-12-18 11:26: passed 5 cm off the marks, hit).
@@ -1645,7 +1652,7 @@ class GoalPlanner:
         # marked around the robot left no route: it turned to marker 23 and waited.
         rows, cols = np.ogrid[:self.ny, :self.nx]
         reach = (radius_m + 2 * self.GRID_M) / self.GRID_M
-        free |= ((rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= reach ** 2) & ~self.core
+        free |= ((rows - s0[0]) ** 2 + (cols - s0[1]) ** 2 <= reach ** 2) & ~self.core_fixed
         free[s0] = True
         # A* (2026-12-11, replaced breadth-first search): step cost = length (diagonal sqrt 2)
         # x (1 + WALL_COST inside WIDE_M of a wall, growing toward RADIUS_M), so the route is
@@ -2694,7 +2701,10 @@ def main():
             # lap with its photo (2026-12-23 12:36: 12 'reached' in one second).
             return patrol['over']
         p = pose_report or {}
-        if not pose_trusted(p, pose_age, pose_std_limit(p, planner.goal, s['walls'])):
+        std_limit = pose_std_limit(p, planner.goal, s['walls'])
+        if patrol.get('side') is not None:
+            std_limit = max(std_limit, SIDE_SPOT_MAX_STD_M)
+        if not pose_trusted(p, pose_age, std_limit):
             if 'x_m' in p and p.get('std_m', 1.) <= RELOOK_MAX_STD_M and pose_age <= MAP_MAX_AGE_S:
                 # Just past the limit after a fix: turn to a marker the camera could read
                 # instead of a full search turn.
@@ -2729,7 +2739,10 @@ def main():
                 record('hint_look', marker=look[0], pose=[round(v, 3) for v in pose[:2]])
         kind, value = goals[patrol['index']]
         target = value if kind == 'marker' else faced_marker(value, markers)
-        target_seen = target is None or (str(p.get('marker_id')) == str(target) and p.get('since_marker_s', 99.) < 2.)
+        # At a side spot the robot standing on the goal hides the marker: the photo is taken
+        # from there without it (2026-12-23 17:22-17:25: the TurtleBot in front of M30).
+        target_seen = target is None or patrol.get('side') is not None or (
+            str(p.get('marker_id')) == str(target) and p.get('since_marker_s', 99.) < 2.)
         axle = axle_pose(pose)
         # Another robot on the same map (the TurtleBot, via the laptop bridge): its footprint
         # and its lidar points are obstacles for the route while fresh.

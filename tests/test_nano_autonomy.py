@@ -1667,3 +1667,14 @@ def test_bridge_resumes_only_runs_that_died_on_an_error():
     assert b.drive_crashed(None) and b.drive_crashed('check_error')
     assert not b.drive_crashed('goal_reached') and not b.drive_crashed('interrupted')
     assert not b.drive_crashed('goal_skipped_timeout')
+
+
+def test_planner_leaves_the_padded_disk_of_a_parked_robot():
+    c = [(-1., -2.), (3., -2.), (3., 2.), (-1., 2.)]
+    walls = [[c[i], c[(i + 1) % 4]] for i in range(4)]
+    p = m.GoalPlanner(walls, point=(2.4, 1.), heading_deg=90.)
+    p.set_peer([{'x': .5, 'y': -1.43}], [])
+    start = (.654, -1.074)          # 0.39 m from its centre: inside the padded disk's core
+    route, miss = p.plan(start)
+    assert miss <= p.REACHED_M
+    assert math.hypot(route[3][0] - .5, route[3][1] + 1.43) > math.hypot(start[0] - .5, start[1] + 1.43)
