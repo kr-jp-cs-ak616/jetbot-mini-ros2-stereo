@@ -1632,3 +1632,16 @@ def test_moving_tracker_keeps_a_view_taken_inside_the_turn_settle():
     tr.update(0., (0., 0., 0.), box)
     tr.update(.5, (0., 0., 0.), box, since=.8)      # turn end + settle after this view: no IndexError
     assert tr.tracks and tr.tracks[0]['hist'][-1][0] == .5
+
+
+def test_route_keeps_farther_off_camera_marks_where_the_room_allows():
+    walls = [((-1., -1.), (3., -1.)), ((3., -1.), (3., 2.)), ((3., 2.), (-1., 2.)), ((-1., 2.), (-1., -1.))]
+    g = m.GoalPlanner(walls, point=(2.5, .5))
+    for x in np.arange(1.1, 1.31, .02):
+        for y in np.arange(.4, .61, .02):
+            g.extra[g.cell(x, y)] = 255
+    g._inflate()
+    route, miss = g.plan((0., .5))
+    assert miss <= g.REACHED_M
+    d = min(math.hypot(px - x, py - y) for px, py in route for x in (1.1, 1.3) for y in (.4, .6))
+    assert d >= .4

@@ -1396,6 +1396,9 @@ class GoalPlanner:
     CORE_M = .10                  # never plan through this close to an obstacle (robot circle 0.125)
     WALL_COST = 2.                # A*: extra cost factor per step right at RADIUS_M, 0 past WIDE_M
     WIDE_M = .24                  # preferred distance off walls where the room allows
+    MARK_WIDE_M = .45             # preferred axle distance off a camera mark (box) where the room allows:
+                                  # 2026-12-23 15:39 passed 0.28 m off a box's marks with room to spare
+    MARK_COST = 4.                # A*: extra cost factor per step at the hard mark gap, 0 past MARK_WIDE_M
     END_CLEAR_M = .30             # axle off a free wall end (robot circle + 17.5 cm) where the room allows
 
     def _inflate(self):
@@ -1415,6 +1418,8 @@ class GoalPlanner:
         obstacles = np.maximum(np.maximum(self.walls, self.extra), self.peer)
         self.wall_dist_m = self.cv2.distanceTransform((obstacles == 0).astype(np.uint8),
                                                       self.cv2.DIST_L2, 5) * self.GRID_M
+        self.mark_dist_m = (self.cv2.distanceTransform((self.extra == 0).astype(np.uint8), self.cv2.DIST_L2, 5)
+                            * self.GRID_M if self.extra.any() else None)
 
     def block_ahead(self, pose, distance_m=.3, width_m=.2, right_m=0.):
         """Mark the floor just ahead of pose as an obstacle (the camera kept seeing one);
@@ -1636,6 +1641,12 @@ class GoalPlanner:
         import heapq
         near = np.clip((self.WIDE_M - self.wall_dist_m) / (self.WIDE_M - self.RADIUS_M), 0., 1.)
         weight = 1. + self.WALL_COST * near
+        if getattr(self, 'mark_dist_m', None) is not None:
+            # Boxes the camera marked: keep well off them where the room allows (soft; the hard
+            # limit stays ROBOT_RADIUS_M + CAMERA_MARK_GAP_M, so no way is closed by this).
+            hard = ROBOT_RADIUS_M + self.CAMERA_MARK_GAP_M
+            weight = weight + self.MARK_COST * np.clip((self.MARK_WIDE_M - self.mark_dist_m)
+                                                       / (self.MARK_WIDE_M - hard), 0., 1.)
         prev = np.full(blocked.shape + (2,), -1, np.int32)
         cost = np.full(blocked.shape, np.inf)
         cost[s0] = 0.
