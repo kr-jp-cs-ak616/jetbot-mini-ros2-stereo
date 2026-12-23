@@ -264,6 +264,11 @@ def ws_client_frame(text):
 PEER_ROUTE_STEP_M = .1   # its planned route thinned to this spacing
 PEER_ROUTE_MAX_S = 180.  # a route older than this is dropped
 PEER_ROUTE_DONE_M = .3   # ... and when the peer is this near its end
+DODGE_MARGIN_M = .12     # the nano stands idle on the peer's route: move this far clear of its body
+DODGE_RADII_M = (.3, .45, .6, .8, 1.)   # spots tried around the nano, nearest first,
+DODGE_STEP_DEG = 30      # ... every this many degrees
+DODGE_AGAIN_S = 15.      # after a dodge drive, not again this soon
+DODGE_POSE_STD_M = .15   # only on a pose this good (a marker fix not long ago)
 
 
 def remaining_route(route, pose):
@@ -287,6 +292,28 @@ def remaining_route(route, pose):
     if out[-1] != dense[-1]:
         out.append(dense[-1])
     return [[round(x, 3), round(y, 3)] for x, y in out]
+
+
+def dodge_spot(planner, nano_xy, route, peer_xy, clear_m=PEER_RADIUS_M + NANO_RADIUS_M + DODGE_MARGIN_M):
+    """Where the idle nano should go so the peer's remaining route (map x, y list, from the
+    peer on) passes clear of it: None when it already does or no spot is free. Spots around
+    the nano, nearest first, off the map's walls, reached straight, clear of the route, the
+    peer and the route's end (where the peer will stand)."""
+    if not route or min(math.hypot(q[0] - nano_xy[0], q[1] - nano_xy[1]) for q in route) >= clear_m:
+        return None
+    end = route[-1]
+    for r in DODGE_RADII_M:
+        for k in range(0, 360, DODGE_STEP_DEG):
+            x = nano_xy[0] + r * math.cos(math.radians(k))
+            y = nano_xy[1] + r * math.sin(math.radians(k))
+            if planner.blocked[planner.cell(x, y)] or not planner.line_clear(nano_xy, (x, y)):
+                continue
+            if min(math.hypot(q[0] - x, q[1] - y) for q in route) < clear_m + .05:
+                continue
+            if math.hypot(peer_xy[0] - x, peer_xy[1] - y) < clear_m or math.hypot(end[0] - x, end[1] - y) < clear_m + .1:
+                continue
+            return (round(x, 3), round(y, 3))
+    return None
 
 
 def peer_message(peer_pose, peer_pts, nano_xy, name='waffle-pi', route=()):
@@ -326,6 +353,9 @@ def main():
     ap.add_argument('--image-topic', default='/stereo/left/image_raw/compressed')
     ap.add_argument('--map-yaml', default=str(PROJECT / 'maps/old_map-20261214/old_map.yaml'),
                     help='nano map sent as /inspection/map every 5 s (the server draws it); "" = none')
+    ap.add_argument('--room', default=str(PROJECT / 'docker/nano_autonomy/room_walls_old_map.json'),
+                    help="the nano's map walls (for where to step aside from the peer's route)")
+    ap.add_argument('--no-dodge', action='store_true', help='do not move the idle nano off the peer route')
     ap.add_argument('--peer', default='',
                     help='peer robot rosbridge host:port (TurtleBot, same map): its pose and lidar go to the '
                          'nano as /nano/peer_json, the nano footprint and marks to it as /inspection/peer_obstacles')
@@ -550,6 +580,7 @@ def main():
         if peer['pose'] is not None and now - peer['pose_t'] <= PEER_FRESH_S:
             peer_pub.publish(String(data=json.dumps(peer_message(peer['pose'], peer['pts'], nano,
                                                                  route=peer['route']))))
+            maybe_dodge(p, now)
         sock = peer['sock']
         if sock is not None and nano is not None:
             ax, ay, ayaw = na.axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
@@ -567,6 +598,47 @@ def main():
                 sock.sendall(ws_client_frame(json.dumps(dict(op='publish', topic=PEER_CLOUD_TOPIC, msg=cloud))))
             except OSError:
                 pass
+
+    dodge = dict(planner=None, until=-1e9)
+
+    def maybe_dodge(p, now):
+        """The TurtleBot's route runs over the idle nano: drive it to a spot clear of the route."""
+        if a.no_dodge or not a.execute or not peer['route'] or now < dodge['until']:
+            return
+        if p.get('x_m') is None or p.get('std_m', 1.) > DODGE_POSE_STD_M or now - (s['pose_t'] or -1e9) > 2.:
+            return
+        with lock:
+            if s['goal'] is not None:
+                return                       # driving: nano_autonomy yields by itself
+        if dodge['planner'] is None:
+            dodge['planner'] = na.GoalPlanner(na.load_room(Path(a.room)), point=(0., 0.))
+        ax, ay, _ = na.axle_pose((p['x_m'], p['y_m'], math.radians(p['yaw_deg'])))
+        route = remaining_route(list(peer['route']), peer['pose'])
+        spot = dodge_spot(dodge['planner'], (ax, ay), route, peer['pose'][:2])
+        if spot is None:
+            return
+        dodge['until'] = now + 1e9               # until the drive ends
+        node.get_logger().info('dodge: peer route over the nano at (%.2f, %.2f) -> %s' % (ax, ay, spot))
+        threading.Thread(target=run_dodge, args=spot, daemon=True).start()
+
+    def run_dodge(x, y):
+        cmd = [str(PROJECT / 'nano_drive.sh'), 'go', '%.3f:%.3f' % (x, y), '--duration', '40',
+               '--no-yield']   # its first steps are on the peer's route: waiting there would defeat it
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(PROJECT))
+            with lock:
+                s['goal'] = dict(id='dodge', proc=proc, canceled=False)
+            reason = None
+            for line in proc.stdout:
+                parsed = parse_drive_line(line.strip())
+                if parsed and parsed[0] == 'stop':
+                    reason = parsed[1]
+            proc.wait()
+            node.get_logger().info('dodge drive ended: %s' % reason)
+        finally:
+            with lock:
+                s['goal'] = None
+            dodge['until'] = time.monotonic() + DODGE_AGAIN_S
 
     if a.peer:
         host, _, port = a.peer.rpartition(':')

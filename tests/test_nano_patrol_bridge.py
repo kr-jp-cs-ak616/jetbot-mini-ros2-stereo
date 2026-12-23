@@ -85,3 +85,20 @@ def test_remaining_route_fills_in_long_theta_star_legs():
     rest = b.remaining_route([(0., 0.), (2., 0.), (2., 1.)], (0.5, 0.1))
     assert rest[0] == [0.5, 0.0] and rest[-1] == [2.0, 1.0]
     assert all(math.hypot(q[0] - p[0], q[1] - p[1]) <= .11 for p, q in zip(rest, rest[1:]))
+
+
+def test_dodge_spot_steps_off_the_peer_route_and_not_toward_its_end():
+    import nano_autonomy as na
+    box = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = na.GoalPlanner(box, point=(0., 0.))
+    route = [(x / 10., 0.) for x in range(-15, 16)]           # the peer drives along y = 0 to (1.5, 0)
+    assert b.dodge_spot(g, (0., 1.), route, (-1.5, 0.)) is None   # already clear of it
+    spot = b.dodge_spot(g, (0., .05), route, (-1.5, 0.))
+    assert spot is not None
+    clear = b.PEER_RADIUS_M + b.NANO_RADIUS_M + b.DODGE_MARGIN_M
+    assert min(math.hypot(q[0] - spot[0], q[1] - spot[1]) for q in route) >= clear
+    assert math.hypot(spot[0], spot[1] - .05) <= .65            # a short step, not across the room
+    wall = box + [[[-2., .5], [2., .5]]]                        # no room on the +y side
+    g2 = na.GoalPlanner(wall, point=(0., 0.))
+    spot2 = b.dodge_spot(g2, (0., .05), route, (-1.5, 0.))
+    assert spot2 is not None and spot2[1] < 0
