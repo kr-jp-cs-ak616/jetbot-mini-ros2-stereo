@@ -128,6 +128,8 @@ DEPTH_WALL_SKIP_M = .15     # ... unless the map already has a wall there (parti
 PEER_MARK_PAD_M = .2        # camera points within a peer robot's radius + this are that robot (its map
                             # pose was 0.2 m off what our camera saw, 2026-12-21 07:46): not marked,
 PEER_TRAIL_S = 30.          # ... and marks where it stood in the last this many seconds come off
+SIDE_SPOT_M = .6            # a standing robot on our goal: stop this far to its side instead (same facing,
+                            # or facing the goal's marker), beside it (2026-12-23: 4 min waiting at M30)
 PEER_GOAL_CLEAR_M = .15     # a peer robot (disk + this) over our goal is left off the route map
 SEARCH_LOOK_S = 1.2         # still this long before the next search/look turn: the localizer
                             # needs 1 s of steady view for a fix. 2026-12-16 02:48 run: with 0.2 s
@@ -679,6 +681,27 @@ class HintPose:
 
 
 LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2.2, 55., 15., .3   # localizer reads to 2.3 m since 2026-12-11 (was 1.8: marker 25 at 1.85-2.0 m never read)
+
+
+def side_spots(goal, heading_rad, offset_m=SIDE_SPOT_M):
+    """The two spots offset_m to the left and right of goal, across heading_rad."""
+    gx, gy = goal
+    lx, ly = -math.sin(heading_rad) * offset_m, math.cos(heading_rad) * offset_m
+    return [(gx + lx, gy + ly), (gx - lx, gy - ly)]
+
+
+def pick_side_spot(planner, goal, heading_rad, robots, start, offset_m=SIDE_SPOT_M):
+    """A side spot clear of the map's walls and of every robot, the nearer to start first;
+    None when both are taken. Robots: dicts with x, y, radius_m."""
+    ok = []
+    for x, y in side_spots(goal, heading_rad, offset_m):
+        if planner.blocked[planner.cell(x, y)]:
+            continue
+        if any(math.hypot(x - r['x'], y - r['y']) < r.get('radius_m', .22) + ROBOT_RADIUS_M + PEER_ROUTE_PAD_M
+               for r in robots):
+            continue
+        ok.append((math.hypot(x - start[0], y - start[1]), (round(x, 3), round(y, 3))))
+    return min(ok)[1] if ok else None
 
 
 def faced_marker(point, markers, max_off_deg=15., near_m=.4, far_m=1.3):
@@ -1298,6 +1321,7 @@ class GoalPlanner:
             self.goal = (marker['x_m'] + self.VIEW_M * math.cos(yaw), marker['y_m'] + self.VIEW_M * math.sin(yaw))
         else:
             self.marker, self.goal = None, (float(point[0]), float(point[1]))
+        self.last_route = None    # a route kept for reuse led to the old goal
 
     def cell(self, x, y):
         return (min(self.ny - 1, max(0, int((y - self.y0) / self.GRID_M))),
@@ -2422,6 +2446,8 @@ def main():
     parser.add_argument('--no-contact', action='store_true', help='do not stop on IMU contacts (still logged)')
     parser.add_argument('--no-floor-end', action='store_true', help='no floor-colour obstacle check')
     parser.add_argument('--no-yield', action='store_true', help='do not wait for the other robot')
+    parser.add_argument('--no-side-spot', action='store_true',
+                        help='a standing robot on the goal: wait, do not stop beside it')
     parser.add_argument('--no-moving', action='store_true',
                         help='no moving-object tracking: everything seen is marked, no waiting for it')
     parser.add_argument('--no-peer', action='store_true', help='ignore the other robot (/nano/peer_json)')
@@ -2529,6 +2555,7 @@ def main():
             planner.clear_marks()
             record('avoid_cleared', miss_m=None, why='next_goal')
         blocked_spots.clear()
+        patrol['side'] = None
         return False
 
     if goals:
@@ -2591,6 +2618,34 @@ def main():
         peer = s.get('peer') if monotonic() - s.get('peer_time', -1e9) <= PEER_FRESH_S and not args.no_peer else None
         robots = (peer or {}).get('robots', [])
         s['peer_still_now'] = peer_still_s(s, monotonic(), robots)
+        if (robots and goals and patrol.get('side') is None and not args.no_side_spot
+                and s['peer_still_now'] >= PEER_STILL_S):
+            # A standing robot on the goal (the TurtleBot parked at M30, 2026-12-23: we waited
+            # 4 min): take the spot SIDE_SPOT_M beside it, facing the goal's marker.
+            gx, gy = planner.goal
+            if any(math.hypot(r['x'] - gx, r['y'] - gy) < r.get('radius_m', .22) + PEER_ROUTE_PAD_M + planner.RADIUS_M
+                   for r in robots):
+                if kind == 'marker':
+                    m = markers[str(value)]
+                    heading = math.radians(m['normal_yaw_deg']) + math.pi
+                else:
+                    heading = math.radians(value[2]) if len(value) == 3 else pose[2]
+                spot = pick_side_spot(planner, (gx, gy), heading, robots, axle[:2])
+                if spot is None:
+                    if not patrol.get('side_none'):
+                        patrol['side_none'] = True
+                        record('side_spot_none', goal=[round(gx, 3), round(gy, 3)])
+                else:
+                    if target is not None and str(target) in markers:
+                        m = markers[str(target)]
+                        face = math.degrees(math.atan2(m['y_m'] - spot[1], m['x_m'] - spot[0]))
+                    else:
+                        face = math.degrees(heading)
+                    patrol['side'], patrol['side_none'] = spot, False
+                    planner.set_goal(point=spot, heading_deg=round(face, 1))
+                    s['peer_applied'] = None          # the robot on the old goal is an obstacle now
+                    record('side_spot', goal=[round(gx, 3), round(gy, 3)], spot=list(spot), heading_deg=round(face, 1),
+                           robots=[[r.get('x'), r.get('y')] for r in robots])
         last = s.get('peer_applied')
         moved = last is None or len(last[1]) != len(robots) or any(
             math.hypot(a['x'] - b['x'], a['y'] - b['y']) > .1 for a, b in zip(last[1], robots))
@@ -2791,8 +2846,8 @@ def main():
         elif advice[0] == 'done':
             patrol['look_n'] = -1
         if advice[0] == 'done':
-            patrol['snapshot'] = '%s%s-lap%d' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value[:2],
-                                                  patrol['laps'])
+            patrol['snapshot'] = '%s%s-lap%d%s' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value[:2],
+                                                    patrol['laps'], '-side' if patrol.get('side') else '')
             if next_goal(pose, 'reached'):
                 return advice                        # patrol over: the policy ends the run
             advice = planner.advise(axle)

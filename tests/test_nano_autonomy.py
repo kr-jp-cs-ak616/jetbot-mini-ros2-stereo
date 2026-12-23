@@ -1542,3 +1542,21 @@ def test_gyro_smeared_uses_mean_rate_before_the_pair():
     assert smeared and 70 < mean < 90
     assert m.gyro_smeared([(9.9, 10.), (10., 20.)], 10.)[1] is False
     assert m.gyro_smeared([], 10.) == (None, False)
+
+
+def test_side_spots_are_across_the_facing_and_pick_skips_walls_and_robots():
+    a, b = m.side_spots((0., 0.), 0., .6)                     # facing +x: left is +y
+    assert a == pytest.approx((0., .6)) and b == pytest.approx((0., -.6))
+    walls = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]],
+             [[-1., .6], [1., .6]]]                           # a wall through the left spot
+    g = m.GoalPlanner(walls, point=(0., 0.))
+    robot = [dict(x=0., y=0., radius_m=.22)]
+    assert m.pick_side_spot(g, (0., 0.), 0., robot, (1., 1.)) == (0., -.6)
+    other = robot + [dict(x=0., y=-.7, radius_m=.22)]         # the right one is taken too
+    assert m.pick_side_spot(g, (0., 0.), 0., other, (1., 1.)) is None
+    open_walls = walls[:4]
+    g2 = m.GoalPlanner(open_walls, point=(0., 0.))
+    assert m.pick_side_spot(g2, (0., 0.), 0., robot, (0., 1.5)) == (0., .6)   # nearer to us first
+    g2.set_goal(point=(0., .6), heading_deg=0.)
+    path, miss = g2.plan((1.5, 0.))
+    assert miss < .05
