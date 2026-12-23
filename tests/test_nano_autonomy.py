@@ -1560,3 +1560,14 @@ def test_side_spots_are_across_the_facing_and_pick_skips_walls_and_robots():
     g2.set_goal(point=(0., .6), heading_deg=0.)
     path, miss = g2.plan((1.5, 0.))
     assert miss < .05
+
+
+def test_arrival_faces_the_points_marker_not_the_fixed_heading():
+    box = [[[-2., -2.], [2., -2.]], [[2., -2.], [2., 2.]], [[2., 2.], [-2., 2.]], [[-2., 2.], [-2., -2.]]]
+    g = m.GoalPlanner(box, point=(0., 0.), heading_deg=90., face_xy=(0., .8))
+    # stopped 18 cm left of the point, on the fixed 90 deg heading: the marker is 13 deg right
+    adv = g.advise((-.18, 0., math.radians(90.)))
+    assert adv[0] == 'turn' and adv[1] == 'right'
+    assert g.advise((-.18, 0., math.atan2(.8, .18)))[0] == 'done'
+    g.set_goal(point=(0., 0.), heading_deg=90.)                  # no marker: the heading as before
+    assert g.advise((-.18, 0., math.radians(90.)))[0] == 'done'

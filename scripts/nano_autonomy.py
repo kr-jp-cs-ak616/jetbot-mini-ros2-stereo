@@ -1280,7 +1280,7 @@ class GoalPlanner:
     MAX_TURN_S = .8               # one goal turn up to ~70 deg (was 0.35 s: six checks for a
                                   # half turn, 2026-12-11 07:26); the swept circle is checked first
 
-    def __init__(self, walls, marker=None, bounds=None, point=None, heading_deg=None):
+    def __init__(self, walls, marker=None, bounds=None, point=None, heading_deg=None, face_xy=None):
         import cv2 as _cv2
         self.cv2 = _cv2
         if bounds is None:        # the walls' box + 0.3 m (map2 room: about (-3.1, 1.5, -0.6, 2.4))
@@ -1309,12 +1309,14 @@ class GoalPlanner:
         self.peer = np.zeros_like(self.walls)     # another robot and its lidar (set_peer)
         self.peer_key = None
         self._inflate()
-        self.set_goal(marker, point, heading_deg)
+        self.set_goal(marker, point, heading_deg, face_xy)
 
-    def set_goal(self, marker=None, point=None, heading_deg=None):
+    def set_goal(self, marker=None, point=None, heading_deg=None, face_xy=None):
         """A viewpoint VIEW_M in front of a marker (facing it), or a plain (x, y) point, then
-        facing heading_deg when given (the web's arrival direction)."""
+        facing heading_deg when given (the web's arrival direction), or facing face_xy (the
+        marker the point is for) from wherever within REACHED_M it stopped."""
         self.heading = None if heading_deg is None else math.radians(heading_deg)
+        self.face = None if face_xy is None else (float(face_xy[0]), float(face_xy[1]))
         if marker is not None:
             yaw = math.radians(marker['normal_yaw_deg'])
             self.marker = (marker['x_m'], marker['y_m'])
@@ -1623,8 +1625,13 @@ class GoalPlanner:
                 return ('done', round(miss, 2))
             if self.marker is None:
                 # Arrival heading: in-place turns on the IMU heading (the pose yaw between
-                # marker fixes) until within FACE_DEG.
-                err = math.degrees(math.atan2(math.sin(self.heading - pose[2]), math.cos(self.heading - pose[2])))
+                # marker fixes) until within FACE_DEG. Toward the point's marker when known:
+                # stopped 18 cm beside M27, its fixed 90 deg left the marker 9 deg off
+                # (2026-12-23 12:51).
+                want = self.heading
+                if getattr(self, 'face', None) is not None:
+                    want = math.atan2(self.face[1] - pose[1], self.face[0] - pose[0])
+                err = math.degrees(math.atan2(math.sin(want - pose[2]), math.cos(want - pose[2])))
                 if abs(err) <= self.FACE_DEG:
                     return ('done', round(miss, 2))
                 return ('turn', 'left' if err > 0 else 'right',
@@ -2535,7 +2542,9 @@ def main():
         kind, value = goals[patrol['index']]
         if kind == 'marker':
             return dict(marker=markers[str(value)])
-        return dict(point=value[:2], heading_deg=value[2] if len(value) == 3 else None)
+        faced = faced_marker(value, markers)
+        face = None if faced is None or str(faced) not in markers else (markers[str(faced)]['x_m'], markers[str(faced)]['y_m'])
+        return dict(point=value[:2], heading_deg=value[2] if len(value) == 3 else None, face_xy=face)
 
     def next_goal(pose, result):
         """Record the goal's result, move to the next one; True when the patrol is over."""
@@ -2646,7 +2655,9 @@ def main():
                     else:
                         face = math.degrees(heading)
                     patrol['side'], patrol['side_none'] = spot, False
-                    planner.set_goal(point=spot, heading_deg=round(face, 1))
+                    planner.set_goal(point=spot, heading_deg=round(face, 1),
+                                     face_xy=None if target is None or str(target) not in markers else
+                                     (markers[str(target)]['x_m'], markers[str(target)]['y_m']))
                     s['peer_applied'] = None          # the robot on the old goal is an obstacle now
                     record('side_spot', goal=[round(gx, 3), round(gy, 3)], spot=list(spot), heading_deg=round(face, 1),
                            robots=[[r.get('x'), r.get('y')] for r in robots])
