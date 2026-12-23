@@ -2756,14 +2756,18 @@ def main():
             # A standing robot on the goal (the TurtleBot parked at M30, 2026-12-23: we waited
             # 4 min): take the spot SIDE_SPOT_M beside it, facing the goal's marker.
             gx, gy = planner.goal
-            if any(math.hypot(r['x'] - gx, r['y'] - gy) < r.get('radius_m', .22) + PEER_ROUTE_PAD_M + planner.RADIUS_M
-                   for r in robots):
+            on_goal = [r for r in robots
+                       if math.hypot(r['x'] - gx, r['y'] - gy) < r.get('radius_m', .22) + PEER_ROUTE_PAD_M + planner.RADIUS_M]
+            if on_goal:
+                # SIDE_SPOT_M beside where the robot actually stands, not beside the goal point
+                # (2026-12-23: the TurtleBot parks off the point; the user asked for 60 cm from it).
+                blocker = min(on_goal, key=lambda r: math.hypot(r['x'] - gx, r['y'] - gy))
                 if kind == 'marker':
                     m = markers[str(value)]
                     heading = math.radians(m['normal_yaw_deg']) + math.pi
                 else:
                     heading = math.radians(value[2]) if len(value) == 3 else pose[2]
-                spot = pick_side_spot(planner, (gx, gy), heading, robots, axle[:2])
+                spot = pick_side_spot(planner, (blocker['x'], blocker['y']), heading, robots, axle[:2])
                 if spot is None:
                     if not patrol.get('side_none'):
                         patrol['side_none'] = True
@@ -2780,6 +2784,7 @@ def main():
                                      (markers[str(target)]['x_m'], markers[str(target)]['y_m']))
                     s['peer_applied'] = None          # the robot on the old goal is an obstacle now
                     record('side_spot', goal=[round(gx, 3), round(gy, 3)], spot=list(spot), heading_deg=round(face, 1),
+                           from_robot_m=round(math.hypot(spot[0] - blocker['x'], spot[1] - blocker['y']), 3),
                            robots=[[r.get('x'), r.get('y')] for r in robots])
         last = s.get('peer_applied')
         moved = last is None or len(last[1]) != len(robots) or any(
