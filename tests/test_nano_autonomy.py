@@ -1678,3 +1678,13 @@ def test_planner_leaves_the_padded_disk_of_a_parked_robot():
     route, miss = p.plan(start)
     assert miss <= p.REACHED_M
     assert math.hypot(route[3][0] - .5, route[3][1] + 1.43) > math.hypot(start[0] - .5, start[1] + 1.43)
+
+
+def test_routes_keep_wide_of_another_robot_where_the_room_allows():
+    c = [(-1., -2.), (3., -2.), (3., 2.), (-1., 2.)]
+    walls = [[c[i], c[(i + 1) % 4]] for i in range(4)]
+    p = m.GoalPlanner(walls, point=(2.5, 0.), heading_deg=0.)
+    p.set_peer([{'x': 1., 'y': .1}], [])
+    route, miss = p.plan((-.5, 0.))
+    assert miss <= p.REACHED_M
+    assert min(math.hypot(x - 1., y - .1) for x, y in route) >= p.PEER_WIDE_M - .03

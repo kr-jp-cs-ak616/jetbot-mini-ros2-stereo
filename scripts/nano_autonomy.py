@@ -1383,6 +1383,7 @@ class GoalPlanner:
         self.sticky = np.zeros(self.walls.shape, bool)          # bump marks: the camera missed those
         self.peer = np.zeros_like(self.walls)     # another robot and its lidar (set_peer)
         self.peer_key = None
+        self.peer_centre_m = None                 # axle distance to the nearest robot centre (set_peer)
         self._inflate()
         self.set_goal(marker, point, heading_deg, face_xy)
 
@@ -1413,6 +1414,10 @@ class GoalPlanner:
     MARK_WIDE_M = .45             # preferred axle distance off a camera mark (box) where the room allows:
                                   # 2026-12-23 15:39 passed 0.28 m off a box's marks with room to spare
     MARK_COST = 4.                # A*: extra cost factor per step at the hard mark gap, 0 past MARK_WIDE_M
+    PEER_WIDE_M = .70             # preferred axle distance from another robot's centre where the room allows:
+                                  # 2026-12-23 17:26 the route ran 0.5 m from the parked TurtleBot and a
+                                  # 13 cm pose error put the nano 0.39 m from it (bodies ~5 cm apart)
+    PEER_COST = 4.
     END_CLEAR_M = .30             # axle off a free wall end (robot circle + 17.5 cm) where the room allows
 
     def _inflate(self):
@@ -1560,6 +1565,13 @@ class GoalPlanner:
         if key == self.peer_key:
             return False
         self.peer, self.peer_key = grid, key
+        if robots:
+            centres = np.full_like(self.walls, 255)
+            for r in robots:
+                centres[self.cell(r['x'], r['y'])] = 0
+            self.peer_centre_m = self.cv2.distanceTransform(centres, self.cv2.DIST_L2, 5) * self.GRID_M
+        else:
+            self.peer_centre_m = None
         self._inflate()
         return True
 
@@ -1666,6 +1678,12 @@ class GoalPlanner:
             hard = ROBOT_RADIUS_M + self.CAMERA_MARK_GAP_M
             weight = weight + self.MARK_COST * np.clip((self.MARK_WIDE_M - self.mark_dist_m)
                                                        / (self.MARK_WIDE_M - hard), 0., 1.)
+        if getattr(self, 'peer_centre_m', None) is not None:
+            # Other robots: keep PEER_WIDE_M from their centres where the room allows (soft; the
+            # padded disk stays the hard limit, so no way is closed by this).
+            hard = .22 + PEER_ROUTE_PAD_M + self.RADIUS_M
+            weight = weight + self.PEER_COST * np.clip((self.PEER_WIDE_M - self.peer_centre_m)
+                                                       / (self.PEER_WIDE_M - hard), 0., 1.)
         prev = np.full(blocked.shape + (2,), -1, np.int32)
         cost = np.full(blocked.shape, np.inf)
         cost[s0] = 0.
