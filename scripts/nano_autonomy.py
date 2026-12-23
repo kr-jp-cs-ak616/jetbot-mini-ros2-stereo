@@ -886,6 +886,14 @@ CAUTION_STEP_M = .12        # ... allows forward steps of at most this
 # A view filled by one flat surface while driving forward: pressed against it (no floor, no
 # edge in sight). 2026-12-23 15:22:36 / 15:23:09 box face: 8x6 block-mean range 21-58; the
 # 519 pairs kept today otherwise >= 80, except a trouser leg in front (60).
+# 'short_room' (no room for one step along the route) again and again on one spot: the route
+# squeezes between marks the corridor check will not pass. 2026-12-23 16:19:36-16:20:12 fifteen
+# short_room / goal_turn rounds beside the boxes, then the goal timed out. After this many
+# within SHORT_ROOM_NEAR_M and SHORT_ROOM_WINDOW_S the way ahead is marked and the route replanned
+# (the mark is dropped again if it closes every way).
+SHORT_ROOM_REPEATS = 3
+SHORT_ROOM_NEAR_M = .15
+SHORT_ROOM_WINDOW_S = 60.
 FACE_GRID = (8, 6)
 FACE_RANGE = 66.            # max - min of the grid's block means (0-255) below this: a face
 FACE_VIEWS = 2              # ... in this many left views running ...
@@ -2789,6 +2797,18 @@ def main():
             gone = planner.clear_near(trail, radius)
             if gone:
                 record('moving_marks_cleared', cells=gone)
+        room_hit = s.pop('room_mark', None)
+        if room_hit is not None and not args.no_avoid:
+            saved = (planner.extra.copy(), planner.extra_t.copy(), planner.extra_first.copy(),
+                     planner.sticky.copy(), planner.held.copy())
+            planner.block_ahead(axle_pose(room_hit), distance_m=ROBOT_RADIUS_M + .1, width_m=.26)
+            if planner.plan(axle[:2])[1] > planner.REACHED_M:
+                planner.extra, planner.extra_t, planner.extra_first, planner.sticky, planner.held = saved
+                planner._inflate()
+                planner.last_route = None
+                record('short_room_mark_dropped', pose=[round(v, 3) for v in room_hit])
+            else:
+                record('short_room_marked', pose=[round(v, 3) for v in room_hit])
         hit = s.pop('contact_mark', None)
         if hit is not None and not args.no_avoid:
             # Bumped into something driving forward (a plain box stereo could not range,
@@ -3568,6 +3588,19 @@ def main():
                        floating_blobs=result.get('floating_blobs'), path_forward_m=result.get('path_forward_m'),
                        pose=s['pose'], pose_used=result.get('pose_used'), smear_dps=s.get('smear_dps'),
                        battery_v=(policy.status or {}).get('battery_voltage'))
+            if reason == 'short_room' and (command, reason) != s['decision']:
+                pu = (s.get('result') or {}).get('pose_used') or {}
+                if pu.get('x_m') is not None and pu.get('yaw_deg') is not None:
+                    t_sr = monotonic()
+                    rooms = s.setdefault('short_rooms', [])
+                    rooms[:] = [q for q in rooms if t_sr - q[0] <= SHORT_ROOM_WINDOW_S
+                                and math.hypot(q[1] - pu['x_m'], q[2] - pu['y_m']) <= SHORT_ROOM_NEAR_M]
+                    rooms.append((t_sr, pu['x_m'], pu['y_m']))
+                    if len(rooms) >= SHORT_ROOM_REPEATS:
+                        rooms.clear()
+                        s['room_mark'] = (pu['x_m'], pu['y_m'], math.radians(pu['yaw_deg']))
+                        record('short_room_repeat', times=SHORT_ROOM_REPEATS,
+                               pose=[pu['x_m'], pu['y_m'], pu['yaw_deg']])
             s['decision'] = (command, reason)
             now = monotonic()
             if now - last_report >= .5:
