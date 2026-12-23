@@ -2573,6 +2573,10 @@ def main():
 
     def goal_advice(pose_report, pose_age, state, camera_blocked=None, obstacle_xz=None):
         """Planner advice for this check, or ('search',) when the pose is not trusted."""
+        if patrol.get('over'):
+            # Over: more checks come in before the policy ends the run, and each counted another
+            # lap with its photo (2026-12-23 12:36: 12 'reached' in one second).
+            return patrol['over']
         p = pose_report or {}
         if not pose_trusted(p, pose_age, pose_std_limit(p, planner.goal, s['walls'])):
             if 'x_m' in p and p.get('std_m', 1.) <= RELOOK_MAX_STD_M and pose_age <= MAP_MAX_AGE_S:
@@ -2849,6 +2853,7 @@ def main():
             patrol['snapshot'] = '%s%s-lap%d%s' % (kind[0], value if kind == 'marker' else '%.2f_%.2f' % value[:2],
                                                     patrol['laps'], '-side' if patrol.get('side') else '')
             if next_goal(pose, 'reached'):
+                patrol['over'] = advice
                 return advice                        # patrol over: the policy ends the run
             advice = planner.advise(axle)
             if advice[0] == 'done':                  # the next goal is this same spot
