@@ -2783,8 +2783,11 @@ def main():
         if advice[0] == 'done' and not target_seen:
             # At the viewpoint without the marker in view: sweep left and right, wider each time
             # (the heading itself may be what is off), until the marker fix.
+            # Each step stands SEARCH_LOOK_S first ('look'): the localizer needs ~1 s of steady
+            # view. 2026-12-23 11:26 m28 run swept left/right 40 s with marker 28 in view at
+            # 0.84 m, rejected 'moving' every time.
             n = patrol['look_n'] = patrol.get('look_n', -1) + 1
-            advice = ('turn', 'left' if n % 2 == 0 else 'right', min(.35, .1 * (n + 1)))
+            advice = ('turn', 'left' if n % 2 == 0 else 'right', min(.35, .1 * (n + 1)), 'look')
         elif advice[0] == 'done':
             patrol['look_n'] = -1
         if advice[0] == 'done':
