@@ -891,6 +891,10 @@ CAUTION_STEP_M = .12        # ... allows forward steps of at most this
 # short_room / goal_turn rounds beside the boxes, then the goal timed out. After this many
 # within SHORT_ROOM_NEAR_M and SHORT_ROOM_WINDOW_S the way ahead is marked and the route replanned
 # (the mark is dropped again if it closes every way).
+# A check that raised: stand still and go on with the next view; the run ends only if they keep
+# coming (2026-12-23 15:40, 15:55, 17:05: one error each ended the whole run).
+CHECK_ERROR_MAX = 5
+CHECK_ERROR_WINDOW_S = 30.
 SHORT_ROOM_REPEATS = 3
 SHORT_ROOM_NEAR_M = .15
 SHORT_ROOM_WINDOW_S = 60.
@@ -2228,6 +2232,13 @@ class Policy:
         self.ended, self.command, self.until = reason, 'stop', -math.inf
         return 'stop', reason
 
+    def on_check_error(self, now):
+        """A check raised: stop where it is and wait for a fresh view."""
+        if self.command == 'forward':
+            self.last_forward_s -= max(0., self.until - now)      # only what was driven
+        self.command, self.until, self.stopped_at, self.check = 'stop', -math.inf, now, None
+        self.counts['check_error'] = self.counts.get('check_error', 0) + 1
+
     def on_no_progress(self, now):
         """Marker fixes say the forward steps did not move the robot: back off as after a bump."""
         if self.contact is not None:
@@ -3520,6 +3531,23 @@ def main():
             call_enable(True)
             enabled = True
         policy.begin(monotonic())
+
+        def check_failed(error):
+            """Stop, log, go on with the next view; end the run only on CHECK_ERROR_MAX in a row."""
+            import traceback
+            now = monotonic()
+            errors = s.setdefault('check_errors', [])
+            errors[:] = [t for t in errors if now - t <= CHECK_ERROR_WINDOW_S] + [now]
+            record('check_error', error=repr(error), where=traceback.format_exc(limit=-3)[-600:],
+                   count=len(errors), resume=len(errors) < CHECK_ERROR_MAX)
+            with policy_lock:
+                if len(errors) >= CHECK_ERROR_MAX:
+                    policy._end('check_error')
+                else:
+                    policy.on_check_error(now)
+            if args.execute:
+                cmd_pub.publish(Twist())
+
         if args.continuous:
             def check_worker():
                 # OpenCV releases the GIL: the main loop keeps spinning and refreshing /cmd_vel.
@@ -3528,10 +3556,7 @@ def main():
                     try:
                         run_check()
                     except Exception as error:      # never leave the robot driving on a dead check
-                        import traceback
-                        record('check_error', error=repr(error), where=traceback.format_exc(limit=-3)[-600:])
-                        with policy_lock:
-                            policy._end('check_error')
+                        check_failed(error)
                     if s['last'] == before:
                         worker_stop.wait(.01)
             s['worker'] = threading.Thread(target=check_worker, daemon=True)
@@ -3546,7 +3571,10 @@ def main():
             if policy.command == 'stop' and not args.continuous:
                 # Not during a pulse: a check blocks ~0.3-0.6 s, longer than the driver's
                 # 0.3 s command timeout, so /cmd_vel must keep flowing while moving.
-                run_check()
+                try:
+                    run_check()
+                except Exception as error:
+                    check_failed(error)
                 # A check can take 2-3 s when the view is cluttered (the TurtleBot, 17:26-17:29
                 # runs ended status_stale / camera_stale). Take in what arrived meanwhile so
                 # the stale checks judge the sources, not the check's length.

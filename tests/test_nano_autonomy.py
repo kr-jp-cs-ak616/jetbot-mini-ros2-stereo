@@ -1645,3 +1645,25 @@ def test_route_keeps_farther_off_camera_marks_where_the_room_allows():
     assert miss <= g.REACHED_M
     d = min(math.hypot(px - x, py - y) for px, py in route for x in (1.1, 1.3) for y in (.4, .6))
     assert d >= .4
+
+
+def test_check_error_stops_and_waits_for_a_fresh_view():
+    p = m.Policy(settle_s=.3)
+    ready(p)
+    view(p, 'clear', .35)
+    p.on_status(OK, .4); p.on_image(.4)
+    assert p.step(.4)[0] == 'forward'
+    p.on_check_error(.45)
+    assert not p.ended and p.command == 'stop' and p.check is None
+    p.on_status(OK, .5); p.on_image(.5)
+    assert p.step(.5) == ('stop', 'waiting_for_view')
+    view(p, 'clear', .9)
+    p.on_status(OK, 1.); p.on_image(1.)
+    assert p.step(1.)[0] == 'forward'
+
+
+def test_bridge_resumes_only_runs_that_died_on_an_error():
+    import nano_patrol_bridge as b
+    assert b.drive_crashed(None) and b.drive_crashed('check_error')
+    assert not b.drive_crashed('goal_reached') and not b.drive_crashed('interrupted')
+    assert not b.drive_crashed('goal_skipped_timeout')

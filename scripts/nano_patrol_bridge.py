@@ -120,6 +120,14 @@ STOP_CODES = {
 }
 
 
+DRIVE_RESUMES = 2       # a run that died on an error (check_error, no stop line) is started again
+
+
+def drive_crashed(reason):
+    """nano_autonomy ended on an error rather than on the goal: no stop line, or check_error."""
+    return reason is None or reason.startswith('check_error')
+
+
 def stop_status(reason, dry):
     """(state, code) for nano_autonomy's stop reason."""
     if dry:
@@ -711,18 +719,26 @@ def main():
         target = '%.3f:%.3f' % (nx, ny) if yaw is None else '%.3f:%.3f:%.1f' % (nx, ny, math.degrees(nyaw))
         cmd = [str(PROJECT / 'nano_drive.sh'), mode, target]
         start = server_pose()
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(PROJECT))
-        with lock:
-            s['goal'] = dict(id=goal_id, proc=proc, canceled=False)
         goal_status(goal_id, 'ACTIVE', plannedLength=None)
-        reason = None
-        for line in proc.stdout:
-            parsed = parse_drive_line(line.strip())
-            if parsed and parsed[0] == 'stop':
-                reason = parsed[1]
-        proc.wait()
+        for attempt in range(1 + DRIVE_RESUMES):
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(PROJECT))
+            with lock:
+                s['goal'] = dict(id=goal_id, proc=proc, canceled=False)
+            reason = None
+            for line in proc.stdout:
+                parsed = parse_drive_line(line.strip())
+                if parsed and parsed[0] == 'stop':
+                    reason = parsed[1]
+            proc.wait()
+            with lock:
+                canceled = s['goal'] is not None and s['goal']['canceled']
+            if canceled or not a.execute or not drive_crashed(reason) or attempt == DRIVE_RESUMES:
+                break
+            # The run died on an error, not on the goal: start it again from where it stands.
+            node.get_logger().warning('goal %s: run ended %r → resume %d/%d'
+                                      % (goal_id, reason, attempt + 1, DRIVE_RESUMES))
+            time.sleep(1.)
         with lock:
-            canceled = s['goal'] is not None and s['goal']['canceled']
             s['goal'] = None
         end = server_pose()
         extra = {}
