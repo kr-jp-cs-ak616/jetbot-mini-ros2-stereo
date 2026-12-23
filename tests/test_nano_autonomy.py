@@ -1624,3 +1624,11 @@ def test_moving_tracker_does_not_compare_across_a_turn():
     for k in range(6):
         out = tr.update(1. + .4 * k, (0., 0., 0.), moved, since=.9)
     assert not out and not any(t['moving'] for t in tr.tracks)
+
+
+def test_moving_tracker_keeps_a_view_taken_inside_the_turn_settle():
+    tr = m.MovingTracker()
+    box = [(0., .6), (.03, .6), (-.03, .6), (0., .63)]
+    tr.update(0., (0., 0., 0.), box)
+    tr.update(.5, (0., 0., 0.), box, since=.8)      # turn end + settle after this view: no IndexError
+    assert tr.tracks and tr.tracks[0]['hist'][-1][0] == .5

@@ -957,8 +957,10 @@ class MovingTracker:
                 self.tracks.append(best)
             used.add(id(best))
             best['hist'].append((t, o['x'], o['y'], o['n']))
-            kept = [h for h in best['hist'] if t - h[0] <= MOVING_WINDOW_S and h[0] >= since]
-            if len(kept) < len(best['hist']) and any(h[0] < since for h in best['hist']):
+            since_k = min(since, t)     # this view is always kept (a view inside the turn's settle
+                                        # emptied the history: 15:55:41 IndexError, run stopped)
+            kept = [h for h in best['hist'] if t - h[0] <= MOVING_WINDOW_S and h[0] >= since_k]
+            if len(kept) < len(best['hist']) and any(h[0] < since_k for h in best['hist']):
                 best['confirm'] = 0         # seen before the turn: a fresh start
             best['hist'] = kept
             best['size'], best['idx'], best['seen'], best['edge'] = o['size'], o['idx'], t, o['edge']
@@ -3495,7 +3497,8 @@ def main():
                     try:
                         run_check()
                     except Exception as error:      # never leave the robot driving on a dead check
-                        record('check_error', error=repr(error))
+                        import traceback
+                        record('check_error', error=repr(error), where=traceback.format_exc(limit=-3)[-600:])
                         with policy_lock:
                             policy._end('check_error')
                     if s['last'] == before:
