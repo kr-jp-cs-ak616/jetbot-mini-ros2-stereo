@@ -2270,7 +2270,11 @@ class Policy:
                 self.turns = 0
                 self.check, self.stopped_at = None, now
                 return 'stop', 'yield'
-            if (goal[0] == 'search' or goal[-1] == 'look') and now - self.stopped_at < SEARCH_LOOK_S:
+            if (goal[0] == 'search' or goal[-1] == 'look') and (
+                    now - self.stopped_at < SEARCH_LOOK_S or self.check_time < self.stopped_at + SEARCH_LOOK_S):
+                # ... and the turn decided on a check from after the wait: one from before it
+                # turned away just as the marker fix came in (2026-12-23 12:58 M27: photo at
+                # 86 deg, then a sweep turn to 110 deg).
                 return 'stop', 'look'
             if goal[0] == 'search':
                 # Pose lost: turn on the spot looking for a marker. Its own budget: counted as
