@@ -3267,7 +3267,7 @@ def main():
                 return color_cache[0]
             # The pose as it was when these frames arrived, not now.
             pose_t, pose_now = s['pose_time'], s['pose']
-            for t, p in reversed(s['pose_hist']):
+            for t, p in reversed(list(s['pose_hist'])):
                 if t <= min(ml, mr):
                     pose_t, pose_now = t, p
                     break
@@ -3299,7 +3299,7 @@ def main():
                             hint_pose)
         pose_now = after_contact(pose_now, taken, s.get('contact_time'))
         stereo = image['stereo']
-        smear_dps, gyro_smear = gyro_smeared(s.get('gyro', ()), min(ml, mr))
+        smear_dps, gyro_smear = gyro_smeared(list(s.get('gyro', ())), min(ml, mr))
         s['smear_dps'] = None if smear_dps is None else round(smear_dps, 1)
         if taken_while_turning(s['pulses'], min(ml, mr)) or gyro_smear:
             if gyro_smear:
@@ -3322,12 +3322,12 @@ def main():
             for t_k, r_k in s.pop('skipped_views', []):
                 # Views skipped while the last check replanned: tracked only, at their own pose.
                 p_k = None
-                for t_p, p in reversed(s['pose_hist']):
+                for t_p, p in reversed(list(s['pose_hist'])):
                     if t_p <= t_k:
                         p_k = p
                         break
                 if (p_k is None or 'x_m' not in p_k or p_k.get('std_m', 1.) > min(MARK_MAX_STD_M, MOVING_MAX_RAW_STD_M)
-                        or taken_while_turning(s['pulses'], t_k) or gyro_smeared(s.get('gyro', ()), t_k)[1]
+                        or taken_while_turning(s['pulses'], t_k) or gyro_smeared(list(s.get('gyro', ())), t_k)[1]
                         or t_k <= tracker_last(tracker)):
                     continue
                 cp_k = centreline_pose((p_k['x_m'], p_k['y_m'], math.radians(p_k['yaw_deg'])))
