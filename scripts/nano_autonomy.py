@@ -683,6 +683,12 @@ class HintPose:
 LOOK_MAX_M, LOOK_MAX_OFF_NORMAL_DEG, LOOK_FACING_DEG, LOOK_AGAIN_M = 2.2, 55., 15., .3   # localizer reads to 2.3 m since 2026-12-11 (was 1.8: marker 25 at 1.85-2.0 m never read)
 
 
+def same_spots(spots, robots, tol_m=.05):
+    """The robots stand where spots ((x, y) list, one per robot) says, each within tol_m."""
+    return bool(spots) and len(spots) == len(robots) and all(
+        math.hypot(a[0] - r['x'], a[1] - r['y']) <= tol_m for a, r in zip(spots, robots))
+
+
 def side_spots(goal, heading_rad, offset_m=SIDE_SPOT_M):
     """The two spots offset_m to the left and right of goal, across heading_rad."""
     gx, gy = goal
@@ -2769,6 +2775,13 @@ def main():
             # after YIELD_MAX_S, route round its route band if that leaves a way.
             route = ((getattr(planner, 'last_route', None) or (([], 0.), None))[0][0])
             meet = route_conflict(route, peer.get('robots', []), peer.get('route', []))
+            if meet is not None and same_spots(s.get('detour_peer'), peer.get('robots', [])):
+                # Already routed round it where it stands: the route keeps the planner's 9 cm off
+                # its body, the yield check wants 15 cm, and each check yielded and detoured again
+                # (2026-12-23 15:08: 28 times in 2 s). Follow the detour while it stays put.
+                meet = None
+            elif meet is not None:
+                s['detour_peer'] = None
             if meet is None:
                 if s.get('yield_since') is not None:
                     record('yield_end', waited_s=round(monotonic() - s['yield_since'], 1))
@@ -2797,6 +2810,8 @@ def main():
                         detour = planner.advise(axle)
                         record('yield_detour', waited_s=round(waited, 1), peer_still_s=round(still, 1))
                         s['yield_since'] = None
+                        if still >= PEER_STILL_S:
+                            s['detour_peer'] = [(r['x'], r['y']) for r in peer.get('robots', [])]
                     elif not s.get('yield_no_way'):
                         # No way round that keeps clear of it (the goal is beside it): wait, do not
                         # creep in (2026-12-22 16:20: 82 detours in 30 s, then touched it).

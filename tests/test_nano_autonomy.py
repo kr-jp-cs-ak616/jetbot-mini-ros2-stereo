@@ -1571,3 +1571,11 @@ def test_arrival_faces_the_points_marker_not_the_fixed_heading():
     assert g.advise((-.18, 0., math.atan2(.8, .18)))[0] == 'done'
     g.set_goal(point=(0., 0.), heading_deg=90.)                  # no marker: the heading as before
     assert g.advise((-.18, 0., math.radians(90.)))[0] == 'done'
+
+
+def test_same_spots_holds_a_detour_only_while_the_peer_stays_put():
+    r = [dict(x=2.094, y=.26)]
+    assert m.same_spots([(2.1, .27)], r)
+    assert not m.same_spots([(2.2, .26)], r)          # it moved 10 cm: judge again
+    assert not m.same_spots(None, r) and not m.same_spots([], r)
+    assert not m.same_spots([(2.1, .27)], r + [dict(x=0., y=0.)])
