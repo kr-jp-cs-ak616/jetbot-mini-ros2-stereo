@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Laptop: run the nano's autonomy yourself (guide: docs/nano-self-run.md).
-#   ./nano_drive.sh connect                 SSH connection (asks the Nano password once)
+#   ./nano_drive.sh connect                 SSH connection (key login: none needed, made on demand)
 #   ./nano_drive.sh start                   after power-on: driver, cameras, IMU, localizer
 #   ./nano_drive.sh status                  battery, motors, pose
 #   ./nano_drive.sh dry  24 [options]       decisions only, motors stay off (20 s)
@@ -41,7 +41,10 @@ map_args() {
 nano() { ssh "${ssh_options[@]}" "$target" "$@"; }
 in_container() { nano "docker exec $container bash -c '$1'"; }
 need_connection() {
-    ssh "${ssh_options[@]}" -O check "$target" 2>/dev/null || {
+    # With the key login (~/.ssh/jetbot_nano, ~/.ssh/config) a lost connection is made again
+    # without a password; otherwise: ./nano_drive.sh connect
+    ssh "${ssh_options[@]}" -O check "$target" 2>/dev/null ||
+        ssh -M -S "$control" -o ControlPersist=14400 -o BatchMode=yes -o ConnectTimeout=10 -fnNT "$target" 2>/dev/null || {
         echo 'Nano 연결이 없습니다. 먼저: ./nano_drive.sh connect' >&2; exit 1; }
 }
 stop_robot() {
@@ -106,7 +109,7 @@ for line in sys.stdin:
 
 case "${1:-help}" in
 connect)
-    ssh -M -S "$control" -o ControlPersist=3600 -fnNT "$target" && echo '연결됨 (1시간 유지).'
+    ssh -M -S "$control" -o ControlPersist=14400 -fnNT "$target" && echo '연결됨 (4시간 유지, 키 접속이면 끊겨도 자동 재연결).'
     ;;
 start)
     need_connection
