@@ -3375,7 +3375,7 @@ def main():
                 advice=list(result['goal'])))))
         if (result['state'] == 'clear' and stereo.get('clearance_m') is None and pose_now and 'x_m' in pose_now
                 and caution_ahead(axle_pose((pose_now['x_m'], pose_now['y_m'], math.radians(pose_now['yaw_deg']))),
-                                  s.get('recent_marks', ()), monotonic())):
+                                  list(s.get('recent_marks', ())), monotonic())):
             result['caution'] = True
             if monotonic() - s.get('caution_logged', -math.inf) > 2.:
                 s['caution_logged'] = monotonic()
