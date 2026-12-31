@@ -3513,12 +3513,15 @@ def main():
                    clearance_m=result.get('clearance_m'), pose=pose_now, smear_dps=s.get('smear_dps'))
 
     def call_enable(value):
+        nonlocal enabled
         if not enable.wait_for_service(timeout_sec=3):
             raise RuntimeError('no /jetbot/enable service')
+        if value:
+            enabled = True      # 답이 늦거나 기다리는 중에 정지해도 모터가 켜졌을 수 있으므로 끝낼 때 끈다
         future = enable.call_async(SetBool.Request(data=value))
         rclpy.spin_until_future_complete(node, future, timeout_sec=3)
-        if value and not (future.done() and future.result().success):
-            raise RuntimeError('enable failed')
+        if not (future.done() and future.result().success):
+            raise RuntimeError('enable failed' if value else 'disable failed')
 
     for side in ('left', 'right'):
         node.create_subscription(CameraInfo, '/stereo/%s/camera_info' % side,
@@ -3572,7 +3575,6 @@ def main():
             if policy.status.get('enabled'):
                 raise RuntimeError('motors already enabled by something else')
             call_enable(True)
-            enabled = True
         policy.begin(monotonic())
 
         def check_failed(error):
