@@ -113,7 +113,12 @@ def main():
                         help='pairs checked at once, each in its own process (same result per pair)')
     parser.add_argument('--show', action='store_true',
                         help='window with what each check saw (also /laptop/check_view/compressed)')
+    parser.add_argument('--stereo-highpass', type=float, default=0.,
+                        help='match the stereo pair high-passed with this blur sigma (px, 20 = plan #1; 0 off)')
+    parser.add_argument('--near-guard', action='store_true',
+                        help="no 'clear' when something nearer than the stereo range fills the corridor")
     args = parser.parse_args()
+    so.NEAR_GUARD = args.near_guard
 
     import collections
     import cv2
@@ -166,7 +171,9 @@ def _worker_init(infos, args):
     import cv2
     _W.update(cv2=cv2, args=args, infos=infos, rect=na.Rectifier(cv2, infos, infos['left']['size']),
               geometry=so.stereo_geometry(infos['left']['p'], infos['right']['p'], np.eye(3).ravel()))
-    _W['checker'] = so.StereoObstacle(_W['geometry'], args.camera_height, args.camera_pitch)
+    _W['checker'] = so.StereoObstacle(_W['geometry'], args.camera_height, args.camera_pitch,
+                                     highpass_px=args.stereo_highpass)
+    so.NEAR_GUARD = args.near_guard
 
 
 def _worker_check(left_jpg, right_jpg, tl, tr, want_view, rate):
@@ -210,7 +217,8 @@ def loop(args, node, log, s, check_pub, depth_pubs, color_pub, cv2, rclpy, Camer
             continue
         if pool is None:
             s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
-            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
+            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch,
+                                             highpass_px=args.stereo_highpass)
             pool = concurrent.futures.ProcessPoolExecutor(
                 args.workers, mp_context=multiprocessing.get_context('spawn'),
                 initializer=_worker_init, initargs=(s['infos'], args))

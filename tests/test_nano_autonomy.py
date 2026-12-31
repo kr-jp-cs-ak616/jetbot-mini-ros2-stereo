@@ -1240,6 +1240,7 @@ def test_assess_reports_depth_cells_of_a_box_beside_the_way():
 class _Args:
     check_distance, camera_height, camera_pitch = .5, .103, 1.
     partition_height, wall_scale, no_floor_end = .2, 1., False
+    stereo_highpass, near_guard = 0., False
 
 
 def _image():
@@ -1688,3 +1689,32 @@ def test_routes_keep_wide_of_another_robot_where_the_room_allows():
     route, miss = p.plan((-.5, 0.))
     assert miss <= p.REACHED_M
     assert min(math.hypot(x - 1., y - .1) for x, y in route) >= p.PEER_WIDE_M - .03
+
+
+def test_laptop_check_with_other_stereo_filter_is_refused():
+    other = _Args()
+    other.stereo_highpass, other.near_guard = 20., True
+    try:
+        m.offload_result(m.offload_message(_image(), 1., 1., other), _Args())
+    except ValueError as error:
+        assert 'stereo_highpass' in str(error) and 'near_guard' in str(error)
+    else:
+        raise AssertionError('a laptop check with another stereo filter was accepted')
+
+
+def test_near_guard_turns_clear_into_unknown_only_when_on():
+    import numpy as np
+    import stereo_obstacle as so
+    g = so.stereo_geometry([930., 0, 270, 0, 0, 930, 240, 0, 0, 0, 1, 0],
+                           [930., 0, 270, -93.4, 0, 930, 240, 0, 0, 0, 1, 0], np.eye(3).ravel())
+    face = np.full((480, 640, 3), 120, np.uint8)       # one plain colour: a face right in front
+    saved = so.NEAR_GUARD
+    try:
+        so.NEAR_GUARD = False
+        assert so.guard_clear({'state': 'clear'}, face, face[:, :, 0], g, .103)['state'] == 'clear'
+        so.NEAR_GUARD = True
+        out = so.guard_clear({'state': 'clear'}, face, face[:, :, 0], g, .103)
+        assert out['state'] == 'unknown' and out['near_fill'] == 'plain_face'
+        assert so.guard_clear({'state': 'blocked'}, face, face[:, :, 0], g, .103)['state'] == 'blocked'
+    finally:
+        so.NEAR_GUARD = saved

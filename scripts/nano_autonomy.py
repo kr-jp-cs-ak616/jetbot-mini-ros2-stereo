@@ -1816,7 +1816,7 @@ LAPTOP_ALIVE_S = .8         # no laptop result for this long: the Nano checks it
 LAPTOP_MAX_AGE_S = .8       # a laptop result for frames that arrived on the Nano longer ago is not used
 FRAME_KEEP = 30             # recent frames kept per side to match laptop results (~2 s at 15 fps)
 OFFLOAD_PARAMS = ('check_distance', 'camera_height', 'camera_pitch', 'partition_height', 'wall_scale',
-                  'no_floor_end')
+                  'no_floor_end', 'stereo_highpass', 'near_guard')
 
 
 def drop_floor_marks(color, line):
@@ -2535,7 +2535,7 @@ def replay(folder, args):
     stamp = lefts[0].stem
     geometry = so.stereo_geometry(read_calibration(calib / ('%s_left.yaml' % stamp))['p'],
                                   read_calibration(calib / ('%s_right.yaml' % stamp))['p'], np.eye(3).ravel())
-    checker = so.StereoObstacle(geometry, args.camera_height, args.camera_pitch)
+    checker = so.StereoObstacle(geometry, args.camera_height, args.camera_pitch, highpass_px=args.stereo_highpass)
     times, states = [], {}
     for path in lefts[:args.replay_limit]:
         right_path = next(iter(right_dir.glob(path.stem + '.*')), None)
@@ -2612,7 +2612,12 @@ def main():
     parser.add_argument('--replay-limit', type=int, default=1000)
     parser.add_argument('--log', type=Path, default=Path.home() / 'nano_autonomy_logs' /
                         ('autonomy-%s.jsonl' % datetime.now().strftime('%Y%m%d-%H%M%S')))
+    parser.add_argument('--stereo-highpass', type=float, default=0.,
+                        help='match the stereo pair high-passed with this blur sigma (px, 20 = plan #1; 0 off)')
+    parser.add_argument('--near-guard', action='store_true',
+                        help="no 'clear' when something nearer than the stereo range fills the corridor")
     args = parser.parse_args()
+    so.NEAR_GUARD = args.near_guard
     if args.replay:
         return replay(args.replay, args)
 
@@ -3292,7 +3297,8 @@ def main():
             size = s['infos']['left']['size']
             s['rectifier'] = Rectifier(cv2, s['infos'], size)
             s['geometry'] = so.stereo_geometry(s['infos']['left']['p'], s['infos']['right']['p'], np.eye(3).ravel())
-            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch)
+            s['checker'] = so.StereoObstacle(s['geometry'], args.camera_height, args.camera_pitch,
+                                             highpass_px=args.stereo_highpass)
         offset = s['geometry']['baseline'] / 2
         info = s['infos']['left']
         picked = laptop_pick() if laptop_alive() else None
