@@ -28,6 +28,9 @@ home_start="${NANO_HOME_START:-0.30,0.75,0}"
 # The web's '초기 위치 지정' (the bridge writes captures/initial_pose.json): the next home run
 # starts there instead, once (the file is then renamed .used). NANO_HOME_START still wins.
 initial_pose_file="$project/captures/initial_pose.json"
+# stereo filters for every run (web/bridge too) and the laptop check alike: plan #1 (high-pass before
+# matching) and the near-fill guard. NANO_STEREO_OPTS= (empty) for the old checks.
+read -ra stereo_opts <<< "${NANO_STEREO_OPTS---stereo-highpass 20 --near-guard}"
 web_start=""
 if [[ "$nano_map" == home && -z "${NANO_HOME_START:-}" && -f "$initial_pose_file" ]]; then
     web_start=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print("%.3f,%.3f,%.1f" % (d["x_m"], d["y_m"], d["yaw_deg"]))' "$initial_pose_file" 2>/dev/null) \
@@ -56,12 +59,19 @@ goal_args() {
 }
 start_laptop_check() {   # image half of the checks on this laptop (scripts/laptop_check.py)
     [[ -n "${NANO_NO_LAPTOP:-}" ]] && return 0
-    if pgrep -f '^python3 .*laptop_check\.py' >/dev/null; then return 0; fi
+    local running
+    running="$(pgrep -af '^python3 .*laptop_check\.py' | head -1)"
+    if [[ -n "$running" ]]; then
+        if (( ${#stereo_opts[@]} )); then [[ "$running" == *"${stereo_opts[*]}"* ]] && return 0
+        elif [[ "$running" != *--stereo-highpass* && "$running" != *--near-guard* ]]; then return 0; fi
+        echo "노트북 판독이 다른 설정으로 켜져 있어 다시 켭니다: ${running#* }"   # else the nano refuses its checks
+        pkill -f '^python3 .*laptop_check\.py'; sleep 2
+    fi
     mkdir -p "$project/captures"
     (set +u; source /opt/ros/jazzy/setup.bash; source "$project/scripts/nano_env.sh"
      export ROS_DOMAIN_ID=16 ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET PYTHONUNBUFFERED=1
      view=(); [[ -n "${DISPLAY:-}" && -z "${NANO_NO_VIEW:-}" ]] && view=(--show)   # window of each check
-     nohup python3 "$project/scripts/laptop_check.py" "${view[@]}" >> "$project/captures/laptop_check.log" 2>&1 &)
+     nohup python3 "$project/scripts/laptop_check.py" "${view[@]}" "${stereo_opts[@]}" >> "$project/captures/laptop_check.log" 2>&1 &)
     echo '노트북 장애물 판독 시작 (로그: captures/laptop_check.log)'
     sleep 3
 }
@@ -87,7 +97,7 @@ run_autonomy() {   # $1 dry|go, $2 goal, rest options
     trap 'echo; stop_robot; exit 130' INT TERM
     echo "로그: Nano $log"
     if [[ "$nano_map" == home ]]; then echo "지도: 집 (3m x 1.5m), 시작 위치 $home_start"; else echo '지도: 학교 old_map'; fi
-    nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") $(map_args) ${extra[*]} $* --log $log" \
+    nano "docker exec $container bash /config/nano_autonomy/run.sh $(goal_args "$goal") $(map_args) ${extra[*]} ${stereo_opts[*]} $* --log $log" \
         2> >(grep -v 'sequence size' >&2) | python3 -u -c '
 import json, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_IGN)     # Ctrl+C is for the robot, not this printer
