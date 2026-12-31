@@ -29,6 +29,12 @@ DEFAULT_PITCH_DEG = 1.0    # final mount + recal 2026-12-11: wall-foot line at a
 FLOOR_FIT_MIN_POINTS = 200
 LR_MAX_DIFF_PX = 1.        # left-right consistency: left and right disparity agree within this
 GROUND_TOLERANCE_M = .06   # an obstacle blob's lowest pixel must come this close to the floor
+# Floor plane fit limits: |a| (slope along z, pitch), |b| (slope along x, roll), |c - camera height| m.
+# The fit may move this far from the mounting values. FIXED_FLOOR_LIMITS keeps it near the mount
+# (+-6 deg pitch, +-4 deg roll, +-2 cm); the wide default let a glossy floor's reflections pull it.
+FLOOR_PLANE_LIMITS = (.2, .2, .04)
+FIXED_FLOOR_LIMITS = (math.tan(math.radians(6)), math.tan(math.radians(4)), .02)
+HIGHPASS_SIGMA_PX = 0.     # >0: match on image minus its Gaussian blur of this sigma (full-size px), 0 = off
 
 
 def stereo_geometry(p_left, p_right, r_left):
@@ -83,8 +89,9 @@ def floor_heights(points, camera_height_m, iterations=80):
     return a * z + b * x + c - y, True
 
 
-def floor_plane(points, camera_height_m, iterations=80):
+def floor_plane(points, camera_height_m, iterations=80, limits=None):
     """(a, b, c) of the floor y = a*z + b*x + c fitted to level-frame points, or None."""
+    la, lb, lc = limits or FLOOR_PLANE_LIMITS
     x, y, z = points[:, 0], points[:, 1], points[:, 2]
     flat = camera_height_m - y
     near = np.flatnonzero((np.abs(flat) < .06) & (z > .3) & (z < 1.6) & (np.abs(x) < .6))
@@ -101,7 +108,7 @@ def floor_plane(points, camera_height_m, iterations=80):
             a, b, c = np.linalg.solve(design[pick], target[pick])
         except np.linalg.LinAlgError:
             continue
-        if abs(a) > .2 or abs(b) > .2 or abs(c - camera_height_m) > .04:
+        if abs(a) > la or abs(b) > lb or abs(c - camera_height_m) > lc:
             continue
         count = int((np.abs(design @ (a, b, c) - target) < .012).sum())
         if count > best_count:
@@ -110,7 +117,7 @@ def floor_plane(points, camera_height_m, iterations=80):
         return None
     inliers = np.abs(design @ best - target) < .012
     a, b, c = np.linalg.lstsq(design[inliers], target[inliers], rcond=None)[0]
-    if abs(a) > .2 or abs(b) > .2 or abs(c - camera_height_m) > .04:
+    if abs(a) > la or abs(b) > lb or abs(c - camera_height_m) > lc:
         return None
     return float(a), float(b), float(c)
 
@@ -298,9 +305,11 @@ class GpuMatcher:
 class StereoObstacle:
     """Compute disparity with OpenCV SGBM and classify the corridor."""
 
-    def __init__(self, geometry, camera_height_m=.103, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True, use_gpu=False):
+    def __init__(self, geometry, camera_height_m=.103, pitch_deg=DEFAULT_PITCH_DEG, lr_check=True, use_gpu=False,
+                 highpass_px=None):
         import cv2
         self.cv2, self.geometry, self.camera_height = cv2, geometry, camera_height_m
+        self.highpass_px = HIGHPASS_SIGMA_PX if highpass_px is None else highpass_px
         self.pitch_deg, self.lr_check = pitch_deg, lr_check
         self.matcher = cv2.StereoSGBM_create(
             minDisparity=0, numDisparities=NUM_DISPARITIES, blockSize=5, P1=8 * 25, P2=32 * 25,
@@ -313,11 +322,19 @@ class StereoObstacle:
         cv2 = self.cv2
         small = [cv2.resize(im, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_AREA)
                  for im in (left_gray, right_gray)]
+        matched = small
+        if self.highpass_px > 0:
+            # Each camera sets its own exposure: matching the fine pattern only (image minus its
+            # blur) takes the left/right brightness difference out. The texture checks below
+            # still look at the plain image.
+            sigma = self.highpass_px * SCALE
+            matched = [np.clip(im.astype(np.float32) - cv2.GaussianBlur(im.astype(np.float32), (0, 0), sigma)
+                               + 128, 0, 255).astype(np.uint8) for im in small]
         pad = NUM_DISPARITIES
-        padded = [cv2.copyMakeBorder(im, 0, 0, pad, 0, cv2.BORDER_REPLICATE) for im in small]
+        padded = [cv2.copyMakeBorder(im, 0, 0, pad, 0, cv2.BORDER_REPLICATE) for im in matched]
         disparity = self.matcher.compute(*padded)[:, pad:].astype(np.float32) / 16
         if self.lr_check:
-            disparity = self._left_right_consistent(disparity, small)
+            disparity = self._left_right_consistent(disparity, matched)
         # Reject matches on flat, textureless pixels: they are guesses.
         image = small[0].astype(np.float32)
         variance = cv2.boxFilter(image ** 2, -1, (7, 7)) - cv2.boxFilter(image, -1, (7, 7)) ** 2
