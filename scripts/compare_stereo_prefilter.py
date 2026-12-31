@@ -49,7 +49,8 @@ BOX_PICK = ([0, 1, 2, 3, 4, 6, 14] + list(range(34, 50)) + list(range(74, 86)) +
             + [128, 129] + list(range(132, 146)) + [167, 168] + list(range(172, 181)) + [184]
             + list(range(191, 197)) + [202, 203, 207] + list(range(212, 219)) + [223]
             + list(range(245, 249)) + list(range(252, 259)) + [267, 268] + list(range(272, 278)))
-VARIANTS = {'base': (0., False), 'hp': (20., False), 'fix': (0., True), 'hp+fix': (20., True)}
+VARIANTS = {'base': (0., False, False), 'hp': (20., False, False), 'fix': (0., True, False),
+            'hp+fix': (20., True, False), 'hp+fix+guard': (20., True, True)}
 CHECK_M = .5
 # A foot's distance comes from its image row and the mounting height/tilt: past ~0.8 m a 1 deg tilt
 # error moves it 10 %+, so distances are checked against it only this near.
@@ -128,6 +129,7 @@ def stereo_half(checker, geometry, info, color, gray_r):
         drop = na.below_floor_line(rows, cols, edges) & (height >= so.OBSTACLE_MIN_HEIGHT_M)
         xyz, rows, cols = xyz[~drop], rows[~drop], cols[~drop]
     stereo = na.assess(xyz, CAMERA_HEIGHT, offset, CHECK_M, PITCH)
+    so.guard_clear(stereo, color, gray_r, geometry, CAMERA_HEIGHT, PITCH)
     return stereo, disparity, (xyz, rows, cols)
 
 
@@ -193,7 +195,8 @@ def run(item):
     if pts is not None and calib_for(left_path) == 'new':
         pts = map_points(pts, CAL['old']['left'], cal['left']).tolist()
     res = dict(kind=kind, file=left_path, calib=calib_for(left_path), row_offset_px=row)
-    for name, (hp, fixed) in VARIANTS.items():
+    for name, (hp, fixed, guard) in VARIANTS.items():
+        so.NEAR_GUARD = guard
         so.FLOOR_PLANE_LIMITS = so.FIXED_FLOOR_LIMITS if fixed else ORIGINAL_LIMITS
         checker = so.StereoObstacle(geometry, CAMERA_HEIGHT, PITCH, highpass_px=hp)
         t0 = time.perf_counter()
@@ -206,7 +209,7 @@ def run(item):
         if pts is not None:
             r.update(judge(stereo, disparity, pts, fake, geometry, offset))
         res[name] = r
-        if name in ('base', 'hp+fix') and SHEET_DIR and kind in ('box', 'run'):
+        if name in ('base', 'hp+fix', 'hp+fix+guard') and SHEET_DIR and kind in ('box', 'run'):
             np.save(SHEET_DIR / ('%s-%s.npy' % (Path(left_path).stem, name)), disparity.astype(np.float16))
     return res
 

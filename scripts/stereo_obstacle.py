@@ -35,6 +35,17 @@ GROUND_TOLERANCE_M = .06   # an obstacle blob's lowest pixel must come this clos
 FLOOR_PLANE_LIMITS = (.2, .2, .04)
 FIXED_FLOOR_LIMITS = (math.tan(math.radians(6)), math.tan(math.radians(4)), .02)
 HIGHPASS_SIGMA_PX = 0.     # >0: match on image minus its Gaussian blur of this sigma (full-size px), 0 = off
+# Something nearer than the matcher reaches (~0.33 m) filling the view: no 'clear' then (near_fill).
+# With HIGHPASS on, trousers right in front matched as floor and a box face beside the floor read
+# 'clear' (2026-12-23 15:20, 15:22:49); without it those views were 'blocked' only by noise at the limit.
+NEAR_GUARD = False
+NEAR_SCALE = .25           # a second, coarse match: at quarter size the search reaches ~0.2 m
+NEAR_DISPARITIES = 80
+NEAR_M = .42               # standing points nearer than this, within NEAR_HALF_M of the centreline,
+NEAR_HALF_M = .12
+NEAR_BLOB_PX = 300         # ... in one blob this big (quarter-size px): 'near_blob'
+PLAIN_STEP = 10.           # corridor columns with no colour step above this (Lab, a/b x2) from the
+PLAIN_SHARE = .40          # 0.40 m floor up to the horizon, this share of them: 'plain_face'
 
 
 def stereo_geometry(p_left, p_right, r_left):
@@ -193,6 +204,76 @@ def ground_connected(disparity, geometry, camera_height_m, pitch_deg=DEFAULT_PIT
     return out
 
 
+def near_fill(color, gray_right, geometry, camera_height_m, pitch_deg=DEFAULT_PITCH_DEG):
+    """'near_blob' / 'plain_face' when something nearer than the stereo range fills the corridor, else None.
+
+    color: rectified left BGR, gray_right: rectified right grey (full size).
+      near_blob   a coarse quarter-size match (high-passed, left-right checked) finds one blob of
+                  standing points nearer than NEAR_M in the corridor (trousers 1600-4700 px on
+                  2026-12-23; open floor and far objects at most 390 in 1057 pairs)
+      plain_face  most corridor columns are one plain colour from the 0.40 m floor up to the
+                  horizon: no floor/wall foot in between (a box face 0.51; others at most 0.32)
+    """
+    import cv2
+    g = geometry
+    sc = NEAR_SCALE
+    gray_left = cv2.cvtColor(color, cv2.COLOR_BGR2GRAY)
+    q = [cv2.resize(im, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA).astype(np.float32)
+         for im in (gray_left, gray_right)]
+    q = [np.clip(im - cv2.GaussianBlur(im, (0, 0), 5) + 128, 0, 255).astype(np.uint8) for im in q]
+    h, w = q[0].shape
+    nd = NEAR_DISPARITIES
+    matcher = cv2.StereoSGBM_create(minDisparity=0, numDisparities=nd, blockSize=5, P1=8 * 25, P2=32 * 25,
+                                    disp12MaxDiff=1, uniquenessRatio=12, speckleWindowSize=30, speckleRange=2,
+                                    mode=cv2.STEREO_SGBM_MODE_SGBM_3WAY)
+    pad = [cv2.copyMakeBorder(im, 0, 0, nd, 0, cv2.BORDER_REPLICATE) for im in q]
+    left = matcher.compute(*pad)[:, nd:].astype(np.float32) / 16
+    mirrored = [cv2.copyMakeBorder(cv2.flip(im, 1), 0, 0, nd, 0, cv2.BORDER_REPLICATE) for im in (q[1], q[0])]
+    right = cv2.flip(matcher.compute(*mirrored)[:, nd:], 1).astype(np.float32) / 16
+    rows, cols = np.indices((h, w))
+    target = np.rint(cols - left).astype(int)
+    ok = (left > .5) & (target >= 0) & (target < w)
+    good = np.zeros((h, w), bool)
+    good[ok] = np.abs(right[rows[ok], target[ok]] - left[ok]) <= 1
+    fx, fy, cx, cy = g['fx'] * sc, g['fy'] * sc, g['cx'] * sc, g['cy'] * sc
+    with np.errstate(divide='ignore', invalid='ignore'):
+        z = np.where(good, fx * g['baseline'] / left, np.nan)
+    cp, sp = math.cos(math.radians(pitch_deg)), math.sin(math.radians(pitch_deg))
+    y = (rows - cy) / fy * z
+    lz, ly = -y * sp + z * cp, y * cp + z * sp
+    lateral = (cols - cx) / fx * z - g['baseline'] / 2
+    near = (np.isfinite(z) & (lz < NEAR_M) & (lz > .15) & (camera_height_m - ly > OBSTACLE_MIN_HEIGHT_M)
+            & (np.abs(lateral) <= NEAR_HALF_M))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(near.astype(np.uint8), connectivity=8)
+    if count > 1 and stats[1:, cv2.CC_STAT_AREA].max() >= NEAR_BLOB_PX:
+        return 'near_blob'
+
+    def pixel(x, z_m):
+        d = camera_height_m * sp + z_m * cp
+        return fx * x / d + cx, fy * (camera_height_m * cp - z_m * sp) / d + cy
+    off = g['baseline'] / 2
+    u0, u1 = int(pixel(off - CORRIDOR_HALF_WIDTH_M, .45)[0]), int(pixel(off + CORRIDOR_HALF_WIDTH_M, .45)[0])
+    bottom, top = min(h - 1, int(pixel(0., .40)[1])), int(pixel(0., 4.)[1]) - 6
+    small = cv2.resize(color, (w, h), interpolation=cv2.INTER_AREA)
+    lab = cv2.cvtColor(cv2.GaussianBlur(small, (5, 5), 0), cv2.COLOR_BGR2LAB).astype(np.float32)
+    lab[:, :, 1:] *= 2.
+    seg = lab[max(0, top):bottom + 1, max(0, u0):min(w, u1 + 1)]
+    if seg.shape[0] > 4 and seg.shape[1]:
+        step = np.abs(seg[3:] - seg[:-3]).max(axis=2).max(axis=0)
+        if (step < PLAIN_STEP).mean() >= PLAIN_SHARE:
+            return 'plain_face'
+    return None
+
+
+def guard_clear(stereo, color, gray_right, geometry, camera_height_m, pitch_deg=DEFAULT_PITCH_DEG):
+    """With NEAR_GUARD, a 'clear' stereo result becomes 'unknown' when near_fill() finds something."""
+    if NEAR_GUARD and stereo.get('state') == 'clear':
+        reason = near_fill(color, gray_right, geometry, camera_height_m, pitch_deg)
+        if reason:
+            stereo.update(state='unknown', clearance_m=None, near_fill=reason)
+    return stereo
+
+
 def corridor_clearance(points, camera_height_m, lens_offset_m, check_distance_m,
                        pitch_deg=DEFAULT_PITCH_DEG):
     """Classify the robot corridor ahead.
@@ -333,6 +414,7 @@ class StereoObstacle:
         pad = NUM_DISPARITIES
         padded = [cv2.copyMakeBorder(im, 0, 0, pad, 0, cv2.BORDER_REPLICATE) for im in matched]
         disparity = self.matcher.compute(*padded)[:, pad:].astype(np.float32) / 16
+        self.last_raw = disparity.copy()           # before any filter: for near_fill()
         if self.lr_check:
             disparity = self._left_right_consistent(disparity, matched)
         # Reject matches on flat, textureless pixels: they are guesses.

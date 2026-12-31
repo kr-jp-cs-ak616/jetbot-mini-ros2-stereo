@@ -1903,6 +1903,7 @@ def image_checks(cv2, checker, geometry, info, color, gray_right, args):
         drop = below_floor_line(rows, cols, edges) & (height >= so.OBSTACLE_MIN_HEIGHT_M)
         xyz = xyz[~drop]
     stereo = assess(xyz, args.camera_height, offset, args.check_distance, args.camera_pitch)
+    so.guard_clear(stereo, color, gray_right, geometry, args.camera_height, args.camera_pitch)  # off unless NEAR_GUARD
     stereo['floor_line'] = line
     extra = floor_line_cells(line)
     if extra:

@@ -1,42 +1,51 @@
 == labelled: 621 pairs ==
 row offset |median| 1.00 px, 95% 2.00 px
-base    valid 23.5%  cells(1 m) 3.2  states {'clear': 77, 'blocked': 23, 'unknown': 521}  88 ms
+base    valid 23.5%  cells(1 m) 3.2  states {'clear': 77, 'blocked': 23, 'unknown': 521}  90 ms
         object columns with a distance 43.2%; within 0.8 m: 44.1% (right within 10%: 32.9%, off: 11.2%)  map width on the object 5.0 cm/frame  cells on it 2.24, in front of it (false) 0.55 /frame
         corridor truth 469: blocked too near (false) 4; truth > 0.6 m: 413, blocked 4; truth <= 0.5 m: 22, blocked 12, clear (missed) 7
-hp      valid 27.2%  cells(1 m) 3.9  states {'clear': 137, 'blocked': 19, 'unknown': 465}  90 ms  cells nearer than today's 0.90 /frame
+hp      valid 27.2%  cells(1 m) 3.9  states {'clear': 137, 'blocked': 19, 'unknown': 465}  91 ms  cells nearer than today's 0.90 /frame
         object columns with a distance 51.3%; within 0.8 m: 49.9% (right within 10%: 37.5%, off: 12.3%)  map width on the object 6.0 cm/frame  cells on it 2.73, in front of it (false) 0.54 /frame
         corridor truth 469: blocked too near (false) 4; truth > 0.6 m: 413, blocked 3; truth <= 0.5 m: 22, blocked 11, clear (missed) 4
-fix     valid 23.5%  cells(1 m) 3.2  states {'clear': 76, 'blocked': 23, 'unknown': 522}  83 ms  cells nearer than today's 0.11 /frame
+fix     valid 23.5%  cells(1 m) 3.2  states {'clear': 76, 'blocked': 23, 'unknown': 522}  85 ms  cells nearer than today's 0.11 /frame
         object columns with a distance 43.2%; within 0.8 m: 44.1% (right within 10%: 32.9%, off: 11.2%)  map width on the object 5.0 cm/frame  cells on it 2.26, in front of it (false) 0.52 /frame
         corridor truth 469: blocked too near (false) 4; truth > 0.6 m: 413, blocked 4; truth <= 0.5 m: 22, blocked 12, clear (missed) 7
-hp+fix  valid 27.3%  cells(1 m) 4.0  states {'clear': 135, 'blocked': 20, 'unknown': 466}  89 ms  cells nearer than today's 0.91 /frame
+hp+fix  valid 27.3%  cells(1 m) 4.0  states {'clear': 135, 'blocked': 20, 'unknown': 466}  91 ms  cells nearer than today's 0.91 /frame
         object columns with a distance 51.4%; within 0.8 m: 49.9% (right within 10%: 37.5%, off: 12.3%)  map width on the object 6.1 cm/frame  cells on it 2.79, in front of it (false) 0.59 /frame
         corridor truth 469: blocked too near (false) 4; truth > 0.6 m: 413, blocked 3; truth <= 0.5 m: 22, blocked 11, clear (missed) 4
+hp+fix+guard valid 27.3%  cells(1 m) 4.0  states {'clear': 134, 'blocked': 20, 'unknown': 467}  92 ms  cells nearer than today's 0.91 /frame
+        object columns with a distance 51.4%; within 0.8 m: 49.9% (right within 10%: 37.5%, off: 12.3%)  map width on the object 6.1 cm/frame  cells on it 2.79, in front of it (false) 0.59 /frame
+        corridor truth 469: blocked too near (false) 4; truth > 0.6 m: 413, blocked 3; truth <= 0.5 m: 22, blocked 11, clear (missed) 3
 == box: 104 pairs ==
 row offset |median| 1.06 px, 95% 2.00 px
-base    valid 19.6%  cells(1 m) 9.0  states {'clear': 8, 'blocked': 3, 'unknown': 93}  82 ms
+base    valid 19.6%  cells(1 m) 9.0  states {'clear': 8, 'blocked': 3, 'unknown': 93}  101 ms
         object columns with a distance 36.5%; within 0.8 m: 37.1% (right within 10%: 34.3%, off: 2.8%)  map width on the object 14.0 cm/frame  cells on it 5.70, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
-hp      valid 21.8%  cells(1 m) 9.7  states {'clear': 13, 'blocked': 6, 'unknown': 85}  82 ms  cells nearer than today's 0.96 /frame
+hp      valid 21.8%  cells(1 m) 9.7  states {'clear': 13, 'blocked': 6, 'unknown': 85}  102 ms  cells nearer than today's 0.96 /frame
         object columns with a distance 39.7%; within 0.8 m: 40.3% (right within 10%: 39.3%, off: 1.0%)  map width on the object 15.2 cm/frame  cells on it 5.90, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
-fix     valid 19.6%  cells(1 m) 9.2  states {'clear': 9, 'blocked': 3, 'unknown': 92}  78 ms  cells nearer than today's 0.18 /frame
+fix     valid 19.6%  cells(1 m) 9.2  states {'clear': 9, 'blocked': 3, 'unknown': 92}  92 ms  cells nearer than today's 0.18 /frame
         object columns with a distance 36.5%; within 0.8 m: 37.1% (right within 10%: 34.3%, off: 2.8%)  map width on the object 14.0 cm/frame  cells on it 5.70, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
-hp+fix  valid 21.8%  cells(1 m) 9.8  states {'clear': 13, 'blocked': 6, 'unknown': 85}  79 ms  cells nearer than today's 0.97 /frame
+hp+fix  valid 21.8%  cells(1 m) 9.8  states {'clear': 13, 'blocked': 6, 'unknown': 85}  97 ms  cells nearer than today's 0.97 /frame
+        object columns with a distance 39.7%; within 0.8 m: 40.3% (right within 10%: 39.3%, off: 1.0%)  map width on the object 14.8 cm/frame  cells on it 5.80, in front of it (false) 0.00 /frame
+        corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
+hp+fix+guard valid 21.8%  cells(1 m) 9.8  states {'clear': 13, 'blocked': 6, 'unknown': 85}  101 ms  cells nearer than today's 0.97 /frame
         object columns with a distance 39.7%; within 0.8 m: 40.3% (right within 10%: 39.3%, off: 1.0%)  map width on the object 14.8 cm/frame  cells on it 5.80, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
 == box with labels: 10 pairs ==
 row offset |median| 1.25 px, 95% 1.48 px
-base    valid 10.0%  cells(1 m) 7.7  states {'clear': 3, 'blocked': 0, 'unknown': 7}  77 ms
+base    valid 10.0%  cells(1 m) 7.7  states {'clear': 3, 'blocked': 0, 'unknown': 7}  82 ms
         object columns with a distance 36.5%; within 0.8 m: 37.1% (right within 10%: 34.3%, off: 2.8%)  map width on the object 14.0 cm/frame  cells on it 5.70, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
-hp      valid 14.7%  cells(1 m) 7.6  states {'clear': 7, 'blocked': 0, 'unknown': 3}  81 ms  cells nearer than today's 1.30 /frame
+hp      valid 14.7%  cells(1 m) 7.6  states {'clear': 7, 'blocked': 0, 'unknown': 3}  86 ms  cells nearer than today's 1.30 /frame
         object columns with a distance 39.7%; within 0.8 m: 40.3% (right within 10%: 39.3%, off: 1.0%)  map width on the object 15.2 cm/frame  cells on it 5.90, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
-fix     valid 10.3%  cells(1 m) 7.7  states {'clear': 3, 'blocked': 0, 'unknown': 7}  73 ms  cells nearer than today's 0.00 /frame
+fix     valid 10.3%  cells(1 m) 7.7  states {'clear': 3, 'blocked': 0, 'unknown': 7}  82 ms  cells nearer than today's 0.00 /frame
         object columns with a distance 36.5%; within 0.8 m: 37.1% (right within 10%: 34.3%, off: 2.8%)  map width on the object 14.0 cm/frame  cells on it 5.70, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
-hp+fix  valid 14.8%  cells(1 m) 7.5  states {'clear': 7, 'blocked': 0, 'unknown': 3}  81 ms  cells nearer than today's 1.50 /frame
+hp+fix  valid 14.8%  cells(1 m) 7.5  states {'clear': 7, 'blocked': 0, 'unknown': 3}  90 ms  cells nearer than today's 1.50 /frame
+        object columns with a distance 39.7%; within 0.8 m: 40.3% (right within 10%: 39.3%, off: 1.0%)  map width on the object 14.8 cm/frame  cells on it 5.80, in front of it (false) 0.00 /frame
+        corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
+hp+fix+guard valid 14.8%  cells(1 m) 7.5  states {'clear': 7, 'blocked': 0, 'unknown': 3}  125 ms  cells nearer than today's 1.50 /frame
         object columns with a distance 39.7%; within 0.8 m: 40.3% (right within 10%: 39.3%, off: 1.0%)  map width on the object 14.8 cm/frame  cells on it 5.80, in front of it (false) 0.00 /frame
         corridor truth 9: blocked too near (false) 0; truth > 0.6 m: 2, blocked 0; truth <= 0.5 m: 3, blocked 0, clear (missed) 2
