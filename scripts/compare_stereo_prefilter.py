@@ -206,7 +206,7 @@ def run(item):
         if pts is not None:
             r.update(judge(stereo, disparity, pts, fake, geometry, offset))
         res[name] = r
-        if name in ('base', 'hp+fix') and SHEET_DIR and kind == 'box':
+        if name in ('base', 'hp+fix') and SHEET_DIR and kind in ('box', 'run'):
             np.save(SHEET_DIR / ('%s-%s.npy' % (Path(left_path).stem, name)), disparity.astype(np.float16))
     return res
 
@@ -222,7 +222,8 @@ def items():
     pairs = []
     for run_name in BOX_RUNS:
         pairs += [f for f in sorted(glob.glob(str(LOGS / ('patrol-go-%s/*-left.jpg' % run_name))))
-                  if os.path.exists(f.replace('-left.jpg', '-right.jpg'))]
+                  if os.path.exists(f.replace('-left.jpg', '-right.jpg'))
+        and all(cv2.imread(x) is not None for x in (f, f.replace('-left.jpg', '-right.jpg')))]   # a few are cut off
     labelled = {e[1] for e in out}
     for i in BOX_PICK:
         out.append(('box', pairs[i], None, None))
@@ -234,7 +235,7 @@ def items():
 
 def summary(results):
     lines = []
-    for kind in ('labelled', 'box'):
+    for kind in ('labelled', 'box', 'run'):
         rs = [r for r in results if r['kind'] == kind]
         if kind == 'box':
             sets = [('box', rs), ('box with labels', [r for r in rs if 'columns' in r['base']])]
@@ -330,12 +331,16 @@ def main():
     parser.add_argument('--jobs', type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument('--limit', type=int, default=0)
     parser.add_argument('--shift-rows', type=float, default=0., help='move the right image down this many px')
+    parser.add_argument('--pairs', help='instead: every saved pair under this folder (e.g. a day of runs)')
     parser.add_argument('--every', type=int, default=1, help='use every n-th pair')
     args = parser.parse_args()
     out = Path(args.out)
     SHEET_DIR = out / 'disparity'
     SHEET_DIR.mkdir(parents=True, exist_ok=True)
-    todo = items()
+    todo = items() if not args.pairs else [
+        ('run', f, None, None) for f in sorted(glob.glob(str(Path(args.pairs) / '**/*-left.jpg'), recursive=True))
+        if os.path.exists(f.replace('-left.jpg', '-right.jpg'))
+        and all(cv2.imread(x) is not None for x in (f, f.replace('-left.jpg', '-right.jpg')))]   # a few are cut off
     todo = todo[::args.every]
     if args.limit:
         todo = todo[:args.limit] + [t for t in todo if t[0] == 'box'][:args.limit]

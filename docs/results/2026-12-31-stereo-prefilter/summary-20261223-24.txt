@@ -1,0 +1,6 @@
+== run: 1057 pairs ==
+row offset |median| 0.00 px, 95% 1.44 px
+base    valid 24.2%  cells(1 m) 5.7  states {'clear': 143, 'blocked': 166, 'unknown': 748}  94 ms
+hp      valid 28.3%  cells(1 m) 6.5  states {'clear': 369, 'blocked': 122, 'unknown': 566}  96 ms  cells nearer than today's 1.05 /frame
+fix     valid 24.2%  cells(1 m) 5.8  states {'clear': 150, 'blocked': 154, 'unknown': 753}  88 ms  cells nearer than today's 0.18 /frame
+hp+fix  valid 28.2%  cells(1 m) 6.7  states {'clear': 370, 'blocked': 128, 'unknown': 559}  95 ms  cells nearer than today's 1.13 /frame
