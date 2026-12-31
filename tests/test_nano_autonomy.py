@@ -999,6 +999,20 @@ def test_contact_monitor_turns_forward_and_bumps():
     assert mon.feed(6.05, (-6., 0., G), (0., 0., 0.)) is None
 
 
+def test_turn_after_a_reversal_gets_the_gear_slack_as_grace():
+    mon = m.ContactMonitor(turn_rate_dps=85.)
+    _feed(mon, 0., 1.)
+    mon.start('right', 1.)
+    assert _feed(mon, 1., .6, rate_dps=0.) == ['turn_stall']    # first turn: as before
+    mon.start('left', 2.5)              # 2026-12-31 11:43:59: no yaw until 0.3 s, then ramping
+    kinds = _feed(mon, 2.5, .3, rate_dps=0.) + _feed(mon, 2.8, .05, rate_dps=39.)
+    assert kinds == []
+    mon.start('left', 3.)               # same way again, pinned: fires
+    assert _feed(mon, 3., .6, rate_dps=2.) == ['turn_stall']
+    mon.start('right', 4.)              # pinned after a reversal: still fires within a 0.6 s pulse
+    assert _feed(mon, 4., .6, rate_dps=-2.) == ['turn_stall']
+
+
 def test_contact_stops_the_pulse_and_backs_off():
     p = m.Policy(settle_s=0., turn_settle_s=0.)
     ready(p)

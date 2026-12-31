@@ -2064,6 +2064,11 @@ REVERSE_M, MAX_REVERSES = .08, 2
 # the 2026-12-11 08:00 m23 run snagged the north partition's east end and the pose ran 0.24 m
 # ahead before marker 22 corrected it. The IMU sees a contact three ways:
 CONTACT_GRACE_S = .2            # motor spin-up at a pulse start: ignored
+CONTACT_REVERSE_GRACE_S = .35   # a turn the other way than the last turn: the gear slack is taken up
+                                # first. 2026-12-31 11:43:59: right 0.31 s (no yaw at all), then left
+                                # 0.35 s ramping to 39 deg/s read as 'turn_stall' with nothing near
+                                # (photo: box 0.97 m ahead); same after a reversal 12-22 16:15:57.
+                                # A pinned robot still fires on the next pulse, or within a longer one.
 CONTACT_TURN_MIN_FRACTION = .3  # a turn yawing slower than this share of TURN_DEG_PER_S: pinned
 CONTACT_FORWARD_YAW_DPS = 25.   # driving straight yet yawing faster (a 10.9 V drift was ~7 deg/s): side snag
 CONTACT_SUSTAIN_S = .12         # ... for this long
@@ -2098,9 +2103,15 @@ class ContactMonitor:
         self.peak = dict(bump_ms2=0., rate_dps=0.)
         self.rate = None               # last yaw rate (deg/s, ccw +), for HeadingHold
         self.hold_turn_t = -math.inf   # last heading-hold correction tick: its yaw is no snag
+        self.last_turn, self.grace = None, CONTACT_GRACE_S
 
     def start(self, command, now):
         """A new pulse (or 'stop')."""
+        self.grace = CONTACT_GRACE_S
+        if command in ('left', 'right'):
+            if self.last_turn not in (None, command):
+                self.grace = CONTACT_REVERSE_GRACE_S
+            self.last_turn = command
         self.command, self.since, self.fired = command, now, False
         self.turned, self.turn_time, self.over_since = 0., 0., None
         self.peak = dict(bump_ms2=0., rate_dps=0.)
@@ -2119,7 +2130,7 @@ class ContactMonitor:
             self.lp = horizontal
         jump = math.sqrt(sum((h - l) ** 2 for h, l in zip(horizontal, self.lp)))
         self.lp = tuple(l + .1 * (h - l) for h, l in zip(horizontal, self.lp))
-        if self.command == 'stop' or self.fired or now - self.since < CONTACT_GRACE_S:
+        if self.command == 'stop' or self.fired or now - self.since < self.grace:
             return None
         self.peak['bump_ms2'] = max(self.peak['bump_ms2'], jump)
         self.peak['rate_dps'] = max(self.peak['rate_dps'], abs(rate))
